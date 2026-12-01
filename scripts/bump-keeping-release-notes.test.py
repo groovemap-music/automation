@@ -112,6 +112,49 @@ class BumpKeepingReleaseNotesTest(unittest.TestCase):
             with self.subTest(section=section):
                 self.assert_refused(f"## Unreleased\n\n### Release notes\n\nKept.\n\n{section}\n\n", named)
 
+    def assert_duplicate_refused(self, unreleased: str, *named: str) -> None:
+        before = f"{PREAMBLE}{unreleased}{PREVIOUS}"
+        code, after, stderr = self.run_bump(before)
+        self.assertEqual((code, after), (1, before))
+        self.assertIn("repeat an entry Commitizen generated", stderr)
+        self.assertIn("drop each one", stderr)
+        for line in named:
+            self.assertIn(line, stderr)
+
+    def test_a_release_note_repeating_a_generated_entry_restores_and_names_it(self) -> None:
+        self.assert_duplicate_refused(
+            "## Unreleased\n\n### Release notes\n\nKept.\n\n- **deps**: move the pin\n\n",
+            "  - **deps**: move the pin",
+        )
+
+    def test_a_release_note_without_the_scope_prefix_still_repeats_the_entry(self) -> None:
+        self.assert_duplicate_refused(
+            "## Unreleased\n\n### Release notes\n\n- move the pin\n\n",
+            "  - move the pin",
+        )
+
+    def test_a_wrapped_release_note_repeating_a_generated_entry_restores_and_names_it(self) -> None:
+        self.assert_duplicate_refused(
+            "## Unreleased\n\n### Release notes\n\n- **deps**: move\n  the   pin\n\n",
+            "  - **deps**: move the pin",
+        )
+
+    def test_a_duplicate_written_as_prose_outside_a_release_notes_heading_is_refused(self) -> None:
+        self.assert_duplicate_refused(
+            "## Unreleased\n\n- **deps**: move the pin\n\n",
+            "  - **deps**: move the pin",
+        )
+
+    def test_a_release_note_that_only_rewords_an_entry_or_is_prose_is_kept(self) -> None:
+        for notes in (
+            "- **deps**: moved the pin; no visible change.",
+            "Moves the pin so operators see the new bucket sizes.",
+            "- **Buckets** changed; move the pin first.",
+        ):
+            with self.subTest(notes=notes):
+                body = f"### Release notes\n\n{notes}\n\n"
+                self.assert_bumped(f"## Unreleased\n\n{body}", body)
+
     def test_other_level_three_sections_nest_inside_the_notes(self) -> None:
         self.assert_bumped(
             "## Unreleased\n\n### Release notes\n\n#### Detail\n\nText.\n\n### Upgrade steps\n\n#### Loaders\n\nStop them.\n\n",

@@ -389,6 +389,7 @@ export function workflowContractIssues(path, content) {
       "e2e-post-command:",
       "requires-private-library:",
       "private-library-revision:",
+      "Require the fleet uv version",
       "Run format, lint, type, test, and contract checks",
       "Generate coverage evidence",
       "Run dependency audit",

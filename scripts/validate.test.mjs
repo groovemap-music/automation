@@ -253,6 +253,100 @@ function jsonOutput(output, name) {
   return JSON.parse(match[1]);
 }
 
+const UV_STEP = "Require the fleet uv version";
+
+function fleetUvEnvironment(name) {
+  const match = jobStep("validate", UV_STEP).raw.match(new RegExp(`^          ${name}: "([^"]+)"$`, "m"));
+  assert.ok(match, `${UV_STEP} must declare ${name}`);
+  return match[1];
+}
+
+// Run the step against a synthetic caller repository with a stub `uv` first on PATH.
+function runFleetUvStep({ installed, locks = {}, untracked = {} } = {}) {
+  const directory = mkdtempSync(resolve(tmpdir(), "groovemap-fleet-uv-"));
+  const tools = mkdtempSync(resolve(tmpdir(), "groovemap-fleet-uv-tools-"));
+  try {
+    assert.equal(spawnSync("git", ["init", "-q"], { cwd: directory }).status, 0);
+    for (const [files, tracked] of [[locks, true], [untracked, false]]) {
+      for (const [path, content] of Object.entries(files)) {
+        mkdirSync(dirname(resolve(directory, path)), { recursive: true });
+        writeFileSync(resolve(directory, path), content);
+        if (tracked) assert.equal(spawnSync("git", ["add", "--", path], { cwd: directory }).status, 0);
+      }
+    }
+    const body = installed === undefined ? "exit 127" : `echo 'uv ${installed} (0000000 2026-01-01 synthetic)'`;
+    writeFileSync(resolve(tools, "uv"), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+    return spawnSync("python3", ["-c", inlinePythonForStep(UV_STEP)], {
+      cwd: directory,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        PATH: `${tools}:${process.env.PATH}`,
+        FLEET_UV_VERSION: fleetUvEnvironment("FLEET_UV_VERSION"),
+        FLEET_UV_LOCK_REVISION: fleetUvEnvironment("FLEET_UV_LOCK_REVISION"),
+      },
+    });
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+    rmSync(tools, { recursive: true, force: true });
+  }
+}
+
+const uvLock = (revision) =>
+  `version = 1\n${revision === undefined ? "" : `revision = ${revision}\n`}requires-python = "==3.14.*"\n`;
+
+test("callers with a uv lock must run the fleet uv and commit its lock revision", () => {
+  const version = fleetUvEnvironment("FLEET_UV_VERSION");
+  const revision = Number(fleetUvEnvironment("FLEET_UV_LOCK_REVISION"));
+
+  const aligned = runFleetUvStep({ installed: version, locks: { "uv.lock": uvLock(revision) } });
+  assert.equal(aligned.status, 0, aligned.stderr);
+
+  for (const installed of ["0.12.5", "0.13.10", `${version}0`]) {
+    const result = runFleetUvStep({ installed, locks: { "uv.lock": uvLock(revision) } });
+    assert.notEqual(result.status, 0, installed);
+    assert.ok(result.stderr.includes(`fleet uv is ${version}, but this job runs uv ${installed}`), result.stderr);
+  }
+
+  const missing = runFleetUvStep({ locks: { "uv.lock": uvLock(revision) } });
+  assert.notEqual(missing.status, 0);
+  assert.ok(missing.stderr.includes("pin uv in .mise.toml"), missing.stderr);
+
+  for (const other of [3, revision + 1, undefined]) {
+    const result = runFleetUvStep({
+      installed: version,
+      locks: { "uv.lock": uvLock(revision), "tools/nested/uv.lock": uvLock(other) },
+    });
+    assert.notEqual(result.status, 0, String(other));
+    assert.ok(result.stderr.includes(`tools/nested/uv.lock has lock revision ${other ?? "none"}`), result.stderr);
+  }
+});
+
+test("callers without a tracked uv lock are unaffected by the fleet uv requirement", () => {
+  for (const scenario of [{}, { installed: "0.12.5", untracked: { "python-libraries/uv.lock": uvLock(3) } }]) {
+    const result = runFleetUvStep(scenario);
+    assert.equal(result.status, 0, result.stderr);
+  }
+});
+
+test("the fleet uv requirement gates every caller before locked installation and matches its documentation", () => {
+  for (const name of ["python-ci.json", "rust-ci.json", "node-ci.json", "container-ci.json"]) {
+    const steps = renderCiContract(REUSABLE_CI, fixture(name)).jobs.find((job) => job.id === "validate").steps;
+    assert.ok(steps.indexOf(UV_STEP) > steps.indexOf("Set up pinned repository tools"), name);
+    assert.ok(steps.indexOf(UV_STEP) < steps.indexOf("Install locked dependencies"), name);
+  }
+  const interfaces = readFileSync(resolve(ROOT, "docs/interfaces.md"), "utf8");
+  const version = fleetUvEnvironment("FLEET_UV_VERSION");
+  for (const marker of [
+    `uv = "${version}"`,
+    `pip install --no-cache-dir uv==${version}`,
+    `\`revision = ${fleetUvEnvironment("FLEET_UV_LOCK_REVISION")}\``,
+    "uv lock --refresh",
+  ]) {
+    assert.ok(interfaces.includes(marker), marker);
+  }
+});
+
 test("extracts local and external Markdown links", () => {
   const markdown = "[docs](docs/README.md)\n[site](https://groovemap.music)\n";
   assert.deepEqual(extractLinks(markdown), ["docs/README.md", "https://groovemap.music"]);

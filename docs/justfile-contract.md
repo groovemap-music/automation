@@ -60,7 +60,7 @@ publication stays in the tag-gated reusable release workflow.
 ## Release notes across `bump`
 
 `bump` must not lose hand-written release notes. Write them with the change, in `CHANGELOG.md`,
-above the latest version:
+above the latest version. At rest, `Unreleased` holds hand-written notes under `### Release notes`:
 
 ```markdown
 ## Unreleased
@@ -69,6 +69,11 @@ above the latest version:
 
 What operators need to know.
 ```
+
+A Commitizen change-type section, such as `### Feat` or `### Fix`, may appear under `Unreleased`
+only as Commitizen writes it: the entries it generates from the commits being released. Do not add,
+reword or annotate entries there; put that text under `### Release notes`. Headings inside the notes
+must be level 4 or lower.
 
 `cz bump --changelog` regenerates that whole section from commit subjects, so a Python provider must
 not call it directly. Vendor
@@ -83,16 +88,28 @@ bump:
 
 It runs `cz bump --version-files-only --changelog --yes --check-consistency` and then:
 
-- moves the `Unreleased` section under the new version heading as `### Release notes`, above the
-  generated change groups. The heading is any level-2 heading containing "Unreleased" that precedes
-  the latest version. Other hand-written level-3 headings, such as `### Fix`, move one level down so
-  they stay inside the notes. Generated entries are added even when a hand-written one says the same;
-- leaves Commitizen's output unchanged when that section is absent or empty;
+- moves the hand-written notes of the `Unreleased` section under the new version heading as one
+  `### Release notes`, above the generated change groups. The section is any level-2 heading
+  containing "Unreleased" that precedes the latest version. The notes are the body of each
+  `### Release notes` subsection plus any text that is not under a change-type heading, in their
+  original order. Other hand-written level-3 sections, such as `### Upgrade steps`, move one level
+  down so they stay inside the notes;
+- drops a change-type section only when Commitizen generated every entry in it again under the same
+  heading, with the same text; only line wrapping and spacing may differ. When nothing else is
+  hand-written, the new version has no `### Release notes`;
+- takes the change-type headings from the `[tool.commitizen]` table of `.cz.toml`, `cz.toml` or
+  `pyproject.toml` (`change_type_map` and `change_type_order`, also under `customize`), defaulting
+  to `BREAKING CHANGE`, `Feat`, `Fix`, `Refactor` and `Perf`. A heading that Commitizen generates
+  for this version counts too. JSON and YAML Commitizen configurations are not read;
+- leaves Commitizen's output unchanged when the `Unreleased` section is absent or empty;
 - restores the original changelog and keeps Commitizen's exit status when the bump fails;
+- restores the original changelog and exits `1` when a change-type section holds anything Commitizen
+  did not generate again, naming each line to move under `### Release notes`;
 - restores the original changelog and exits `1` when the bump does not add exactly one version
-  heading, or when any non-blank, non-heading changelog line would be lost, such as text in another
-  section between `Unreleased` and the latest version. Version files may already be bumped in this
-  case; revert them before retrying.
+  heading for a non-empty `Unreleased` section, or when any other non-blank, non-heading changelog
+  line would be lost, such as text in another section between `Unreleased` and the latest version.
+
+Version files may already be bumped when the wrapper exits `1`; revert them before retrying.
 
 Notes kept under any other heading are not moved to the new version, so rename that heading to
 `## Unreleased`. `bump-preview` writes nothing and needs no wrapper.

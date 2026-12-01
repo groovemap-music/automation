@@ -38,8 +38,10 @@ raise SystemExit(status)
 
 
 class BumpKeepingReleaseNotesTest(unittest.TestCase):
-    def run_bump(self, before: str, generated: str = GENERATED, status: int = 0) -> tuple[int, str, str]:
+    def run_bump(self, before: str, generated: str = GENERATED, status: int = 0, config: dict[str, str] | None = None) -> tuple[int, str, str]:
         with tempfile.TemporaryDirectory() as directory:
+            for name, content in (config or {}).items():
+                (Path(directory) / name).write_text(content, encoding="utf-8")
             changelog = Path(directory) / "CHANGELOG.md"
             changelog.write_text(before, encoding="utf-8")
             command = (sys.executable, "-c", FAKE_CZ, str(changelog), generated, str(status))
@@ -54,18 +56,84 @@ class BumpKeepingReleaseNotesTest(unittest.TestCase):
         expected = f"{PREAMBLE}## v0.2.0 (2026-02-01)\n\n{notes}### Fix\n\n- **deps**: move the pin\n\n{PREVIOUS}"
         self.assertEqual(after, expected)
 
-    def test_release_notes_move_under_the_new_version(self) -> None:
+    def test_release_notes_alone_move_under_the_new_version(self) -> None:
         notes = "### Release notes\n\nMoves the pin. Operators see:\n\n- **Buckets** changed.\n\n"
         self.assert_bumped(f"## Unreleased\n\n{notes}", notes)
 
     def test_prose_without_a_subheading_becomes_release_notes(self) -> None:
         self.assert_bumped("## Unreleased\n\n- Extract the unit.\n\n", "### Release notes\n\n- Extract the unit.\n\n")
 
-    def test_hand_written_change_groups_nest_inside_the_notes(self) -> None:
-        self.assert_bumped(
-            "## Unreleased\n\n### Feat\n\n- **tools**: by hand\n\n### Fix\n\n- **deps**: moved;\n  no visible change.\n\n",
-            "### Release notes\n\n#### Feat\n\n- **tools**: by hand\n\n#### Fix\n\n- **deps**: moved;\n  no visible change.\n\n",
+    def assert_refused(self, unreleased: str, *named: str, config: dict[str, str] | None = None) -> str:
+        before = f"{PREAMBLE}{unreleased}{PREVIOUS}"
+        code, after, stderr = self.run_bump(before, config=config)
+        self.assertEqual((code, after), (1, before))
+        self.assertIn("move each one under '### Release notes'", stderr)
+        for line in named:
+            self.assertIn(line, stderr)
+        return stderr
+
+    def test_release_notes_beside_generated_sections_stay_and_the_sections_are_not_repeated(self) -> None:
+        notes = "### Release notes\n\nMoves the pin.\n\n"
+        for unreleased in (f"{notes}### Fix\n\n- **deps**: move the pin\n\n", f"### Fix\n\n- **deps**: move the pin\n\n{notes}"):
+            with self.subTest(unreleased=unreleased):
+                self.assert_bumped(f"## Unreleased\n\n{unreleased}", notes)
+
+    def test_generated_sections_alone_leave_no_release_notes(self) -> None:
+        for unreleased in ("### Fix\n\n- **deps**: move the pin\n\n", "### Fix\n\n- **deps**: move\n  the   pin\n\n", "### Feat\n\n"):
+            with self.subTest(unreleased=unreleased):
+                self.assert_bumped(f"## Unreleased\n\n{unreleased}", "")
+
+    def test_wrapped_and_repeated_sections_match_each_generated_group(self) -> None:
+        generated = "## v0.2.0 (2026-02-01)\n\n### Feat\n\n- **tools**: add one\n- add two\n\n### Fix\n\n- **deps**: move the pin\n\n"
+        before = f"{PREAMBLE}## Unreleased\n\n### Fix\n\n- **deps**: move the\npin\n\n### Feat\n\n- add two\n- **tools**: add\n  one\n\n{PREVIOUS}"
+        code, after, _ = self.run_bump(before, generated=generated)
+        self.assertEqual((code, after), (0, f"{PREAMBLE}{generated}{PREVIOUS}"))
+
+    def test_a_reworded_entry_restores_and_names_only_the_lines_to_move(self) -> None:
+        stderr = self.assert_refused(
+            "## Unreleased\n\n### Fix\n\n- **deps**: move the pin\n- **deps**: moved;\n  no visible change.\n\n",
+            "under '### Fix': - **deps**: moved;\n",
+            "under '### Fix':   no visible change.\n",
         )
+        self.assertNotIn("move the pin", stderr)
+
+    def test_anything_commitizen_did_not_write_in_a_change_type_section_restores_and_fails(self) -> None:
+        entry = "- **deps**: move the pin"
+        for section, named in (
+            (f"### Fix\n\n{entry}\n\nOperators see no change.", "Operators see no change."),
+            (f"### Fix\n\n{entry}\n\n  Indented detail.", "Indented detail."),
+            (f"### Fix\n\n{entry}\n  - nested detail", "nested detail"),
+            (f"### Fix\n\n#### By hand\n\n{entry}", "#### By hand"),
+            (f"### Fix\n\n```\n{entry}\n```", "```"),
+            (f"### Feat\n\n{entry}", f"under '### Feat': {entry}"),
+            ("### Perf\n\n- faster by hand", "under '### Perf': - faster by hand"),
+            ("### BREAKING CHANGE\n\n- removed by hand", "removed by hand"),
+        ):
+            with self.subTest(section=section):
+                self.assert_refused(f"## Unreleased\n\n### Release notes\n\nKept.\n\n{section}\n\n", named)
+
+    def test_other_level_three_sections_nest_inside_the_notes(self) -> None:
+        self.assert_bumped(
+            "## Unreleased\n\n### Release notes\n\n#### Detail\n\nText.\n\n### Upgrade steps\n\n#### Loaders\n\nStop them.\n\n",
+            "### Release notes\n\n#### Detail\n\nText.\n\n#### Upgrade steps\n\n##### Loaders\n\nStop them.\n\n",
+        )
+
+    def test_change_types_follow_the_commitizen_configuration(self) -> None:
+        renamed = '[tool.commitizen]\nname = "cz_conventional_commits"\nchange_type_map = { fix = "Repairs" }\n'
+        customized = '[tool.commitizen]\nname = "cz_customize"\n[tool.commitizen.customize]\nchange_type_order = ["Chores"]\n'
+        for config, title in (({"pyproject.toml": renamed}, "Repairs"), ({".cz.toml": customized}, "Chores"), ({".cz.toml": "", "pyproject.toml": renamed}, "Repairs")):
+            with self.subTest(config=config):
+                self.assert_refused(f"## Unreleased\n\n### {title}\n\n- by hand\n\n", f"under '### {title}': - by hand", config=config)
+        # A title that this configuration does not use is an ordinary hand-written section.
+        before = f"{PREAMBLE}## Unreleased\n\n### Perf\n\n- by hand\n\n{PREVIOUS}"
+        code, after, _ = self.run_bump(before, config={"pyproject.toml": renamed})
+        self.assertEqual(code, 0)
+        self.assertIn("### Release notes\n\n#### Perf\n\n- by hand\n\n### Fix", after)
+
+    def test_an_unreadable_configuration_restores_and_fails(self) -> None:
+        before = f"{PREAMBLE}## Unreleased\n\nKeep me.\n\n{PREVIOUS}"
+        code, after, _ = self.run_bump(before, config={"pyproject.toml": "[tool.commitizen\n"})
+        self.assertEqual((code, after), (1, before))
 
     def test_a_later_release_notes_heading_is_merged_into_one(self) -> None:
         self.assert_bumped(

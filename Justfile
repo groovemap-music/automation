@@ -13,11 +13,13 @@ check: test
     PYTHONPYCACHEPREFIX=.build/pycache python3 -m py_compile .github/actions/validate-database-fixtures/validate.py
     PYTHONPYCACHEPREFIX=.build/pycache python3 -m py_compile .github/actions/validate-python-policy/validate.py
     PYTHONPYCACHEPREFIX=.build/pycache python3 -m py_compile scripts/publication-hygiene.py
+    PYTHONPYCACHEPREFIX=.build/pycache python3 -m py_compile scripts/bump_keeping_release_notes.py
     node scripts/validate.mjs
 
 test:
     node --test scripts/validate.test.mjs
     python3 scripts/validate-database-fixtures.test.py
+    PYTHONPYCACHEPREFIX=.build/pycache python3 scripts/bump-keeping-release-notes.test.py
     PYTHONPYCACHEPREFIX=.build/pycache python3 scripts/validate-python-policy.test.py
     PYTHONPYCACHEPREFIX=.build/pycache python3 scripts/signed-codecov.test.py
     PYTHONPYCACHEPREFIX=.build/pycache python3 scripts/publication-hygiene.test.py

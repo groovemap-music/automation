@@ -388,6 +388,46 @@ jobs:
         shell: bash
         run: just --list
 
+      # Dependabot runs its own uv, so the repositories follow its version; see docs/interfaces.md.
+      - name: Require the fleet uv version
+        shell: bash
+        env:
+          FLEET_UV_VERSION: "0.13.7"
+          FLEET_UV_LOCK_REVISION: "5"
+        run: |
+          python3 - <<'PY'
+          import os
+          import subprocess
+          import tomllib
+          from pathlib import Path
+
+          tracked = subprocess.run(
+              ["git", "ls-files", "-z", "--", ":(glob)**/uv.lock"], check=True, capture_output=True, text=True
+          ).stdout
+          locks = [path for path in tracked.split("\0") if path]
+          if not locks:
+              raise SystemExit(0)
+
+          version = os.environ["FLEET_UV_VERSION"]
+          revision = int(os.environ["FLEET_UV_LOCK_REVISION"])
+          try:
+              reported = subprocess.run(["uv", "--version"], check=True, capture_output=True, text=True).stdout.split()
+          except (OSError, subprocess.CalledProcessError):
+              reported = []
+          if len(reported) < 2:
+              raise SystemExit(f"fleet uv is {version}, but uv is not available; pin uv in .mise.toml")
+          if reported[1] != version:
+              raise SystemExit(f"fleet uv is {version}, but this job runs uv {reported[1]}; pin uv in .mise.toml")
+
+          for lock in locks:
+              found = tomllib.loads(Path(lock).read_text(encoding="utf-8")).get("revision", "none")
+              if found != revision:
+                  raise SystemExit(
+                      f"{lock} has lock revision {found}, but fleet uv {version} writes {revision}; "
+                      "see the fleet uv version section of the automation interface documentation"
+                  )
+          PY
+
       - name: Install the Rust compiler cache
         if: (inputs.language == 'rust' && inputs.rust-compiler-cache != 'off') || (inputs.language == 'mixed' && inputs.rust-compiler-cache == 'on')
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11

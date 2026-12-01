@@ -359,6 +359,66 @@ job omits the input and preserves its existing artifact name.
 Repository workflows must not add scheduled publication or an unversioned image tag around this
 interface.
 
+## Fleet uv version
+
+Developers, CI, container builds, and Dependabot use **uv 0.13.7**. Its lock format is
+`revision = 5`.
+
+uv keeps a lock's existing revision when a relock changes nothing, but stamps its own revision
+when it rewrites the lock. uv 0.12.21 writes `revision = 3`; uv 0.12.22 introduced
+`revision = 5`. With callers on 0.12.5 and Dependabot on 0.13.7, developer relocks and Dependabot
+updates therefore flipped that line. Replaying Dependabot lock updates with 0.13.7 reproduced its
+`uv.lock` byte for byte; 0.12.5 differed in the revision line.
+
+GitHub chooses Dependabot's uv, which ships inside its updater image, and `dependabot.yml` has no
+setting for it. The fleet version therefore follows Dependabot rather than the newest uv release.
+Do not try to align them with `[tool.uv] required-version`: it only makes a different uv refuse to
+run and cannot change which uv Dependabot ships. Do not ignore or hand-edit lockfile differences.
+
+A caller uses the fleet version in every place that selects uv:
+
+```toml
+# .mise.toml, used by developers and reusable CI
+[tools]
+uv = "0.13.7"
+```
+
+```dockerfile
+# Dockerfile, when the image build installs uv
+RUN pip install --no-cache-dir uv==0.13.7
+```
+
+For a caller that tracks any `uv.lock`, the `Require the fleet uv version` step of reusable CI's
+`validate` job runs after tool setup and before locked installation or any other caller command
+that installs or checks. It fails unless `uv --version` reports exactly the fleet version and every
+tracked `uv.lock` has the fleet revision. It has no inputs or opt-out. Callers without a tracked
+`uv.lock` are unaffected. The step does not inspect Dockerfiles.
+
+### Adopting or moving the version
+
+Callers receive the requirement when they move their reusable CI pin to a revision that contains
+it. In that same change:
+
+1. set the `.mise.toml` pin and any Dockerfile uv install to the fleet version, and run
+   `mise install`;
+2. if a lock has an older revision, run `uv lock --refresh`, because a plain `uv lock` keeps the
+   old revision. Review the diff: with no pending dependency change, moving from revision 3 to 5
+   alters only the revision line;
+3. run `uv lock --check`, then `just check`.
+
+Dependabot moves to newer uv releases on GitHub's schedule. The version it runs appears in the log
+of a `uv` job among a repository's `Dependabot Updates` workflow runs:
+
+```sh
+gh run view <run-id> --repo <owner>/<repository> --log | grep 'Package manager uv'
+```
+
+A newer Dependabot uv that writes the same revision does not fail this step. A Dependabot pull
+request that carries a new revision does fail it. In that case, read the version from the job log,
+change `FLEET_UV_VERSION` and `FLEET_UV_LOCK_REVISION` in `.github/workflows/reusable-ci.yml` and
+this section together, and have each caller repeat the adoption steps. Do not merge the Dependabot
+lock by relaxing the check.
+
 ## Composite actions
 
 `.github/actions/setup-tools` has no inputs or outputs; it installs the caller's `.mise.toml`

@@ -100,6 +100,14 @@ on:
         description: Newline-separated explicit repository-relative coverage report paths.
         required: true
         type: string
+      artifact-paths:
+        description: >-
+          Optional newline-separated explicit repository-relative files or directories (for example
+          screenshots or test-results) retained as a repository-named artifact after validation, on
+          success and on failure, for 14 days. Same path rules as coverage-files; empty retains nothing.
+        required: false
+        default: ""
+        type: string
       coverage-flags:
         description: Codecov flags for the caller repository.
         required: false
@@ -354,6 +362,46 @@ jobs:
               exit 1
             fi
           fi
+
+      - name: Validate extra test-artifact paths
+        id: artifact-paths
+        shell: bash
+        env:
+          ARTIFACT_PATHS: ${{ inputs.artifact-paths }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import PurePosixPath
+
+          def explicit_path(value):
+              if not isinstance(value, str) or not value or value != value.strip():
+                  return False
+              if any(character in value for character in "\r\n,\\*?[]{}"):
+                  return False
+              if value.startswith("!"):
+                  return False
+              path = PurePosixPath(value)
+              if path.is_absolute() or value.startswith("./") or ".." in path.parts:
+                  return False
+              return path.as_posix() == value and value != "."
+
+          raw = os.environ["ARTIFACT_PATHS"].replace("\r\n", "\n")
+          if "\r" in raw:
+              raise SystemExit("artifact-paths must use newline-separated paths")
+          paths = raw.split("\n")
+          if paths and paths[-1] == "":
+              paths.pop()
+          seen = set()
+          for index, path in enumerate(paths):
+              if not explicit_path(path):
+                  raise SystemExit(f"artifact-paths entry {index} is not an explicit repository-relative path")
+              if path in seen:
+                  raise SystemExit(f"artifact-paths contains duplicate path: {path}")
+              seen.add(path)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"paths-json={json.dumps(paths, separators=(',', ':'))}\n")
+          PY
 
       - name: Mint private-library token
         id: app-token
@@ -883,6 +931,75 @@ jobs:
           name: ${{ github.event.repository.name }}-coverage-${{ github.run_id }}
           path: ${{ steps.stage-coverage.outputs.artifact-root }}
           if-no-files-found: error
+          include-hidden-files: true
+          retention-days: 14
+
+      - name: Stage extra test artifacts
+        id: stage-artifacts
+        if: always() && steps.artifact-paths.outcome == 'success' && inputs.artifact-paths != ''
+        shell: bash
+        env:
+          ARTIFACT_PATHS_JSON: ${{ steps.artifact-paths.outputs.paths-json }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import shutil
+          from pathlib import Path, PurePosixPath
+
+          workspace = Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+          staging_root = Path(os.environ["RUNNER_TEMP"]) / "groovemap-test-artifacts"
+          if staging_root.is_symlink():
+              staging_root.unlink()
+          elif staging_root.exists():
+              shutil.rmtree(staging_root)
+          payload_root = staging_root / "workspace"
+          payload_root.mkdir(parents=True)
+
+          def reject_symlinks(source):
+              if source.is_symlink():
+                  raise SystemExit(f"test artifacts must not contain symlinks: {source.relative_to(workspace)}")
+              if source.is_dir():
+                  for current, directories, files in os.walk(source, followlinks=False):
+                      for name in directories + files:
+                          entry = Path(current) / name
+                          if entry.is_symlink():
+                              raise SystemExit(f"test artifacts must not contain symlinks: {entry.relative_to(workspace)}")
+
+          for retained_path in json.loads(os.environ["ARTIFACT_PATHS_JSON"]):
+              relative = PurePosixPath(retained_path)
+              source = workspace.joinpath(*relative.parts)
+              cursor = workspace
+              for part in relative.parts:
+                  cursor /= part
+                  if cursor.is_symlink():
+                      raise SystemExit(f"test artifacts must not traverse symlinks: {retained_path}")
+              if not source.exists():
+                  # A failed run may stop before producing a declared path; that is evidence absence, not a
+                  # reason to hide the original failure, so it is reported and skipped.
+                  print(f"::warning::declared test artifact was not produced: {retained_path}")
+                  continue
+              if not source.resolve(strict=True).is_relative_to(workspace):
+                  raise SystemExit(f"test artifacts escape the workspace: {retained_path}")
+              reject_symlinks(source)
+              destination = payload_root.joinpath(*relative.parts)
+              destination.parent.mkdir(parents=True, exist_ok=True)
+              if source.is_dir():
+                  shutil.copytree(source, destination, dirs_exist_ok=True)
+              else:
+                  shutil.copy2(source, destination)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"artifact-root={staging_root}\n")
+          PY
+
+      - name: Retain extra test artifacts
+        if: always() && steps.stage-artifacts.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ github.event.repository.name }}-artifacts-${{ github.run_id }}
+          path: ${{ steps.stage-artifacts.outputs.artifact-root }}
+          if-no-files-found: warn
           include-hidden-files: true
           retention-days: 14
 

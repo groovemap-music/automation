@@ -47,6 +47,7 @@ const REQUIRED_FILES = [
   "docs/validation.md",
   "fixtures/contracts/container-ci.json",
   "fixtures/contracts/container-release.json",
+  "fixtures/contracts/container-release-arm64.json",
   "fixtures/contracts/browser-ci.json",
   "fixtures/contracts/browser-e2e-matrix-ci.json",
   "fixtures/contracts/node-ci.json",
@@ -560,17 +561,80 @@ export function workflowContractIssues(path, content) {
       "builder: ${{ steps.buildx.outputs.name }}",
       "cache-map: ${{ steps.buildkit-cache.outputs.cache-map }}",
       "skip-extraction: ${{ steps.buildkit-cache-restore.outputs.cache-hit }}",
+      "platforms:",
+      "arm64-runner:",
+      "platform-list=${platform_list}",
+      "push-by-digest=true",
+      "subject-digest: ${{ steps.platform-digest.outputs.digest }}",
+      "subject-digest: ${{ steps.index.outputs.digest }}",
     ]);
-    for (const step of ["Resolve BuildKit cache mounts", "Restore BuildKit cache mounts", "Inject BuildKit cache mounts"]) {
-      if (!stepBlock(content, step).includes("if: inputs.publish-image && inputs.buildkit-cache-mounts != ''")) {
-        errors.push(`${path}: ${step} must be gated on publish-image and a nonempty buildkit-cache-mounts`);
-      }
-    }
+    errors.push(...releasePlatformContractIssues(path, content));
     if (/type=(?:raw|sha)[^\n]*(?:latest|main)|flavor:\s*[\s\S]*latest=true/i.test(content)) {
       errors.push(`${path}: floating or unversioned image tags are prohibited`);
     }
   }
 
+  return errors;
+}
+
+const RELEASE_CACHE_STEPS = ["Resolve BuildKit cache mounts", "Restore BuildKit cache mounts", "Inject BuildKit cache mounts"];
+const SINGLE_PLATFORM_GATE = "inputs.publish-image && inputs.platforms == 'linux/amd64'";
+const MULTI_PLATFORM_GATE = "inputs.publish-image && inputs.platforms != 'linux/amd64'";
+
+// The default linux/amd64 value keeps image publication inside the release job; the multi-platform
+// value moves it to one native-runner job per platform plus an index job. Exactly one path may
+// publish, so every release-job image step carries the single-platform gate and the two
+// multi-platform jobs carry the opposite one.
+function releasePlatformContractIssues(path, content) {
+  const errors = [];
+  const release = jobBlock(content, "release");
+  const image = jobBlock(content, "image");
+  const index = jobBlock(content, "image-index");
+  for (const step of RELEASE_CACHE_STEPS) {
+    if (!stepBlock(release, step).includes(`\n        if: ${SINGLE_PLATFORM_GATE} && inputs.buildkit-cache-mounts != ''\n`)) {
+      errors.push(`${path}: release ${step} must be gated on publish-image, linux/amd64, and a nonempty buildkit-cache-mounts`);
+    }
+    if (!stepBlock(image, step).includes("\n        if: inputs.buildkit-cache-mounts != ''\n")) {
+      errors.push(`${path}: image ${step} must be gated on a nonempty buildkit-cache-mounts`);
+    }
+  }
+  for (const condition of release.matchAll(/^        if: (.*inputs\.publish-image.*)$/gm)) {
+    if (!condition[1].startsWith(SINGLE_PLATFORM_GATE)) {
+      errors.push(`${path}: release image steps must be gated on ${SINGLE_PLATFORM_GATE}: ${condition[1]}`);
+    }
+  }
+  for (const [id, block] of [["image", image], ["image-index", index]]) {
+    if (!block) {
+      errors.push(`${path}: the multi-platform mode needs the ${id} job`);
+      continue;
+    }
+    if (!block.includes(`\n    if: ${MULTI_PLATFORM_GATE}\n`)) {
+      errors.push(`${path}: ${id} must run with exactly ${MULTI_PLATFORM_GATE}`);
+    }
+    if (!/^    timeout-minutes: [1-9][0-9]*$/m.test(block)) errors.push(`${path}: job ${id} must declare an explicit timeout-minutes`);
+  }
+  requireMarkers(errors, `${path} image`, image, [
+    "    needs: release\n",
+    "    runs-on: ${{ matrix.platform == 'linux/arm64' && inputs.arm64-runner || inputs.runner }}\n",
+    "        platform: ${{ fromJSON(needs.release.outputs.platform-list) }}\n",
+    "BUILDKIT_CACHE_RUNNER: ${{ matrix.platform == 'linux/arm64' && inputs.arm64-runner || inputs.runner }}",
+    "platforms: ${{ matrix.platform }}",
+    "outputs: type=image,push-by-digest=true,name-canonical=true,push=true",
+    "provenance: mode=max",
+    "sbom: true",
+    "if-no-files-found: error",
+  ]);
+  if (/^\s+(?:-\s*)?uses:\s+docker\/setup-qemu-action@/m.test(content) || content.includes("tonistiigi/binfmt")) {
+    errors.push(`${path}: image platforms must build on native runners, not under emulation`);
+  }
+  requireMarkers(errors, `${path} image-index`, index, [
+    "    needs: [release, image]\n",
+    "merge-multiple: true",
+    "pattern: ${{ needs.release.outputs.artifact-name }}-image-digest-*",
+  ]);
+  if (inlineProgram(stepBlock(release, "Resolve BuildKit cache mounts")) !== inlineProgram(stepBlock(image, "Resolve BuildKit cache mounts"))) {
+    errors.push(`${path}: the release and image jobs must share one BuildKit cache-mount resolver`);
+  }
   return errors;
 }
 
@@ -720,7 +784,7 @@ function checkContractFixtures(errors) {
     }
   }
 
-  for (const capability of ["python", "rust", "node", "container", "browser", "browser-e2e-matrix", "tag-release"]) {
+  for (const capability of ["python", "rust", "node", "container", "browser", "browser-e2e-matrix", "tag-release", "tag-release-multi-platform"]) {
     if (!capabilities.has(capability)) errors.push(`fixtures/contracts: missing representative ${capability} fixture`);
   }
 }

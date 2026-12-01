@@ -53,6 +53,19 @@ on:
         required: false
         default: false
         type: boolean
+      platforms:
+        description: >-
+          Image platforms: linux/amd64 publishes the single-platform image in the release job;
+          linux/amd64,linux/arm64 builds each platform on a native runner and publishes one
+          multi-platform index.
+        required: false
+        default: linux/amd64
+        type: string
+      arm64-runner:
+        description: Native linux/arm64 runner label used for the arm64 image build.
+        required: false
+        default: ubuntu-24.04-arm
+        type: string
       image-variant:
         description: Optional lowercase suffix; image becomes repository-name-suffix.
         required: false
@@ -111,6 +124,10 @@ jobs:
     name: Attested tag release
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 45
+    outputs:
+      artifact-name: ${{ steps.identity.outputs.artifact-name }}
+      image-name: ${{ steps.identity.outputs.image-name }}
+      platform-list: ${{ steps.identity.outputs.platform-list }}
     steps:
       - name: Enforce version-tag trigger and repository identity
         id: identity
@@ -125,6 +142,7 @@ jobs:
           ARTIFACT_VARIANT: ${{ inputs.artifact-variant }}
           TAG_NAME: ${{ github.ref_name }}
           PUBLISH_IMAGE: ${{ inputs.publish-image }}
+          PLATFORMS: ${{ inputs.platforms }}
         run: |
           if [[ "${EVENT_NAME}" != "push" || ! "${REF}" =~ ^refs/tags/v[0-9] ]]; then
             echo "::error::release is restricted to pushed version tags"
@@ -146,6 +164,18 @@ jobs:
             echo "::error::artifact-variant must be a lowercase hyphen-separated slug"
             exit 1
           fi
+          case "${PLATFORMS}" in
+            linux/amd64) platform_list='["linux/amd64"]' ;;
+            linux/amd64,linux/arm64) platform_list='["linux/amd64","linux/arm64"]' ;;
+            *)
+              echo "::error::platforms must be linux/amd64 or linux/amd64,linux/arm64"
+              exit 1
+              ;;
+          esac
+          if [[ "${PLATFORMS}" != "linux/amd64" && "${PUBLISH_IMAGE}" != "true" ]]; then
+            echo "::error::a multi-platform platforms value requires publish-image"
+            exit 1
+          fi
           image_name="${REPOSITORY_NAME}"
           if [[ -n "${IMAGE_VARIANT}" ]]; then
             image_name="${REPOSITORY_NAME}-${IMAGE_VARIANT}"
@@ -154,8 +184,11 @@ jobs:
           if [[ -n "${ARTIFACT_VARIANT}" ]]; then
             artifact_name="${artifact_name}-${ARTIFACT_VARIANT}"
           fi
-          echo "image-name=${image_name}" >> "${GITHUB_OUTPUT}"
-          echo "artifact-name=${artifact_name}" >> "${GITHUB_OUTPUT}"
+          {
+            echo "image-name=${image_name}"
+            echo "artifact-name=${artifact_name}"
+            echo "platform-list=${platform_list}"
+          } >> "${GITHUB_OUTPUT}"
 
       - name: Check out tagged source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -265,12 +298,12 @@ jobs:
           retention-days: 30
 
       - name: Prepare Docker build context
-        if: inputs.publish-image && inputs.prepare-image-command != ''
+        if: inputs.publish-image && inputs.platforms == 'linux/amd64' && inputs.prepare-image-command != ''
         shell: bash
         run: ${{ inputs.prepare-image-command }}
 
       - name: Log in to GHCR
-        if: inputs.publish-image
+        if: inputs.publish-image && inputs.platforms == 'linux/amd64'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
@@ -279,7 +312,7 @@ jobs:
 
       - name: Generate version-only image metadata
         id: metadata
-        if: inputs.publish-image
+        if: inputs.publish-image && inputs.platforms == 'linux/amd64'
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ghcr.io/${{ github.repository_owner }}/${{ steps.identity.outputs.image-name }}
@@ -294,12 +327,12 @@ jobs:
 
       - name: Set up Docker Buildx
         id: buildx
-        if: inputs.publish-image
+        if: inputs.publish-image && inputs.platforms == 'linux/amd64'
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Read reproducible build metadata
         id: build-metadata
-        if: inputs.publish-image
+        if: inputs.publish-image && inputs.platforms == 'linux/amd64'
         shell: bash
         run: |
           build_date="$(git show -s --format=%cI "${GITHUB_SHA}")"
@@ -307,7 +340,7 @@ jobs:
 
       - name: Resolve BuildKit cache mounts
         id: buildkit-cache
-        if: inputs.publish-image && inputs.buildkit-cache-mounts != ''
+        if: inputs.publish-image && inputs.platforms == 'linux/amd64' && inputs.buildkit-cache-mounts != ''
         shell: bash
         env:
           BUILDKIT_CACHE_MOUNTS: ${{ inputs.buildkit-cache-mounts }}
@@ -362,7 +395,7 @@ jobs:
 
       - name: Restore BuildKit cache mounts
         id: buildkit-cache-restore
-        if: inputs.publish-image && inputs.buildkit-cache-mounts != ''
+        if: inputs.publish-image && inputs.platforms == 'linux/amd64' && inputs.buildkit-cache-mounts != ''
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.buildkit-cache.outputs.paths }}
@@ -371,7 +404,7 @@ jobs:
             ${{ steps.buildkit-cache.outputs.key-prefix }}-
 
       - name: Inject BuildKit cache mounts
-        if: inputs.publish-image && inputs.buildkit-cache-mounts != ''
+        if: inputs.publish-image && inputs.platforms == 'linux/amd64' && inputs.buildkit-cache-mounts != ''
         uses: reproducible-containers/buildkit-cache-dance@5422eac04292c961a382e0f584ea0f03ad9da723 # v3.4.0
         with:
           builder: ${{ steps.buildx.outputs.name }}
@@ -380,7 +413,7 @@ jobs:
 
       - name: Build and publish versioned image
         id: image
-        if: inputs.publish-image
+        if: inputs.publish-image && inputs.platforms == 'linux/amd64'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: ${{ inputs.build-context }}
@@ -398,7 +431,7 @@ jobs:
           sbom: true
 
       - name: Attest published image
-        if: inputs.publish-image
+        if: inputs.publish-image && inputs.platforms == 'linux/amd64'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ghcr.io/${{ github.repository_owner }}/${{ steps.identity.outputs.image-name }}
@@ -411,3 +444,475 @@ jobs:
         env:
           APP_TOKEN: ${{ steps.app-token.outputs.token }}
         run: git config --global --remove-section "url.https://x-access-token:${APP_TOKEN}@github.com/" || true
+
+  image:
+    name: Native ${{ matrix.platform }} image
+    needs: release
+    if: inputs.publish-image && inputs.platforms != 'linux/amd64'
+    runs-on: ${{ matrix.platform == 'linux/arm64' && inputs.arm64-runner || inputs.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: true
+      matrix:
+        platform: ${{ fromJSON(needs.release.outputs.platform-list) }}
+    steps:
+      - name: Verify native image runner
+        id: platform
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          RUNNER_ARCHITECTURE: ${{ runner.arch }}
+          RUNNER_OPERATING_SYSTEM: ${{ runner.os }}
+        run: |
+          case "${PLATFORM}" in
+            linux/amd64) expected_architecture=X64 ;;
+            linux/arm64) expected_architecture=ARM64 ;;
+            *)
+              echo "::error::unsupported image platform: ${PLATFORM}"
+              exit 1
+              ;;
+          esac
+          if [[ "${RUNNER_OPERATING_SYSTEM}" != "Linux" || "${RUNNER_ARCHITECTURE}" != "${expected_architecture}" ]]; then
+            echo "::error::${PLATFORM} must build on a native Linux ${expected_architecture} runner, not ${RUNNER_OPERATING_SYSTEM} ${RUNNER_ARCHITECTURE}"
+            exit 1
+          fi
+          echo "slug=${PLATFORM//\//-}" >> "${GITHUB_OUTPUT}"
+
+      - name: Check out tagged source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          ref: ${{ github.ref }}
+
+      - name: Set up pinned repository tools
+        uses: jdx/mise-action@90f833d396d0cc3674b631d2d225e306476c303a # v5.2.10
+        with:
+          install: true
+          cache: true
+
+      - name: Validate private-library inputs and fail closed
+        if: inputs.requires-private-library
+        shell: bash
+        env:
+          PRIVATE_LIBRARY_CLIENT_ID: ${{ inputs.private-library-client-id }}
+          PRIVATE_LIBRARY_PRIVATE_KEY: ${{ secrets.PRIVATE_LIBRARY_PRIVATE_KEY }}
+          PRIVATE_LIBRARY_REVISION: ${{ inputs.private-library-revision }}
+        run: |
+          if [[ ! "${PRIVATE_LIBRARY_REVISION}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::private-library-revision must be a full lowercase commit SHA"
+            exit 1
+          fi
+          if [[ -z "${PRIVATE_LIBRARY_CLIENT_ID}" || -z "${PRIVATE_LIBRARY_PRIVATE_KEY}" ]]; then
+            echo "::error::private-library GitHub App credentials are required"
+            exit 1
+          fi
+
+      - name: Mint private-library token
+        id: app-token
+        if: inputs.requires-private-library
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ inputs.private-library-client-id }}
+          private-key: ${{ secrets.PRIVATE_LIBRARY_PRIVATE_KEY }}
+          owner: groovemap-music
+          repositories: python-libraries
+
+      - name: Check out pinned private library
+        if: inputs.requires-private-library
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: groovemap-music/python-libraries
+          ref: ${{ inputs.private-library-revision }}
+          token: ${{ steps.app-token.outputs.token }}
+          path: python-libraries
+
+      - name: Authorize private Git dependencies
+        if: inputs.requires-private-library
+        shell: bash
+        env:
+          APP_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          git config --global url."https://x-access-token:${APP_TOKEN}@github.com/".insteadOf "https://github.com/"
+          echo "GROOVEMAP_RUNTIME_REPO=${GITHUB_WORKSPACE}/python-libraries" >> "${GITHUB_ENV}"
+          echo "GROOVEMAP_LIBRARIES_REPO=${GITHUB_WORKSPACE}/python-libraries" >> "${GITHUB_ENV}"
+
+      - name: Install locked dependencies
+        shell: bash
+        run: ${{ inputs.setup-command }}
+
+      - name: Prepare Docker build context
+        if: inputs.prepare-image-command != ''
+        shell: bash
+        run: ${{ inputs.prepare-image-command }}
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Generate version-only image metadata
+        id: metadata
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/${{ needs.release.outputs.image-name }}
+          tags: |
+            type=ref,event=tag
+          flavor: |
+            latest=false
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ github.ref_name }}
+
+      - name: Set up Docker Buildx
+        id: buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Read reproducible build metadata
+        id: build-metadata
+        shell: bash
+        run: |
+          build_date="$(git show -s --format=%cI "${GITHUB_SHA}")"
+          echo "date=${build_date}" >> "${GITHUB_OUTPUT}"
+
+      - name: Resolve BuildKit cache mounts
+        id: buildkit-cache
+        if: inputs.buildkit-cache-mounts != ''
+        shell: bash
+        env:
+          BUILDKIT_CACHE_MOUNTS: ${{ inputs.buildkit-cache-mounts }}
+          BUILDKIT_CACHE_IMAGE_NAME: ${{ needs.release.outputs.image-name }}
+          BUILDKIT_CACHE_RUNNER: ${{ matrix.platform == 'linux/arm64' && inputs.arm64-runner || inputs.runner }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+
+          raw = os.environ["BUILDKIT_CACHE_MOUNTS"]
+          try:
+              mounts = json.loads(raw)
+          except json.JSONDecodeError:
+              print("::error::buildkit-cache-mounts must be valid JSON")
+              sys.exit(1)
+          if not isinstance(mounts, dict) or not mounts:
+              print("::error::buildkit-cache-mounts must be a nonempty JSON object")
+              sys.exit(1)
+
+          identifier = re.compile(r"^[a-z0-9]+(?:[._-][a-z0-9]+)*$")
+          cache_map = {}
+          paths = []
+          for name in sorted(mounts):
+              target = mounts[name]
+              if not identifier.match(name):
+                  print(f"::error::buildkit-cache-mounts id must be a lowercase slug: {name}")
+                  sys.exit(1)
+              if not isinstance(target, str) or not target.startswith("/") or ".." in target.split("/"):
+                  print("::error::buildkit-cache-mounts target must be an absolute container path")
+                  sys.exit(1)
+              path = f".buildkit-cache/{name}"
+              os.makedirs(path, exist_ok=True)
+              cache_map[path] = target
+              paths.append(path)
+
+          image_name = os.environ["BUILDKIT_CACHE_IMAGE_NAME"]
+          runner_slug = re.sub(r"[^a-z0-9]+", "-", os.environ["BUILDKIT_CACHE_RUNNER"].lower()).strip("-")
+          key_prefix = "buildkit-mounts-{}-{}-{}".format("-".join(sorted(mounts)), image_name, runner_slug)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write("paths<<GROOVEMAP_BUILDKIT_PATHS\n")
+              output.write("\n".join(paths))
+              output.write("\nGROOVEMAP_BUILDKIT_PATHS\n")
+              output.write("cache-map<<GROOVEMAP_BUILDKIT_MAP\n")
+              output.write(json.dumps(cache_map, indent=2, sort_keys=True))
+              output.write("\nGROOVEMAP_BUILDKIT_MAP\n")
+              output.write(f"key-prefix={key_prefix}\n")
+          PY
+
+      - name: Restore BuildKit cache mounts
+        id: buildkit-cache-restore
+        if: inputs.buildkit-cache-mounts != ''
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.buildkit-cache.outputs.paths }}
+          key: ${{ steps.buildkit-cache.outputs.key-prefix }}-${{ hashFiles(inputs.dockerfile) }}
+          restore-keys: |
+            ${{ steps.buildkit-cache.outputs.key-prefix }}-
+
+      - name: Inject BuildKit cache mounts
+        if: inputs.buildkit-cache-mounts != ''
+        uses: reproducible-containers/buildkit-cache-dance@5422eac04292c961a382e0f584ea0f03ad9da723 # v3.4.0
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          cache-map: ${{ steps.buildkit-cache.outputs.cache-map }}
+          skip-extraction: ${{ steps.buildkit-cache-restore.outputs.cache-hit }}
+
+      - name: Build and push platform image by digest
+        id: image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ inputs.build-context }}
+          file: ${{ inputs.dockerfile }}
+          platforms: ${{ matrix.platform }}
+          tags: ghcr.io/${{ github.repository_owner }}/${{ needs.release.outputs.image-name }}
+          outputs: type=image,push-by-digest=true,name-canonical=true,push=true
+          labels: ${{ steps.metadata.outputs.labels }}
+          build-args: |
+            BUILD_DATE=${{ steps.build-metadata.outputs.date }}
+            VCS_REF=${{ github.sha }}
+            VERSION=${{ github.ref_name }}
+          cache-from: type=gha,scope=${{ needs.release.outputs.image-name }}-${{ steps.platform.outputs.slug }}
+          cache-to: type=gha,mode=max,scope=${{ needs.release.outputs.image-name }}-${{ steps.platform.outputs.slug }}
+          provenance: mode=max
+          sbom: true
+
+      - name: Resolve platform manifest digest
+        id: platform-digest
+        shell: bash
+        env:
+          IMAGE: ghcr.io/${{ github.repository_owner }}/${{ needs.release.outputs.image-name }}
+          BUILD_DIGEST: ${{ steps.image.outputs.digest }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+
+          ATTESTATION = "attestation-manifest"
+          INDEX_TYPES = {
+              "application/vnd.oci.image.index.v1+json",
+              "application/vnd.docker.distribution.manifest.list.v2+json",
+          }
+          digest_pattern = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+          def fail(message):
+              print(f"::error::{message}")
+              sys.exit(1)
+
+          build_digest = os.environ["BUILD_DIGEST"]
+          if not digest_pattern.match(build_digest):
+              fail("the platform build did not report an immutable sha256 digest")
+          os_name, architecture = os.environ["PLATFORM"].split("/", 1)
+          reference = f"{os.environ['IMAGE']}@{build_digest}"
+          raw = subprocess.run(
+              ["docker", "buildx", "imagetools", "inspect", "--raw", reference],
+              check=True,
+              capture_output=True,
+              text=True,
+          ).stdout
+          document = json.loads(raw)
+          if document.get("mediaType") not in INDEX_TYPES:
+              fail("the platform build must push an index carrying its BuildKit provenance")
+          manifests = document.get("manifests", [])
+          images = [
+              entry for entry in manifests
+              if entry.get("annotations", {}).get("vnd.docker.reference.type") != ATTESTATION
+          ]
+          matching = [
+              entry for entry in images
+              if entry.get("platform", {}).get("os") == os_name
+              and entry.get("platform", {}).get("architecture") == architecture
+          ]
+          if len(images) != 1 or len(matching) != 1:
+              fail(f"the platform build must contain exactly one {os_name}/{architecture} image manifest")
+          digest = matching[0].get("digest", "")
+          if not digest_pattern.match(digest):
+              fail("the platform image manifest digest is not an immutable sha256 digest")
+          provenance = [
+              entry for entry in manifests
+              if entry.get("annotations", {}).get("vnd.docker.reference.type") == ATTESTATION
+              and entry.get("annotations", {}).get("vnd.docker.reference.digest") == digest
+          ]
+          if len(provenance) != 1:
+              fail(f"the {os_name}/{architecture} image manifest has no BuildKit provenance attestation")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"digest={digest}\n")
+          PY
+
+      - name: Attest platform image
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/${{ github.repository_owner }}/${{ needs.release.outputs.image-name }}
+          subject-digest: ${{ steps.platform-digest.outputs.digest }}
+          push-to-registry: true
+
+      - name: Record platform build digest
+        shell: bash
+        env:
+          BUILD_DIGEST: ${{ steps.image.outputs.digest }}
+          PLATFORM_SLUG: ${{ steps.platform.outputs.slug }}
+        run: |
+          mkdir -p "${RUNNER_TEMP}/image-digests"
+          printf '%s\n' "${BUILD_DIGEST}" > "${RUNNER_TEMP}/image-digests/${PLATFORM_SLUG}"
+
+      - name: Retain platform build digest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ needs.release.outputs.artifact-name }}-image-digest-${{ steps.platform.outputs.slug }}
+          path: ${{ runner.temp }}/image-digests/${{ steps.platform.outputs.slug }}
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Remove private Git credentials
+        if: always() && inputs.requires-private-library
+        shell: bash
+        env:
+          APP_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: git config --global --remove-section "url.https://x-access-token:${APP_TOKEN}@github.com/" || true
+
+  image-index:
+    name: Multi-platform image index
+    needs: [release, image]
+    if: inputs.publish-image && inputs.platforms != 'linux/amd64'
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 15
+    steps:
+      - name: Download platform build digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ${{ needs.release.outputs.artifact-name }}-image-digest-*
+          path: ${{ runner.temp }}/image-digests
+          merge-multiple: true
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Generate version-only image metadata
+        id: metadata
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/${{ needs.release.outputs.image-name }}
+          tags: |
+            type=ref,event=tag
+          flavor: |
+            latest=false
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ github.ref_name }}
+
+      - name: Set up Docker Buildx
+        id: buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Create and verify multi-platform image index
+        id: index
+        shell: bash
+        env:
+          IMAGE: ghcr.io/${{ github.repository_owner }}/${{ needs.release.outputs.image-name }}
+          PLATFORM_LIST: ${{ needs.release.outputs.platform-list }}
+          IMAGE_TAGS: ${{ steps.metadata.outputs.tags }}
+          DIGEST_DIRECTORY: ${{ runner.temp }}/image-digests
+          IMAGE_SOURCE: ${{ github.server_url }}/${{ github.repository }}
+          IMAGE_REVISION: ${{ github.sha }}
+          IMAGE_VERSION: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import tempfile
+
+          ATTESTATION = "attestation-manifest"
+          INDEX_TYPES = {
+              "application/vnd.oci.image.index.v1+json",
+              "application/vnd.docker.distribution.manifest.list.v2+json",
+          }
+          digest_pattern = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+          def fail(message):
+              print(f"::error::{message}")
+              sys.exit(1)
+
+          def verify(document, platforms, source):
+              if document.get("mediaType") not in INDEX_TYPES:
+                  fail(f"the {source} image is not a multi-platform index")
+              manifests = document.get("manifests", [])
+              images = {}
+              for entry in manifests:
+                  if entry.get("annotations", {}).get("vnd.docker.reference.type") == ATTESTATION:
+                      continue
+                  platform = entry.get("platform", {})
+                  name = f"{platform.get('os')}/{platform.get('architecture')}"
+                  if name in images:
+                      fail(f"the {source} index lists {name} more than once")
+                  images[name] = entry.get("digest", "")
+              if sorted(images) != sorted(platforms):
+                  fail(f"the {source} index must contain exactly {', '.join(platforms)}, not {', '.join(sorted(images)) or 'nothing'}")
+              for name, digest in sorted(images.items()):
+                  attested = [
+                      entry for entry in manifests
+                      if entry.get("annotations", {}).get("vnd.docker.reference.type") == ATTESTATION
+                      and entry.get("annotations", {}).get("vnd.docker.reference.digest") == digest
+                  ]
+                  if len(attested) != 1:
+                      fail(f"the {source} index has no BuildKit provenance attestation for {name}")
+
+          image = os.environ["IMAGE"]
+          platforms = json.loads(os.environ["PLATFORM_LIST"])
+          slugs = {platform.replace("/", "-"): platform for platform in platforms}
+          directory = os.environ["DIGEST_DIRECTORY"]
+          present = sorted(os.listdir(directory)) if os.path.isdir(directory) else []
+          if present != sorted(slugs):
+              fail(f"expected platform build digests for {', '.join(sorted(slugs))}, found {', '.join(present) or 'none'}")
+          sources = []
+          for slug in sorted(slugs):
+              with open(os.path.join(directory, slug), encoding="utf-8") as handle:
+                  digest = handle.read().strip()
+              if not digest_pattern.match(digest):
+                  fail(f"the {slugs[slug]} build digest is not an immutable sha256 digest")
+              sources.append(f"{image}@{digest}")
+
+          tags = [line.strip() for line in os.environ["IMAGE_TAGS"].splitlines() if line.strip()]
+          if not tags or any(not tag.startswith(f"{image}:") for tag in tags):
+              fail("the index must be tagged only with the image's version tag")
+
+          command = ["docker", "buildx", "imagetools", "create"]
+          for key, variable in (
+              ("source", "IMAGE_SOURCE"),
+              ("revision", "IMAGE_REVISION"),
+              ("version", "IMAGE_VERSION"),
+          ):
+              command += ["--annotation", f"index:org.opencontainers.image.{key}={os.environ[variable]}"]
+          for tag in tags:
+              command += ["--tag", tag]
+
+          planned = subprocess.run(command + ["--dry-run", *sources], check=True, capture_output=True, text=True).stdout
+          verify(json.loads(planned), platforms, "planned")
+
+          with tempfile.TemporaryDirectory() as scratch:
+              metadata_path = os.path.join(scratch, "metadata.json")
+              subprocess.run(command + ["--metadata-file", metadata_path, *sources], check=True)
+              with open(metadata_path, encoding="utf-8") as handle:
+                  digest = json.load(handle).get("containerimage.digest", "")
+          if not digest_pattern.match(digest):
+              fail("the published index did not report an immutable sha256 digest")
+          published = subprocess.run(
+              ["docker", "buildx", "imagetools", "inspect", "--raw", f"{image}@{digest}"],
+              check=True,
+              capture_output=True,
+              text=True,
+          ).stdout
+          verify(json.loads(published), platforms, "published")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"digest={digest}\n")
+          PY
+
+      - name: Attest published image index
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/${{ github.repository_owner }}/${{ needs.release.outputs.image-name }}
+          subject-digest: ${{ steps.index.outputs.digest }}
+          push-to-registry: true

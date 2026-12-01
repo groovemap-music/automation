@@ -105,6 +105,10 @@ It runs `cz bump --version-files-only --changelog --yes --check-consistency` and
 - restores the original changelog and keeps Commitizen's exit status when the bump fails;
 - restores the original changelog and exits `1` when a change-type section holds anything Commitizen
   did not generate again, naming each line to move under `### Release notes`;
+- restores the original changelog and exits `1` when a hand-written line under `Unreleased` repeats an
+  entry Commitizen generated for the new version, naming each line to drop. Line wrapping, the
+  list marker and the `- **scope**:` prefix are ignored; a reworded entry is kept, because it needs
+  human judgement;
 - restores the original changelog and exits `1` when the bump does not add exactly one version
   heading for a non-empty `Unreleased` section, or when any other non-blank, non-heading changelog
   line would be lost, such as text in another section between `Unreleased` and the latest version.

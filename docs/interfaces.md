@@ -17,7 +17,7 @@ The manifest's complete optional input set is `runner` (`ubuntu-24.04`),
 `rust-compiler-cache` (`auto`), `sccache-gha-version` (empty), `image-command` (empty),
 `integration-command` (empty), all four `e2e-*` commands (empty), `e2e-matrix` (`false`),
 `coverage-flags` (`unit`),
-`browser-coverage-mapping` (empty), `upload-codecov` (`false`),
+`artifact-paths` (empty), `browser-coverage-mapping` (empty), `upload-codecov` (`false`),
 `requires-private-library` (`false`), `private-library-client-id` (empty), and
 `private-library-revision` (empty). Values in parentheses are defaults. The two optional secrets are
 `PRIVATE_LIBRARY_PRIVATE_KEY` and `CODECOV_TOKEN`. The workflow requests only `contents: read` and
@@ -69,6 +69,21 @@ validation, the workflow deterministically joins the same ordered paths with com
 interpret a multiline scalar or on artifact upload to interpret comma-separated paths. Automatic
 Codecov report search is disabled, so the generic upload contains exactly that validated comma
 list even when browser reports are also present in the workspace.
+
+`artifact-paths` is an optional newline-separated list of explicit repository-relative files or
+directories, such as screenshots or `test-results/` output, that callers want kept for debugging.
+It uses the same path rules as `coverage-files`: empty entries, duplicates, globs, commas, absolute
+paths, parent traversal, trailing slashes, non-canonical paths, and a leading `!` fail the
+`Validate extra test-artifact paths` step before any test runs. The default empty value
+changes nothing. When set, the workflow copies each declared path that exists into a staging root
+and uploads it as the `<repository>-artifacts-<run_id>` artifact, retained for 14 days. The
+upload runs with `always()` after the stage step succeeds, so evidence is kept whether validation
+passed or failed. A declared path that a failed run never produced is reported as a workflow
+warning and skipped, so it cannot hide the original failure. A symlink inside a declared path
+fails the staging step closed. These steps run in the Required validation job; in `e2e-matrix`
+mode the per-browser jobs do not retain `artifact-paths`; they keep only their mapped LCOV and
+failure-artifact evidence.
+Evidence steps never turn a failed validation green.
 
 Browser repositories that upload coverage also provide `browser-coverage-mapping` as a JSON array.
 Every entry contains exactly `project`, `lcov`, and `artifacts`:

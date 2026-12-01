@@ -376,6 +376,10 @@ export function workflowContractIssues(path, content) {
       "package-command:",
       "install-command:",
       "coverage-files:",
+      "artifact-paths:",
+      "Validate extra test-artifact paths",
+      "Stage extra test artifacts",
+      "Retain extra test artifacts",
       "browser-coverage-mapping:",
       "e2e-setup-command:",
       "e2e-instrument-command:",
@@ -495,6 +499,25 @@ export function workflowContractIssues(path, content) {
       "Retain coverage evidence",
       "always() && steps.stage-coverage.outcome == 'success'",
     );
+    requireStepCondition(
+      errors,
+      path,
+      content,
+      "Stage extra test artifacts",
+      "always() && steps.artifact-paths.outcome == 'success' && inputs.artifact-paths != ''",
+    );
+    requireStepCondition(
+      errors,
+      path,
+      content,
+      "Retain extra test artifacts",
+      "always() && steps.stage-artifacts.outcome == 'success'",
+    );
+    requireStepMarkers(errors, path, content, "Retain extra test artifacts", [
+      "name: ${{ github.event.repository.name }}-artifacts-${{ github.run_id }}",
+      "path: ${{ steps.stage-artifacts.outputs.artifact-root }}",
+      "retention-days: 14",
+    ]);
     requireStepCondition(
       errors,
       path,

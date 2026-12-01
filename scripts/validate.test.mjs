@@ -1869,3 +1869,74 @@ test("the exposure scan skips a locally git-ignored directory but still reports 
     rmSync(visibleDir, { recursive: true, force: true });
   }
 });
+
+test("validates optional extra test-artifact paths and retains them on success and failure", () => {
+  const empty = runStepBash("validate", "Validate extra test-artifact paths", { ARTIFACT_PATHS: "" });
+  assert.equal(empty.status, 0, empty.stderr);
+  assert.match(empty.output, /^paths-json=\[\]$/m);
+
+  const declared = "test-results/image-themes\nscreenshots/login.png";
+  const accepted = runStepBash("validate", "Validate extra test-artifact paths", { ARTIFACT_PATHS: declared });
+  assert.equal(accepted.status, 0, accepted.stderr);
+  assert.match(accepted.output, /^paths-json=\["test-results\/image-themes","screenshots\/login\.png"\]$/m);
+
+  for (const bad of [
+    "/abs/path",
+    "../escape",
+    "./relative",
+    "shots/",
+    "shots/*.png",
+    "a,b",
+    "!excluded",
+    "dup.png\ndup.png",
+    "one.png\n\ntwo.png",
+    " padded.png",
+    "carriage\rreturn.png",
+  ]) {
+    const rejected = runStepBash("validate", "Validate extra test-artifact paths", { ARTIFACT_PATHS: bad });
+    assert.notEqual(rejected.status, 0, `${JSON.stringify(bad)} must be rejected`);
+  }
+
+  const validateJob = parseWorkflowDefinition(REUSABLE_CI).jobs.find((job) => job.id === "validate");
+  const retain = validateJob.steps.find((step) => step.name === "Retain extra test artifacts");
+  assert.match(retain.raw, /^        if: always\(\) && steps\.stage-artifacts\.outcome == 'success'$/m);
+  assert.match(retain.raw, /^          if-no-files-found: warn$/m);
+  assert.match(retain.raw, /^          retention-days: 14$/m);
+});
+
+test("stages declared test artifacts that exist and rejects symlinks inside them", () => {
+  const directory = mkdtempSync(resolve(tmpdir(), "groovemap-artifact-stage-"));
+  const workspace = resolve(directory, "workspace");
+  const runnerTemp = resolve(directory, "runner");
+  const output = resolve(directory, "github-output");
+  try {
+    mkdirSync(resolve(workspace, "test-results/image-themes"), { recursive: true });
+    mkdirSync(runnerTemp);
+    writeFileSync(resolve(workspace, "test-results/image-themes/dark.png"), "synthetic");
+    const environment = {
+      GITHUB_WORKSPACE: workspace,
+      RUNNER_TEMP: runnerTemp,
+      GITHUB_OUTPUT: output,
+      ARTIFACT_PATHS_JSON: JSON.stringify(["test-results/image-themes", "missing/never-produced.png"]),
+    };
+    const staged = runWorkflowPythonStep("Stage extra test artifacts", environment);
+    assert.equal(staged.status, 0, staged.stderr);
+    assert.match(staged.stdout + staged.stderr, /::warning::declared test artifact was not produced: missing\/never-produced\.png/);
+    const root = resolve(runnerTemp, "groovemap-test-artifacts");
+    assert.equal(
+      readFileSync(resolve(root, "workspace/test-results/image-themes/dark.png"), "utf8"),
+      "synthetic",
+    );
+    assert.match(readFileSync(output, "utf8"), new RegExp(`^artifact-root=${root.replaceAll("/", "\\/")}$`, "m"));
+
+    symlinkSync("/etc/hosts", resolve(workspace, "test-results/image-themes/leak.png"));
+    const linked = runWorkflowPythonStep("Stage extra test artifacts", {
+      ...environment,
+      GITHUB_OUTPUT: resolve(directory, "second-output"),
+    });
+    assert.notEqual(linked.status, 0, "a symlink inside a declared artifact directory must fail closed");
+    assert.match(linked.stderr, /must not contain symlinks/);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});

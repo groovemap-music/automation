@@ -59,6 +59,15 @@ is empty by default, and builds that omit it keep the `type=gha` layer cache and
 steps. The cache key, restore keys, and build-context advice are in the
 [tag release](docs/interfaces.md#tag-release) section of the interface guide.
 
+## Release image platforms
+
+Images are published for `linux/amd64` by default. Set `platforms: linux/amd64,linux/arm64` next
+to `publish-image: true` to publish one multi-platform index instead: each platform builds on its
+own native runner (never under emulation), keeps its own provenance attestations, and the version
+tag is pushed only after both platforms build. Runner choice, verification, build-time
+expectations, and Python and Rust guidance are in the
+[multi-platform images](docs/interfaces.md#multi-platform-images) section of the interface guide.
+
 ## Rust compiler cache
 
 Callers that build Rust get the `sccache` compiler cache backed by the GitHub Actions cache, so a

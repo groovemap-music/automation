@@ -295,11 +295,13 @@ Its required inputs are `repository-name`, `setup-command`, `check-command`, `re
 `artifact-path`. Optional inputs and defaults are `runner` (`ubuntu-24.04`), `artifact-variant`
 (empty), `checksums-path` (`dist/SHA256SUMS`), `notices-path`
 (`dist/THIRD_PARTY_NOTICES.json`), `sbom-path` (`dist/sbom.json`), `publish-image` (`false`),
-`image-variant` (empty), `build-context` (`.`), `dockerfile` (`Dockerfile`),
+`platforms` (`linux/amd64`), `arm64-runner` (`ubuntu-24.04-arm`), `image-variant` (empty),
+`build-context` (`.`), `dockerfile` (`Dockerfile`),
 `buildkit-cache-mounts` (empty), `prepare-image-command` (empty),
 `requires-private-library` (`false`), `private-library-client-id` (empty), and
 `private-library-revision` (empty). `PRIVATE_LIBRARY_PRIVATE_KEY` is the only declared secret. The
-workflow has no caller-visible outputs and requests `contents: read`, plus `attestations: write`,
+workflow has no caller-visible outputs (its `release` job outputs only feed its own image jobs) and
+requests `contents: read`, plus `attestations: write`,
 `id-token: write`, and `packages: write` for its release evidence and optional image path.
 
 When `publish-image` is true, the image is
@@ -321,6 +323,94 @@ must equal the `--mount=type=cache,target=` path in the caller's Dockerfile, and
 exclude `.buildkit-cache/` from their Docker build context. The input is empty by default, in which
 case the release performs no cache or injection step and keeps the `type=gha` layer cache it already
 used.
+
+### Multi-platform images
+
+`platforms` accepts exactly two values. The default, `linux/amd64`, keeps the single-platform image
+that the `release` job builds and publishes itself, with the steps, tags, cache, and attestations
+described above. `linux/amd64,linux/arm64` publishes one multi-platform index for the same version
+tag instead. Any other value, including a different order, added spaces, or `linux/arm64` alone,
+fails in the identity step before release work begins, and so does the multi-platform value
+without `publish-image: true`.
+
+With the multi-platform value the `release` job still validates the tag, runs `check-command`, and
+produces, verifies, attests, and retains the release artifacts, but publishes no image. Two jobs
+then run after it:
+
+1. `image` runs once per platform, on `runner` for `linux/amd64` and on `arm64-runner` for
+   `linux/arm64`. Its first step fails unless the runner is native Linux of the platform's
+   architecture, so no platform is ever built under QEMU emulation. Each run checks out the tag,
+   repeats the private-library steps, `setup-command`, and `prepare-image-command`, restores its
+   own BuildKit cache mounts, and pushes its platform image by digest only, untagged, with BuildKit
+   SBOM and `mode=max` provenance. It then resolves the platform image manifest inside that push,
+   requires a BuildKit provenance attestation for it, attests that manifest digest to the registry
+   with GitHub build provenance, and hands the build digest to the next job as a one-day artifact.
+2. `image-index` downloads both build digests, plans the index with `docker buildx imagetools
+   create --dry-run`, and refuses to publish unless the plan contains exactly the requested
+   platforms, each once, each with its BuildKit provenance attestation. It then pushes the index
+   under the version tag only, with OCI source, revision, and version annotations, checks the
+   published index again from the registry, and attests the index digest to the registry.
+
+The version tag is therefore written once, after every platform has built: if any platform fails,
+nothing is tagged and only untagged per-platform digests remain. Each platform keeps its own
+provenance in three places: the BuildKit attestation manifest in the index, a registry attestation
+on its platform manifest digest, and the registry attestation on the index that references it.
+`gh attestation verify oci://ghcr.io/<owner>/<image>@<digest> --owner groovemap-music` accepts
+either the index digest or a platform digest. Deployments should pin the index digest, so each
+host pulls its native platform.
+
+The `type=gha` layer cache uses one scope per image name and platform. BuildKit cache-mount keys
+already include the slugged runner label, so the amd64 and arm64 builds never share an entry, and
+the amd64 build reuses the entries of earlier single-platform releases on the same `runner`.
+
+`ubuntu-24.04-arm` is GitHub's hosted arm64 Linux runner label, available to public repositories. A caller that
+cannot use it sets `arm64-runner` to a native arm64 Linux runner label it can use. A label that
+resolves to another architecture fails the runner check instead of falling back to emulation.
+
+A caller opts in with two lines:
+
+```yaml
+    with:
+      repository-name: graph-explorer
+      # ...unchanged inputs...
+      publish-image: true
+      platforms: linux/amd64,linux/arm64
+```
+
+#### Build-time expectations
+
+Each platform builds natively and in parallel, so the arm64 image takes about as long as the amd64
+build of the same Dockerfile on a comparable runner, not the several-fold slowdown of an emulated
+build. Wall-clock time becomes the `release` job (now without its image build), then the slower of
+the two platform jobs, then the index job, which only moves manifests and finishes in a few
+minutes. Each platform job repeats `setup-command` and `prepare-image-command`, so callers with a
+slow setup pay that cost once per platform. The first arm64 release starts with empty layer and
+cache-mount caches and builds everything from scratch; later releases reuse them. Each platform job
+has the same 45-minute timeout as the release job, and the index job 15 minutes.
+
+#### Python service repositories
+
+- Pin every `FROM` image by the digest of its multi-platform index, not of its amd64 manifest. An
+  amd64-only digest fails the arm64 build.
+- The private runtime wheel that `prepare-image-command` stages is pure Python and serves both
+  platforms unchanged.
+- The image installs from `uv.lock`, so the lock must list hashes for the `manylinux` `aarch64`
+  wheels of every compiled dependency. `uv lock` records them unless `[tool.uv] environments`
+  narrows resolution to x86-64; widen it before opting in. A dependency without an `aarch64`
+  wheel builds from source in the image, which needs a compiler in the builder stage and adds that
+  build to the arm64 job.
+- Every tool in `.mise.toml` that the platform job installs must publish a Linux arm64 build.
+
+#### Rust service repositories
+
+- Each platform compiles natively on its own runner, so the Dockerfile needs no cross-compilation
+  toolchain or `--target` triple. Remove any hardcoded `x86_64-unknown-linux-gnu` target or
+  x86-64 download.
+- Choose downloaded build tools by `TARGETARCH` and verify each one against a per-architecture
+  checksum, as the ingestion services already do for `sccache`.
+- Keep the existing `buildkit-cache-mounts` ids. The arm64 runner label gives the arm64 build its
+  own cache key, so its first release compiles without cache hits.
+- Pin the Rust builder and runtime base images by their multi-platform index digests.
 
 The caller is intentionally small:
 

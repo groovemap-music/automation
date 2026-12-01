@@ -12,8 +12,9 @@ It performs three deterministic groups of checks:
 2. Standard-library behavior tests for links, exposure rules, action pins, organization Actions
    allowlist matching, dependency policy, specced Neo4j/PostgreSQL pytest fixtures, rendered
    Python/Rust/Node/container job contracts, invariant Dependabot behavior, five distinct Graph
-   Explorer browser uploads, the opt-in per-project browser E2E jobs, and tag-release identity and
-   evidence.
+   Explorer browser uploads, the opt-in per-project browser E2E jobs, tag-release identity and
+   evidence, and the opt-in multi-platform image path, whose inline digest resolver and index
+   publisher run against a stub `docker`.
 3. Repository validation covering required files, Markdown/local links, MIT and notice metadata,
    Mermaid diagrams, CI permissions, Dependabot ecosystems/labels, immutable action references,
    organization Actions allowlist membership, reusable interface contracts, tag-only publication,

@@ -566,24 +566,95 @@ export function renderCiContract(content, scenario) {
   };
 }
 
-function releaseEvidence(definition, publishImage) {
+// The two accepted `platforms` values. linux/amd64 keeps the single-job image publication; the
+// multi-platform value builds every platform on its own native runner and merges one index.
+export const DEFAULT_RELEASE_PLATFORMS = "linux/amd64";
+export const RELEASE_PLATFORM_SETS = Object.freeze({
+  "linux/amd64": Object.freeze(["linux/amd64"]),
+  "linux/amd64,linux/arm64": Object.freeze(["linux/amd64", "linux/arm64"]),
+});
+
+export function resolveReleasePlatforms(raw, { publishImage = false, runner = "", arm64Runner = "" } = {}) {
+  if (typeof raw !== "string" || !Object.hasOwn(RELEASE_PLATFORM_SETS, raw)) {
+    return { issues: ["platforms must be linux/amd64 or linux/amd64,linux/arm64"], multiPlatform: false, platforms: [] };
+  }
+  const multiPlatform = raw !== DEFAULT_RELEASE_PLATFORMS;
+  const issues = [];
+  if (multiPlatform && publishImage !== true) issues.push("a multi-platform platforms value requires publish-image");
+  const platforms = RELEASE_PLATFORM_SETS[raw].map((platform) => ({
+    platform,
+    slug: platform.replace("/", "-"),
+    runner: platform === "linux/arm64" ? arm64Runner : runner,
+  }));
+  return { issues, multiPlatform, platforms };
+}
+
+function jobSteps(definition, id) {
+  return definition.jobs.find((job) => job.id === id)?.steps ?? [];
+}
+
+function releaseEvidence(definition, publishImage, multiPlatform) {
   const steps = definition.jobs.flatMap((job) => job.steps);
-  const named = (name) => steps.find((step) => step.name === name);
+  const named = (name, pool = steps) => pool.find((step) => step.name === name);
   const verify = named("Verify checksums, notices, SBOM, and artifact set")?.raw ?? "";
   const retained = named("Retain repository-named release artifact")?.raw ?? "";
   const artifactAttestation = named("Attest release artifacts");
-  const imageBuild = named("Build and publish versioned image")?.raw ?? "";
-  const imageAttestation = named("Attest published image");
   const evidence = new Set();
 
   if (verify.includes("sha256sum --check") && retained.includes("inputs.checksums-path")) evidence.add("checksums");
   if (verify.includes("NOTICES_PATH") && retained.includes("inputs.notices-path")) evidence.add("legal-notices");
   if (verify.includes("SBOM_PATH") && retained.includes("inputs.sbom-path")) evidence.add("sbom");
   if (artifactAttestation?.uses.startsWith("actions/attest-build-provenance@")) evidence.add("artifact-provenance");
-  if (publishImage && imageBuild.includes("provenance: mode=max") && imageBuild.includes("sbom: true")) {
+  if (!publishImage) return evidence;
+
+  const attests = (step, digest) =>
+    step?.uses.startsWith("actions/attest-build-provenance@")
+    && step.raw.includes(`subject-digest: \${{ ${digest} }}`)
+    && step.raw.includes("push-to-registry: true");
+
+  if (!multiPlatform) {
+    const release = jobSteps(definition, "release");
+    const imageBuild = named("Build and publish versioned image", release)?.raw ?? "";
+    if (imageBuild.includes("provenance: mode=max") && imageBuild.includes("sbom: true")) evidence.add("image-sbom-provenance");
+    if (attests(named("Attest published image", release), "steps.image.outputs.digest")) {
+      evidence.add("image-registry-attestation");
+    }
+    return evidence;
+  }
+
+  const imageJob = definition.jobs.find((job) => job.id === "image");
+  const platformSteps = imageJob?.steps ?? [];
+  const indexSteps = jobSteps(definition, "image-index");
+  const platformBuild = named("Build and push platform image by digest", platformSteps)?.raw ?? "";
+  if (
+    platformBuild.includes("provenance: mode=max")
+    && platformBuild.includes("sbom: true")
+    && platformBuild.includes("platforms: ${{ matrix.platform }}")
+    && platformBuild.includes("push-by-digest=true")
+  ) {
     evidence.add("image-sbom-provenance");
   }
-  if (publishImage && imageAttestation?.uses.startsWith("actions/attest-build-provenance@")) {
+  const runnerGuard = named("Verify native image runner", platformSteps)?.raw ?? "";
+  if (
+    imageJob?.raw.includes("inputs.arm64-runner")
+    && runnerGuard.includes("${{ runner.arch }}")
+    && runnerGuard.includes("linux/arm64) expected_architecture=ARM64")
+  ) {
+    evidence.add("native-platform-builds");
+  }
+  if (attests(named("Attest platform image", platformSteps), "steps.platform-digest.outputs.digest")) {
+    evidence.add("platform-registry-attestation");
+  }
+  const index = named("Create and verify multi-platform image index", indexSteps)?.raw ?? "";
+  if (
+    index.includes('"imagetools", "create"')
+    && index.includes('"--dry-run"')
+    && index.includes('verify(json.loads(planned), platforms, "planned")')
+    && index.includes('verify(json.loads(published), platforms, "published")')
+  ) {
+    evidence.add("multi-platform-index");
+  }
+  if (attests(named("Attest published image index", indexSteps), "steps.index.outputs.digest")) {
     evidence.add("image-registry-attestation");
   }
   return evidence;
@@ -591,40 +662,45 @@ function releaseEvidence(definition, publishImage) {
 
 const BUILDKIT_CACHE_STEPS = ["Resolve BuildKit cache mounts", "Restore BuildKit cache mounts", "Inject BuildKit cache mounts"];
 
-function buildkitCacheIssues(steps, mounts) {
+// Each image-building job carries its own cache-mount wiring; the job condition may supply the
+// publish-image gate that a step condition omits.
+function buildkitCacheIssues(job, mounts) {
   const issues = [];
+  const steps = job?.steps ?? [];
+  const label = job ? ` (${job.id} job)` : "";
   const named = (name) => steps.find((step) => step.name === name);
   for (const name of BUILDKIT_CACHE_STEPS) {
     const step = named(name);
     if (!step) {
-      issues.push(`release workflow is missing the BuildKit cache-mount step: ${name}`);
+      issues.push(`release workflow is missing the BuildKit cache-mount step: ${name}${label}`);
       continue;
     }
-    if (!step.condition.includes("inputs.publish-image") || !step.condition.includes("inputs.buildkit-cache-mounts != ''")) {
-      issues.push(`BuildKit cache-mount step must be gated on publish-image and a nonempty mapping: ${name}`);
+    const gate = `${job?.condition ?? ""} && ${step.condition}`;
+    if (!gate.includes("inputs.publish-image") || !step.condition.includes("inputs.buildkit-cache-mounts != ''")) {
+      issues.push(`BuildKit cache-mount step must be gated on publish-image and a nonempty mapping${label}: ${name}`);
     }
   }
   const restore = named("Restore BuildKit cache mounts");
   const inject = named("Inject BuildKit cache mounts");
   if (restore && !restore.uses.startsWith("actions/cache@")) {
-    issues.push("BuildKit cache mounts must be restored with a pinned actions/cache");
+    issues.push(`BuildKit cache mounts must be restored with a pinned actions/cache${label}`);
   }
   if (restore && !`${restore.with.key ?? ""}`.includes("hashFiles(inputs.dockerfile)")) {
-    issues.push("BuildKit cache-mount key must derive from the caller's Dockerfile hash");
+    issues.push(`BuildKit cache-mount key must derive from the caller's Dockerfile hash${label}`);
   }
   if (restore && !/restore-keys:\s*\|\s*\n\s*\$\{\{ steps\.buildkit-cache\.outputs\.key-prefix \}\}-\s*$/m.test(restore.raw)) {
-    issues.push("BuildKit cache-mount restore must fall back to the mount-id key prefix");
+    issues.push(`BuildKit cache-mount restore must fall back to the mount-id key prefix${label}`);
   }
   if (inject && !inject.uses.startsWith("reproducible-containers/buildkit-cache-dance@")) {
-    issues.push("BuildKit cache mounts must be injected with a pinned buildkit-cache-dance");
+    issues.push(`BuildKit cache mounts must be injected with a pinned buildkit-cache-dance${label}`);
   }
   if (inject && inject.with["cache-map"] !== "${{ steps.buildkit-cache.outputs.cache-map }}") {
-    issues.push("BuildKit cache-mount injection must consume the resolved cache map");
+    issues.push(`BuildKit cache-mount injection must consume the resolved cache map${label}`);
   }
   if (inject && inject.with["skip-extraction"] !== "${{ steps.buildkit-cache-restore.outputs.cache-hit }}") {
-    issues.push("BuildKit cache-mount extraction must be skipped on an exact cache hit");
+    issues.push(`BuildKit cache-mount extraction must be skipped on an exact cache hit${label}`);
   }
-  if (mounts.length > 0 && !inject) issues.push("configured BuildKit cache mounts have no injection step");
+  if (mounts.length > 0 && !inject) issues.push(`configured BuildKit cache mounts have no injection step${label}`);
   return issues;
 }
 
@@ -667,6 +743,24 @@ export function renderReleaseContract(content, scenario) {
   if (!metadataStep.includes("${{ steps.identity.outputs.image-name }}")) {
     issues.push("release workflow is missing the validated image identity");
   }
+  if (
+    !identityStep.includes("linux/amd64,linux/arm64) platform_list='[\"linux/amd64\",\"linux/arm64\"]' ;;")
+    || !identityStep.includes('"${PLATFORMS}" != "linux/amd64" && "${PUBLISH_IMAGE}" != "true"')
+  ) {
+    issues.push("release workflow is missing its image platform guard");
+  }
+  const releaseJob = definition.jobs.find((job) => job.id === "release");
+  for (const output of ["artifact-name", "image-name", "platform-list"]) {
+    if (!releaseJob?.raw.includes(`      ${output}: \${{ steps.identity.outputs.${output} }}\n`)) {
+      issues.push(`release workflow is missing the validated ${output} job output`);
+    }
+  }
+  for (const id of ["image", "image-index"]) {
+    const jobMetadata = jobSteps(definition, id).find((step) => step.name === "Generate version-only image metadata");
+    if (!jobMetadata?.raw.includes("/${{ needs.release.outputs.image-name }}")) {
+      issues.push(`release workflow is missing the validated image identity in the ${id} job`);
+    }
+  }
 
   if (scenario.eventName !== "push" || !/^refs\/tags\/v[0-9]/.test(scenario.ref ?? "")) {
     issues.push("release publication requires a pushed version tag");
@@ -686,21 +780,53 @@ export function renderReleaseContract(content, scenario) {
     runner: call.inputs["runner"],
   });
   issues.push(...buildkit.issues);
-  issues.push(...buildkitCacheIssues(steps, buildkit.mounts));
+  for (const id of ["release", "image"]) {
+    issues.push(...buildkitCacheIssues(definition.jobs.find((job) => job.id === id), buildkit.mounts));
+  }
   if (buildkit.mounts.length > 0 && call.inputs["publish-image"] !== true) {
     issues.push("buildkit-cache-mounts requires publish-image");
   }
 
-  const evidence = releaseEvidence(definition, call.inputs["publish-image"] === true);
+  const publishImage = call.inputs["publish-image"] === true;
+  const platforms = resolveReleasePlatforms(call.inputs.platforms, {
+    publishImage,
+    runner: call.inputs.runner,
+    arm64Runner: call.inputs["arm64-runner"],
+  });
+  issues.push(...platforms.issues);
+
+  const evidence = releaseEvidence(definition, publishImage, platforms.multiPlatform);
   const requiredEvidence = ["checksums", "legal-notices", "sbom", "artifact-provenance"];
-  if (call.inputs["publish-image"] === true) requiredEvidence.push("image-sbom-provenance", "image-registry-attestation");
+  if (publishImage) requiredEvidence.push("image-sbom-provenance", "image-registry-attestation");
+  if (publishImage && platforms.multiPlatform) {
+    requiredEvidence.push("native-platform-builds", "platform-registry-attestation", "multi-platform-index");
+  }
   for (const item of requiredEvidence) {
     if (!evidence.has(item)) issues.push(`missing release evidence: ${item}`);
   }
 
-  const renderedSteps = steps
-    .filter((step) => conditionApplies(step.condition, call.inputs, scenario.actor ?? "synthetic-developer"))
-    .map((step) => step.name);
+  const actor = scenario.actor ?? "synthetic-developer";
+  const jobs = definition.jobs
+    .filter((job) => conditionApplies(job.condition, call.inputs, actor))
+    .map((job) => ({
+      id: job.id,
+      name: job.name,
+      needs: job.needs,
+      steps: job.steps.filter((step) => conditionApplies(step.condition, call.inputs, actor)).map((step) => step.name),
+    }));
+  const renderedSteps = jobs.flatMap((job) => job.steps);
+  const rendersJob = (id) => jobs.some((job) => job.id === id);
+  const releaseSteps = jobs.find((job) => job.id === "release")?.steps ?? [];
+  if (publishImage && platforms.multiPlatform) {
+    if (releaseSteps.includes("Build and publish versioned image") || releaseSteps.includes("Attest published image")) {
+      issues.push("a multi-platform release must not also publish the single-platform image");
+    }
+    if (!rendersJob("image") || !rendersJob("image-index")) {
+      issues.push("a multi-platform release must render the native image and index jobs");
+    }
+  } else if (rendersJob("image") || rendersJob("image-index")) {
+    issues.push("a single-platform release must not render the multi-platform image jobs");
+  }
 
   return {
     issues,
@@ -708,7 +834,9 @@ export function renderReleaseContract(content, scenario) {
     artifactName,
     imageName,
     evidence: [...evidence].sort(),
+    jobs,
     steps: renderedSteps,
+    imagePlatforms: publishImage ? platforms.platforms : [],
     buildkitCacheMounts: buildkit.mounts,
     buildkitCacheMap: buildkit.cacheMap,
     buildkitCachePaths: buildkit.paths,

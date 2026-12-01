@@ -26,6 +26,7 @@ jobs:
         run: |
           node --test scripts/validate.test.mjs
           python3 scripts/signed-codecov.test.py
+          PYTHONPYCACHEPREFIX=.build/pycache python3 scripts/bump-keeping-release-notes.test.py
           python3 scripts/publication-hygiene.test.py
       - name: Validate repository policy
         run: node scripts/validate.mjs

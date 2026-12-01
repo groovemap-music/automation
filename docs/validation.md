@@ -55,6 +55,11 @@ database doubles pass, an unrelated HTTP double is ignored, a line-scoped exempt
 reason, and permissive Neo4j/PostgreSQL fixtures fail with repository-local paths. The checker
 parses Python source only; it does not import database drivers or open a connection.
 
+The release-note-preserving bump has its own behavior test,
+`scripts/bump-keeping-release-notes.test.py`. It runs the wrapper against a stand-in that rewrites a
+synthetic changelog the way Commitizen does, so it needs no Commitizen install, Git repository, or
+network access.
+
 The publication-hygiene check has its own behavior test, `scripts/publication-hygiene.test.py`. It
 builds throwaway repositories and a real compiled `.pyc` at test time from a synthetic source path
 assembled from parts, so no fixture contains a real user name or path. It proves that tracked

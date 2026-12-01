@@ -57,6 +57,46 @@ and other live or stateful operations. `bump` is local and stateful, so automati
 only after an explicit operator choice. `release-dry-run` proves release artifacts locally;
 publication stays in the tag-gated reusable release workflow.
 
+## Release notes across `bump`
+
+`bump` must not lose hand-written release notes. Write them with the change, in `CHANGELOG.md`,
+above the latest version:
+
+```markdown
+## Unreleased
+
+### Release notes
+
+What operators need to know.
+```
+
+`cz bump --changelog` regenerates that whole section from commit subjects, so a Python provider must
+not call it directly. Vendor
+[`scripts/bump_keeping_release_notes.py`](../scripts/bump_keeping_release_notes.py), unmodified and
+from a reviewed immutable revision, into the repository's `scripts/` and run it from the recipe:
+
+```just
+bump:
+    uv run python scripts/bump_keeping_release_notes.py
+    uv lock
+```
+
+It runs `cz bump --version-files-only --changelog --yes --check-consistency` and then:
+
+- moves the `Unreleased` section under the new version heading as `### Release notes`, above the
+  generated change groups. The heading is any level-2 heading containing "Unreleased" that precedes
+  the latest version. Other hand-written level-3 headings, such as `### Fix`, move one level down so
+  they stay inside the notes. Generated entries are added even when a hand-written one says the same;
+- leaves Commitizen's output unchanged when that section is absent or empty;
+- restores the original changelog and keeps Commitizen's exit status when the bump fails;
+- restores the original changelog and exits `1` when the bump does not add exactly one version
+  heading, or when any non-blank, non-heading changelog line would be lost, such as text in another
+  section between `Unreleased` and the latest version. Version files may already be bumped in this
+  case; revert them before retrying.
+
+Notes kept under any other heading are not moved to the new version, so rename that heading to
+`## Unreleased`. `bump-preview` writes nothing and needs no wrapper.
+
 Reusable-workflow examples and fixtures may reference only recipes implemented by the represented
 provider. Contract tests use synthetic Justfiles to reject missing recipe references and additions
 to this vocabulary that have not been documented.

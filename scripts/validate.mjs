@@ -56,6 +56,8 @@ const REQUIRED_FILES = [
   "fixtures/database-fixtures/valid/tests/conftest.py",
   "policy/actions-allowlist.json",
   "scripts/publication-hygiene.py",
+  "scripts/bump-keeping-release-notes.test.py",
+  "scripts/bump_keeping_release_notes.py",
   "scripts/publication-hygiene.test.py",
   "scripts/validate-database-fixtures.test.py",
   "scripts/validate-python-policy.test.py",

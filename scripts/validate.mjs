@@ -57,6 +57,8 @@ const REQUIRED_FILES = [
   "fixtures/database-fixtures/valid/tests/conftest.py",
   "policy/actions-allowlist.json",
   "scripts/publication-hygiene.py",
+  "scripts/bump-keeping-release-notes.test.py",
+  "scripts/bump_keeping_release_notes.py",
   "scripts/publication-hygiene.test.py",
   "scripts/validate-database-fixtures.test.py",
   "scripts/validate-python-policy.test.py",
@@ -377,6 +379,10 @@ export function workflowContractIssues(path, content) {
       "package-command:",
       "install-command:",
       "coverage-files:",
+      "artifact-paths:",
+      "Validate extra test-artifact paths",
+      "Stage extra test artifacts",
+      "Retain extra test artifacts",
       "browser-coverage-mapping:",
       "e2e-setup-command:",
       "e2e-instrument-command:",
@@ -384,6 +390,7 @@ export function workflowContractIssues(path, content) {
       "e2e-post-command:",
       "requires-private-library:",
       "private-library-revision:",
+      "Require the fleet uv version",
       "Run format, lint, type, test, and contract checks",
       "Generate coverage evidence",
       "Run dependency audit",
@@ -496,6 +503,25 @@ export function workflowContractIssues(path, content) {
       "Retain coverage evidence",
       "always() && steps.stage-coverage.outcome == 'success'",
     );
+    requireStepCondition(
+      errors,
+      path,
+      content,
+      "Stage extra test artifacts",
+      "always() && steps.artifact-paths.outcome == 'success' && inputs.artifact-paths != ''",
+    );
+    requireStepCondition(
+      errors,
+      path,
+      content,
+      "Retain extra test artifacts",
+      "always() && steps.stage-artifacts.outcome == 'success'",
+    );
+    requireStepMarkers(errors, path, content, "Retain extra test artifacts", [
+      "name: ${{ github.event.repository.name }}-artifacts-${{ github.run_id }}",
+      "path: ${{ steps.stage-artifacts.outputs.artifact-root }}",
+      "retention-days: 14",
+    ]);
     requireStepCondition(
       errors,
       path,

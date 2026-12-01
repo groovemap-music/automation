@@ -17,7 +17,7 @@ The manifest's complete optional input set is `runner` (`ubuntu-24.04`),
 `rust-compiler-cache` (`auto`), `sccache-gha-version` (empty), `image-command` (empty),
 `integration-command` (empty), all four `e2e-*` commands (empty), `e2e-matrix` (`false`),
 `coverage-flags` (`unit`),
-`browser-coverage-mapping` (empty), `upload-codecov` (`false`),
+`artifact-paths` (empty), `browser-coverage-mapping` (empty), `upload-codecov` (`false`),
 `requires-private-library` (`false`), `private-library-client-id` (empty), and
 `private-library-revision` (empty). Values in parentheses are defaults. The two optional secrets are
 `PRIVATE_LIBRARY_PRIVATE_KEY` and `CODECOV_TOKEN`. The workflow requests only `contents: read` and
@@ -69,6 +69,21 @@ validation, the workflow deterministically joins the same ordered paths with com
 interpret a multiline scalar or on artifact upload to interpret comma-separated paths. Automatic
 Codecov report search is disabled, so the generic upload contains exactly that validated comma
 list even when browser reports are also present in the workspace.
+
+`artifact-paths` is an optional newline-separated list of explicit repository-relative files or
+directories, such as screenshots or `test-results/` output, that callers want kept for debugging.
+It uses the same path rules as `coverage-files`: empty entries, duplicates, globs, commas, absolute
+paths, parent traversal, trailing slashes, non-canonical paths, and a leading `!` fail the
+`Validate extra test-artifact paths` step before any test runs. The default empty value
+changes nothing. When set, the workflow copies each declared path that exists into a staging root
+and uploads it as the `<repository>-artifacts-<run_id>` artifact, retained for 14 days. The
+upload runs with `always()` after the stage step succeeds, so evidence is kept whether validation
+passed or failed. A declared path that a failed run never produced is reported as a workflow
+warning and skipped, so it cannot hide the original failure. A symlink inside a declared path
+fails the staging step closed. These steps run in the Required validation job; in `e2e-matrix`
+mode the per-browser jobs do not retain `artifact-paths`; they keep only their mapped LCOV and
+failure-artifact evidence.
+Evidence steps never turn a failed validation green.
 
 Browser repositories that upload coverage also provide `browser-coverage-mapping` as a JSON array.
 Every entry contains exactly `project`, `lcov`, and `artifacts`:
@@ -448,6 +463,66 @@ job omits the input and preserves its existing artifact name.
 
 Repository workflows must not add scheduled publication or an unversioned image tag around this
 interface.
+
+## Fleet uv version
+
+Developers, CI, container builds, and Dependabot use **uv 0.13.7**. Its lock format is
+`revision = 5`.
+
+uv keeps a lock's existing revision when a relock changes nothing, but stamps its own revision
+when it rewrites the lock. uv 0.12.21 writes `revision = 3`; uv 0.12.22 introduced
+`revision = 5`. With callers on 0.12.5 and Dependabot on 0.13.7, developer relocks and Dependabot
+updates therefore flipped that line. Replaying Dependabot lock updates with 0.13.7 reproduced its
+`uv.lock` byte for byte; 0.12.5 differed in the revision line.
+
+GitHub chooses Dependabot's uv, which ships inside its updater image, and `dependabot.yml` has no
+setting for it. The fleet version therefore follows Dependabot rather than the newest uv release.
+Do not try to align them with `[tool.uv] required-version`: it only makes a different uv refuse to
+run and cannot change which uv Dependabot ships. Do not ignore or hand-edit lockfile differences.
+
+A caller uses the fleet version in every place that selects uv:
+
+```toml
+# .mise.toml, used by developers and reusable CI
+[tools]
+uv = "0.13.7"
+```
+
+```dockerfile
+# Dockerfile, when the image build installs uv
+RUN pip install --no-cache-dir uv==0.13.7
+```
+
+For a caller that tracks any `uv.lock`, the `Require the fleet uv version` step of reusable CI's
+`validate` job runs after tool setup and before locked installation or any other caller command
+that installs or checks. It fails unless `uv --version` reports exactly the fleet version and every
+tracked `uv.lock` has the fleet revision. It has no inputs or opt-out. Callers without a tracked
+`uv.lock` are unaffected. The step does not inspect Dockerfiles.
+
+### Adopting or moving the version
+
+Callers receive the requirement when they move their reusable CI pin to a revision that contains
+it. In that same change:
+
+1. set the `.mise.toml` pin and any Dockerfile uv install to the fleet version, and run
+   `mise install`;
+2. if a lock has an older revision, run `uv lock --refresh`, because a plain `uv lock` keeps the
+   old revision. Review the diff: with no pending dependency change, moving from revision 3 to 5
+   alters only the revision line;
+3. run `uv lock --check`, then `just check`.
+
+Dependabot moves to newer uv releases on GitHub's schedule. The version it runs appears in the log
+of a `uv` job among a repository's `Dependabot Updates` workflow runs:
+
+```sh
+gh run view <run-id> --repo <owner>/<repository> --log | grep 'Package manager uv'
+```
+
+A newer Dependabot uv that writes the same revision does not fail this step. A Dependabot pull
+request that carries a new revision does fail it. In that case, read the version from the job log,
+change `FLEET_UV_VERSION` and `FLEET_UV_LOCK_REVISION` in `.github/workflows/reusable-ci.yml` and
+this section together, and have each caller repeat the adoption steps. Do not merge the Dependabot
+lock by relaxing the check.
 
 ## Composite actions
 

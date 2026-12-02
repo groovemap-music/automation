@@ -363,8 +363,16 @@ then run after it:
 2. `image-index` downloads both build digests, plans the index with `docker buildx imagetools
    create --dry-run`, and refuses to publish unless the plan contains exactly the requested
    platforms, each once, each with its BuildKit provenance attestation. It then pushes the index
-   under the version tag only, with OCI source, revision, and version annotations, checks the
-   published index again from the registry, and attests the index digest to the registry.
+   under the version tag only, with OCI description, source, revision, and version annotations
+   (plus licenses where the images label them), checks the published index again from the registry,
+   and attests the index digest to the registry.
+
+   The index description, and its source and licenses when labelled, are read from the platform
+   images' own config labels (`org.opencontainers.image.description`, `.source`, `.licenses`, set by
+   the caller's Dockerfile), never from the repository About text, so GHCR shows the image's own
+   description. The job fails before publishing if any platform image lacks the description label
+   or the platform images disagree on the description, source, or licenses. Callers pick this up
+   with their next pin move.
 
 The version tag is therefore written once, after every platform has built: if any platform fails,
 nothing is tagged and only untagged per-platform digests remain. Each platform keeps its own

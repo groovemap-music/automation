@@ -879,13 +879,52 @@ jobs:
           if not tags or any(not tag.startswith(f"{image}:") for tag in tags):
               fail("the index must be tagged only with the image's version tag")
 
+          def image_labels(source):
+              # `imagetools inspect --format '{{json .Image}}'` on a platform image digest prints that
+              # image's OCI config, so the labels sit under config.Labels.
+              raw_config = subprocess.run(
+                  ["docker", "buildx", "imagetools", "inspect", "--format", "{{json .Image}}", source],
+                  check=True,
+                  capture_output=True,
+                  text=True,
+              ).stdout
+              config = json.loads(raw_config)
+              labels = config.get("config", {}).get("Labels") if isinstance(config, dict) else None
+              labels = labels if isinstance(labels, dict) else {}
+              return {key: value for key, value in labels.items() if isinstance(value, str)}
+
+          def agreed_label(key, per_platform, required):
+              values = {platform: labels.get(key, "") for platform, labels in per_platform.items()}
+              present = {platform: value for platform, value in values.items() if value.strip()}
+              if required and len(present) != len(values):
+                  missing = ", ".join(sorted(set(values) - set(present)))
+                  fail(f"the {missing} image must set the {key} label; the index description comes from the image labels")
+              if len(set(present.values())) > 1:
+                  detail = "; ".join(f"{platform}={value!r}" for platform, value in sorted(present.items()))
+                  fail(f"the platform images disagree on the {key} label: {detail}")
+              if present and len(present) != len(values):
+                  missing = ", ".join(sorted(set(values) - set(present)))
+                  fail(f"the {missing} image does not set the {key} label that the other platform sets")
+              return next(iter(present.values()), "")
+
+          per_platform = {
+              slugs[slug]: image_labels(source) for slug, source in zip(sorted(slugs), sources)
+          }
+          description = agreed_label("org.opencontainers.image.description", per_platform, True)
+          labelled_source = agreed_label("org.opencontainers.image.source", per_platform, False)
+          licenses = agreed_label("org.opencontainers.image.licenses", per_platform, False)
+
+          annotations = {
+              "org.opencontainers.image.description": description,
+              "org.opencontainers.image.source": labelled_source or os.environ["IMAGE_SOURCE"],
+              "org.opencontainers.image.revision": os.environ["IMAGE_REVISION"],
+              "org.opencontainers.image.version": os.environ["IMAGE_VERSION"],
+          }
+          if licenses:
+              annotations["org.opencontainers.image.licenses"] = licenses
           command = ["docker", "buildx", "imagetools", "create"]
-          for key, variable in (
-              ("source", "IMAGE_SOURCE"),
-              ("revision", "IMAGE_REVISION"),
-              ("version", "IMAGE_VERSION"),
-          ):
-              command += ["--annotation", f"index:org.opencontainers.image.{key}={os.environ[variable]}"]
+          for key, value in annotations.items():
+              command += ["--annotation", f"index:{key}={value}"]
           for tag in tags:
               command += ["--tag", tag]
 

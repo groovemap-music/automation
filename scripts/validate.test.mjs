@@ -2024,7 +2024,32 @@ function buildxMetadata(image, indexDigest) {
   };
 }
 
-function runReleaseImageRuntime(stepName, environment, { inspect, planned, indexDigest = `sha256:${"9".repeat(64)}`, digests, metadata } = {}) {
+// The OCI image config `docker buildx imagetools inspect --format '{{json .Image}}' <image>@<platform digest>`
+// prints, captured from a real registry image: labels sit under config.Labels, and an image without
+// labels has no Labels key at all.
+function imageConfig(labels) {
+  return {
+    created: "2026-12-01T21:35:20.149Z",
+    architecture: "arm64",
+    os: "linux",
+    config: {
+      Env: ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"],
+      Cmd: ["/bin/sh"],
+      ...(labels === undefined ? {} : { Labels: labels }),
+    },
+    rootfs: { type: "layers", diff_ids: [`sha256:${"c".repeat(64)}`] },
+    history: [{ created: "2026-12-01T21:35:20.149Z", created_by: "COPY . /" }],
+  };
+}
+
+const IMAGE_LABELS = {
+  "org.opencontainers.image.description": "Fixture container image description.",
+  "org.opencontainers.image.licenses": "Apache-2.0",
+  "org.opencontainers.image.source": "https://github.com/groovemap-music/fixture-container",
+  "org.opencontainers.image.title": "fixture-container",
+};
+
+function runReleaseImageRuntime(stepName, environment, { inspect, planned, indexDigest = `sha256:${"9".repeat(64)}`, digests, metadata, configs } = {}) {
   const directory = mkdtempSync(resolve(tmpdir(), "groovemap-release-image-"));
   const bin = resolve(directory, "bin");
   const digestDirectory = resolve(directory, "image-digests");
@@ -2035,7 +2060,10 @@ function runReleaseImageRuntime(stepName, environment, { inspect, planned, index
     planned: resolve(directory, "planned.json"),
     metadata: resolve(directory, "buildx-metadata.json"),
     output: resolve(directory, "github-output"),
+    configs: resolve(directory, "image-configs"),
   };
+  mkdirSync(files.configs);
+  for (const [digest, config] of Object.entries(configs ?? {})) writeFileSync(resolve(files.configs, digest.replace(/^sha256:/, "")), JSON.stringify(config));
   writeFileSync(files.inspect, JSON.stringify(inspect ?? {}));
   writeFileSync(files.planned, JSON.stringify(planned ?? {}));
   writeFileSync(files.metadata, JSON.stringify(metadata ?? buildxMetadata(environment.IMAGE, indexDigest)));
@@ -2046,6 +2074,7 @@ function runReleaseImageRuntime(stepName, environment, { inspect, planned, index
       "set -euo pipefail",
       'printf "%s\\n" "$*" >> "${FAKE_DOCKER_LOG}"',
       'case " $* " in',
+      '  *" imagetools inspect --format "*) last="${!#}"; cat "${FAKE_DOCKER_CONFIGS}/${last##*@sha256:}" ;;',
       '  *" imagetools inspect --raw "*) cat "${FAKE_DOCKER_INSPECT}" ;;',
       '  *" --dry-run "*) cat "${FAKE_DOCKER_PLANNED}" ;;',
       "  *\" imagetools create \"*)",
@@ -2078,6 +2107,7 @@ function runReleaseImageRuntime(stepName, environment, { inspect, planned, index
         FAKE_DOCKER_INSPECT: files.inspect,
         FAKE_DOCKER_PLANNED: files.planned,
         FAKE_DOCKER_METADATA: files.metadata,
+        FAKE_DOCKER_CONFIGS: files.configs,
         GITHUB_OUTPUT: files.output,
       },
     });
@@ -2333,45 +2363,107 @@ test("the index publisher verifies the planned and published index before attest
     IMAGE_VERSION: "v1.2.3",
   };
   const digests = { "linux-amd64": amd64Build, "linux-arm64": arm64Build };
+  const configs = { [amd64Build]: imageConfig(IMAGE_LABELS), [arm64Build]: imageConfig(IMAGE_LABELS) };
   const complete = syntheticImageIndex(MULTI_PLATFORM);
   const published = runReleaseImageRuntime("Create and verify multi-platform image index", environment, {
     inspect: complete,
     planned: complete,
     digests,
+    configs,
   });
   assert.equal(published.status, 0, published.stdout + published.stderr);
   assert.match(published.output, new RegExp(`^digest=sha256:${"9".repeat(64)}$`, "m"));
   const annotations = [
+    "--annotation index:org.opencontainers.image.description=Fixture container image description.",
     "--annotation index:org.opencontainers.image.source=https://github.com/groovemap-music/fixture-container",
     "--annotation index:org.opencontainers.image.revision=0123456789abcdef0123456789abcdef01234567",
     "--annotation index:org.opencontainers.image.version=v1.2.3",
+    "--annotation index:org.opencontainers.image.licenses=Apache-2.0",
   ].join(" ");
   const create = `buildx imagetools create ${annotations} --tag ${image}:v1.2.3`;
   const sources = `${image}@${amd64Build} ${image}@${arm64Build}`;
-  assert.equal(published.calls.length, 3);
-  assert.equal(published.calls[0], `${create} --dry-run ${sources}`);
-  assert.match(published.calls[1], new RegExp(`^${create.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")} --metadata-file \\S+ ${sources.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}$`));
-  assert.equal(published.calls[2], `buildx imagetools inspect --raw ${image}@sha256:${"9".repeat(64)}`);
+  assert.equal(published.calls.length, 5);
+  assert.equal(published.calls[0], `buildx imagetools inspect --format {{json .Image}} ${image}@${amd64Build}`);
+  assert.equal(published.calls[1], `buildx imagetools inspect --format {{json .Image}} ${image}@${arm64Build}`);
+  assert.equal(published.calls[2], `${create} --dry-run ${sources}`);
+  assert.match(published.calls[3], new RegExp(`^${create.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")} --metadata-file \\S+ ${sources.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}$`));
+  assert.equal(published.calls[4], `buildx imagetools inspect --raw ${image}@sha256:${"9".repeat(64)}`);
 
   const amd64Only = syntheticImageIndex(["linux/amd64"]);
   const unattested = syntheticImageIndex(MULTI_PLATFORM, { attested: ["linux/amd64"] });
   const failures = [
-    [environment, { planned: amd64Only, inspect: complete, digests }, "planned index must contain exactly", 1],
-    [environment, { planned: unattested, inspect: complete, digests }, "no BuildKit provenance attestation for linux/arm64", 1],
-    [environment, { planned: complete, inspect: amd64Only, digests }, "published index must contain exactly", 3],
-    [environment, { planned: complete, inspect: complete, digests, indexDigest: "" }, "immutable sha256 digest", 2],
+    [environment, { planned: amd64Only, inspect: complete, digests }, "planned index must contain exactly", 3],
+    [environment, { planned: unattested, inspect: complete, digests }, "no BuildKit provenance attestation for linux/arm64", 3],
+    [environment, { planned: complete, inspect: amd64Only, digests }, "published index must contain exactly", 5],
+    [environment, { planned: complete, inspect: complete, digests, indexDigest: "" }, "immutable sha256 digest", 4],
     [environment, { planned: complete, inspect: complete, digests: { "linux-amd64": amd64Build } }, "expected platform build digests", 0],
     [environment, { planned: complete, inspect: complete, digests: { ...digests, "linux-arm64": "latest" } }, "linux/arm64 build digest", 0],
     [{ ...environment, IMAGE_TAGS: `${image}:latest-other\nghcr.io/other/image:v1.2.3` }, { planned: complete, inspect: complete, digests }, "only with the image's version tag", 0],
   ];
   for (const [env, options, expected, calls] of failures) {
-    const runtime = runReleaseImageRuntime("Create and verify multi-platform image index", env, options);
+    const runtime = runReleaseImageRuntime("Create and verify multi-platform image index", env, { configs, ...options });
     assert.notEqual(runtime.status, 0, expected);
     assert.match(runtime.stdout, new RegExp(expected), expected);
     assert.equal(runtime.output, "", expected);
     assert.equal(runtime.calls.length, calls, expected);
   }
 });
+
+test("the index publisher annotates the index from the platform image labels and fails on missing or mismatched ones", () => {
+  const image = "ghcr.io/groovemap-music/fixture-container";
+  const amd64Build = `sha256:${"5".repeat(64)}`;
+  const arm64Build = `sha256:${"6".repeat(64)}`;
+  const environment = {
+    IMAGE: image,
+    PLATFORM_LIST: JSON.stringify(MULTI_PLATFORM),
+    IMAGE_TAGS: `${image}:v1.2.3\n`,
+    IMAGE_SOURCE: "https://github.com/groovemap-music/fixture-container",
+    IMAGE_REVISION: "0123456789abcdef0123456789abcdef01234567",
+    IMAGE_VERSION: "v1.2.3",
+  };
+  const digests = { "linux-amd64": amd64Build, "linux-arm64": arm64Build };
+  const complete = syntheticImageIndex(MULTI_PLATFORM);
+  const DESCRIPTION = "org.opencontainers.image.description";
+  const run = (amd64, arm64) => runReleaseImageRuntime("Create and verify multi-platform image index", environment, {
+    inspect: complete,
+    planned: complete,
+    digests,
+    configs: { [amd64Build]: amd64, [arm64Build]: arm64 },
+  });
+  const without = (labels, key) => Object.fromEntries(Object.entries(labels).filter(([name]) => name !== key));
+
+  // The description comes from the image labels, not from anything the repository publishes.
+  const present = run(imageConfig(IMAGE_LABELS), imageConfig(IMAGE_LABELS));
+  assert.equal(present.status, 0, present.stdout + present.stderr);
+  assert.ok(present.calls.some((call) => call.includes("--annotation index:org.opencontainers.image.description=Fixture container image description.")));
+  assert.ok(present.calls.some((call) => call.includes("--annotation index:org.opencontainers.image.licenses=Apache-2.0")));
+
+  // Source and licenses are annotated only where the images label them.
+  const minimal = { [DESCRIPTION]: "Only a description." };
+  const bare = run(imageConfig(minimal), imageConfig(minimal));
+  assert.equal(bare.status, 0, bare.stdout + bare.stderr);
+  const create = bare.calls.find((call) => call.includes("--metadata-file"));
+  assert.match(create, /index:org\.opencontainers\.image\.description=Only a description\./);
+  assert.match(create, /index:org\.opencontainers\.image\.source=https:\/\/github\.com\/groovemap-music\/fixture-container/);
+  assert.doesNotMatch(create, /image\.licenses/);
+
+  const failures = [
+    [imageConfig(without(IMAGE_LABELS, DESCRIPTION)), imageConfig(IMAGE_LABELS), "linux/amd64 image must set the org.opencontainers.image.description label"],
+    [imageConfig(IMAGE_LABELS), imageConfig({ ...IMAGE_LABELS, [DESCRIPTION]: "  " }), "linux/arm64 image must set the org.opencontainers.image.description label"],
+    [imageConfig(undefined), imageConfig(undefined), "must set the org.opencontainers.image.description label"],
+    [imageConfig(IMAGE_LABELS), imageConfig({ ...IMAGE_LABELS, [DESCRIPTION]: "postgres:18-alpine" }), "disagree on the org.opencontainers.image.description label"],
+    [imageConfig(IMAGE_LABELS), imageConfig({ ...IMAGE_LABELS, "org.opencontainers.image.licenses": "MIT" }), "disagree on the org.opencontainers.image.licenses label"],
+    [imageConfig(IMAGE_LABELS), imageConfig(without(IMAGE_LABELS, "org.opencontainers.image.licenses")), "does not set the org.opencontainers.image.licenses label"],
+  ];
+  for (const [amd64, arm64, expected] of failures) {
+    const runtime = run(amd64, arm64);
+    assert.notEqual(runtime.status, 0, expected);
+    assert.match(runtime.stdout, new RegExp(expected), expected);
+    assert.equal(runtime.output, "", expected);
+    assert.ok(runtime.calls.every((call) => !call.includes("imagetools create")), expected);
+  }
+});
+
 test("the index publisher reads the index digest from the buildx v0.39.1 metadata shape", () => {
   const image = "ghcr.io/groovemap-music/fixture-container";
   const amd64Build = `sha256:${"5".repeat(64)}`;
@@ -2391,6 +2483,7 @@ test("the index publisher reads the index digest from the buildx v0.39.1 metadat
     inspect: complete,
     planned: complete,
     digests,
+    configs: { [amd64Build]: imageConfig(IMAGE_LABELS), [arm64Build]: imageConfig(IMAGE_LABELS) },
     ...options,
   });
 
@@ -2398,8 +2491,8 @@ test("the index publisher reads the index digest from the buildx v0.39.1 metadat
   const real = run({ metadata: buildxMetadata(image, indexDigest) });
   assert.equal(real.status, 0, real.stdout + real.stderr);
   assert.equal(real.output, `digest=${indexDigest}\n`);
-  assert.equal(real.calls.length, 3);
-  assert.equal(real.calls[2], `buildx imagetools inspect --raw ${image}@${indexDigest}`);
+  assert.equal(real.calls.length, 5);
+  assert.equal(real.calls[4], `buildx imagetools inspect --raw ${image}@${indexDigest}`);
 
   // Older buildx releases report containerimage.digest, which is still accepted.
   const legacy = run({ metadata: { "containerimage.digest": indexDigest } });
@@ -2418,7 +2511,7 @@ test("the index publisher reads the index digest from the buildx v0.39.1 metadat
     assert.notEqual(runtime.status, 0, expected);
     assert.match(runtime.stdout + runtime.stderr, new RegExp(expected), expected);
     assert.equal(runtime.output, "", expected);
-    assert.equal(runtime.calls.length, 2, expected);
+    assert.equal(runtime.calls.length, 4, expected);
   }
 });
 

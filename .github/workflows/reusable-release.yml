@@ -892,11 +892,22 @@ jobs:
           planned = subprocess.run(command + ["--dry-run", *sources], check=True, capture_output=True, text=True).stdout
           verify(json.loads(planned), platforms, "planned")
 
+          def reported_index_digest(metadata):
+              # buildx v0.39.1 reports the index under containerimage.descriptor.digest and no longer writes
+              # containerimage.digest; older releases wrote containerimage.digest, which is still accepted.
+              if not isinstance(metadata, dict):
+                  return ""
+              descriptor = metadata.get("containerimage.descriptor")
+              if isinstance(descriptor, dict) and isinstance(descriptor.get("digest"), str):
+                  return descriptor["digest"]
+              legacy = metadata.get("containerimage.digest")
+              return legacy if isinstance(legacy, str) else ""
+
           with tempfile.TemporaryDirectory() as scratch:
               metadata_path = os.path.join(scratch, "metadata.json")
               subprocess.run(command + ["--metadata-file", metadata_path, *sources], check=True)
               with open(metadata_path, encoding="utf-8") as handle:
-                  digest = json.load(handle).get("containerimage.digest", "")
+                  digest = reported_index_digest(json.load(handle))
           if not digest_pattern.match(digest):
               fail("the published index did not report an immutable sha256 digest")
           published = subprocess.run(

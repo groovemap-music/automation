@@ -2015,7 +2015,16 @@ function syntheticImageIndex(platforms, { attested = platforms } = {}) {
 // Runs one inline release Python program against a stub `docker` that records its arguments,
 // answers `imagetools inspect --raw` and `create --dry-run` from synthetic documents, and writes
 // the create metadata file, so the publication logic is exercised without a registry.
-function runReleaseImageRuntime(stepName, environment, { inspect, planned, indexDigest = `sha256:${"9".repeat(64)}`, digests } = {}) {
+// The metadata buildx v0.39.1 writes for `imagetools create --metadata-file`: the index digest lives under
+// containerimage.descriptor, and there is no top-level containerimage.digest key.
+function buildxMetadata(image, indexDigest) {
+  return {
+    "containerimage.descriptor": { mediaType: OCI_INDEX, digest: indexDigest, size: 1234 },
+    "image.name": image,
+  };
+}
+
+function runReleaseImageRuntime(stepName, environment, { inspect, planned, indexDigest = `sha256:${"9".repeat(64)}`, digests, metadata } = {}) {
   const directory = mkdtempSync(resolve(tmpdir(), "groovemap-release-image-"));
   const bin = resolve(directory, "bin");
   const digestDirectory = resolve(directory, "image-digests");
@@ -2024,10 +2033,12 @@ function runReleaseImageRuntime(stepName, environment, { inspect, planned, index
     log: resolve(directory, "docker.log"),
     inspect: resolve(directory, "inspect.json"),
     planned: resolve(directory, "planned.json"),
+    metadata: resolve(directory, "buildx-metadata.json"),
     output: resolve(directory, "github-output"),
   };
   writeFileSync(files.inspect, JSON.stringify(inspect ?? {}));
   writeFileSync(files.planned, JSON.stringify(planned ?? {}));
+  writeFileSync(files.metadata, JSON.stringify(metadata ?? buildxMetadata(environment.IMAGE, indexDigest)));
   writeFileSync(
     resolve(bin, "docker"),
     [
@@ -2040,7 +2051,7 @@ function runReleaseImageRuntime(stepName, environment, { inspect, planned, index
       "  *\" imagetools create \"*)",
       '    while [[ $# -gt 0 ]]; do',
       '      if [[ "$1" == "--metadata-file" ]]; then',
-      '        printf \'{"containerimage.digest": "%s"}\' "${FAKE_DOCKER_INDEX_DIGEST}" > "$2"',
+      '        cat "${FAKE_DOCKER_METADATA}" > "$2"',
       "      fi",
       "      shift",
       "    done",
@@ -2066,7 +2077,7 @@ function runReleaseImageRuntime(stepName, environment, { inspect, planned, index
         FAKE_DOCKER_LOG: files.log,
         FAKE_DOCKER_INSPECT: files.inspect,
         FAKE_DOCKER_PLANNED: files.planned,
-        FAKE_DOCKER_INDEX_DIGEST: indexDigest,
+        FAKE_DOCKER_METADATA: files.metadata,
         GITHUB_OUTPUT: files.output,
       },
     });
@@ -2361,6 +2372,56 @@ test("the index publisher verifies the planned and published index before attest
     assert.equal(runtime.calls.length, calls, expected);
   }
 });
+test("the index publisher reads the index digest from the buildx v0.39.1 metadata shape", () => {
+  const image = "ghcr.io/groovemap-music/fixture-container";
+  const amd64Build = `sha256:${"5".repeat(64)}`;
+  const arm64Build = `sha256:${"6".repeat(64)}`;
+  const indexDigest = `sha256:${"9".repeat(64)}`;
+  const environment = {
+    IMAGE: image,
+    PLATFORM_LIST: JSON.stringify(MULTI_PLATFORM),
+    IMAGE_TAGS: `${image}:v1.2.3\n`,
+    IMAGE_SOURCE: "https://github.com/groovemap-music/fixture-container",
+    IMAGE_REVISION: "0123456789abcdef0123456789abcdef01234567",
+    IMAGE_VERSION: "v1.2.3",
+  };
+  const digests = { "linux-amd64": amd64Build, "linux-arm64": arm64Build };
+  const complete = syntheticImageIndex(MULTI_PLATFORM);
+  const run = (options) => runReleaseImageRuntime("Create and verify multi-platform image index", environment, {
+    inspect: complete,
+    planned: complete,
+    digests,
+    ...options,
+  });
+
+  // The shape buildx v0.39.1 writes: the digest is only under containerimage.descriptor.
+  const real = run({ metadata: buildxMetadata(image, indexDigest) });
+  assert.equal(real.status, 0, real.stdout + real.stderr);
+  assert.equal(real.output, `digest=${indexDigest}\n`);
+  assert.equal(real.calls.length, 3);
+  assert.equal(real.calls[2], `buildx imagetools inspect --raw ${image}@${indexDigest}`);
+
+  // Older buildx releases report containerimage.digest, which is still accepted.
+  const legacy = run({ metadata: { "containerimage.digest": indexDigest } });
+  assert.equal(legacy.status, 0, legacy.stdout + legacy.stderr);
+  assert.equal(legacy.output, `digest=${indexDigest}\n`);
+
+  const failures = [
+    [{ "image.name": image }, "did not report an immutable sha256 digest"],
+    [{ "containerimage.descriptor": { mediaType: OCI_INDEX, size: 1234 }, "image.name": image }, "did not report an immutable sha256 digest"],
+    [buildxMetadata(image, "sha256:not-a-digest"), "did not report an immutable sha256 digest"],
+    [buildxMetadata(image, `sha256:${"A".repeat(64)}`), "did not report an immutable sha256 digest"],
+    [{ "containerimage.descriptor": "sha256:" + "9".repeat(64), "image.name": image }, "did not report an immutable sha256 digest"],
+  ];
+  for (const [metadata, expected] of failures) {
+    const runtime = run({ metadata });
+    assert.notEqual(runtime.status, 0, expected);
+    assert.match(runtime.stdout + runtime.stderr, new RegExp(expected), expected);
+    assert.equal(runtime.output, "", expected);
+    assert.equal(runtime.calls.length, 2, expected);
+  }
+});
+
 test("validates optional extra test-artifact paths and retains them on success and failure", () => {
   const empty = runStepBash("validate", "Validate extra test-artifact paths", { ARTIFACT_PATHS: "" });
   assert.equal(empty.status, 0, empty.stderr);

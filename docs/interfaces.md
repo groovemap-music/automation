@@ -229,10 +229,80 @@ parent-traversing paths. A listed path is skipped in the worktree and in every s
 file is empty by default. Put it under `CODEOWNERS` review, because a pull request that edits it
 also changes what its own check accepts.
 
-The script lives in `scripts/publication-hygiene.py` and is embedded verbatim in the workflow step,
-because a reusable workflow cannot fetch its own revision and must not reference a mutable ref. A
-behavior test fails when the two copies differ; re-embed the script with a ten-space indent after
-changing it. The check reads the repository history only and never changes it.
+The only copy of the logic is `scripts/publication-hygiene.py`. The step fetches that file from
+this public repository at `job.workflow_sha`, the commit of the reusable workflow the caller pinned,
+into a new directory under `RUNNER_TEMP`, and runs it with `python3 -I`. A revision that is not a
+full commit SHA, or a failed fetch, fails the step. The fetch needs no credential. The check reads
+the repository history only and never changes it.
+
+### Run publication hygiene locally
+
+The one supported local route is a pinned-SHA fetch recipe. Add it to the caller's `Justfile`
+unchanged and declare `hygiene` as a
+[repository extension](justfile-contract.md#repository-specific-extensions):
+
+<!-- publication-hygiene-recipe -->
+```just
+# CI's required publication-hygiene step, at the revision this repository pins reusable-ci.yml to.
+hygiene *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    set -- {{args}}
+    pin="$(cat .github/workflows/*.yml | sed -nE 's#^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]*groovemap-music/automation/\.github/workflows/reusable-ci\.yml@([^[:space:]]+).*#\2#p' | sort -u)"
+    if [[ ! "$pin" =~ ^[0-9a-f]{40}$ ]]; then
+      echo "ERROR .github/workflows/*.yml must pin reusable-ci.yml to exactly one full commit SHA" >&2
+      exit 2
+    fi
+    cache="$(git rev-parse --git-path publication-hygiene)"
+    script="$cache/$pin.py"
+    if [[ "${1:-}" == --fetch ]]; then
+      if [[ ! -s "$script" ]]; then
+        mkdir -p "$cache"
+        git init --quiet --bare "$cache/source"
+        git --git-dir="$cache/source" fetch --quiet --depth=1 --no-tags https://github.com/groovemap-music/automation.git "$pin"
+        git --git-dir="$cache/source" show "$pin:scripts/publication-hygiene.py" > "$script.partial"
+        mv "$script.partial" "$script"
+      fi
+      exit 0
+    fi
+    if [[ ! -s "$script" ]]; then
+      echo "ERROR publication hygiene for $pin is not fetched; run: just hygiene --fetch" >&2
+      exit 2
+    fi
+    exec python3 -I -B "$script" "$@"
+```
+
+Wire it in two places, so that `setup` does the only network access and `check` stays offline:
+
+```just
+setup:
+    just hygiene --fetch
+    # ...the repository's other setup commands
+
+check: && (hygiene "--base" "origin/main")
+    # ...the repository's other checks
+```
+
+- **Same script and allowlist.** The recipe runs the file CI runs, from the repository root, so it
+  reads the same `.publication-hygiene-allowlist` and takes the same `--base`, `--head`,
+  `--history`, `--repo` and `--allowlist` arguments.
+- **Range.** `--base origin/main` scans the tracked tree plus every commit not yet on `origin/main`,
+  so a leak that a later commit removed still fails. Without a local `origin/main` it narrows to the
+  head commit, as CI does for an unavailable base. To reproduce one CI run, pass that event's
+  `--base` and `--head`.
+- **Pins move together.** The recipe reads the SHA from the workflow's `uses:` line; there is no
+  second pin to update. After a pin change, run `just setup`. Until then the recipe exits `2`
+  instead of running an older revision. Workflows that pin different `reusable-ci.yml` revisions
+  also exit `2`.
+- **Remove vendored copies.** A caller with a vendored `scripts/publication-hygiene.py` and its pin
+  file replaces both with this recipe.
+
+A fetch recipe was chosen over the alternatives. A vendored copy needs a second pin and a manual
+file update on every move. A shared pre-commit hook has its own `rev` that can drift from the
+workflow pin, runs only where it is installed, and adds a tool most callers do not use. A `just`
+import cannot fetch a remote file. The recipe's own text is the only thing a caller copies, and it
+holds no scanning logic. `scripts/publication-hygiene.test.py` runs this documented recipe and the
+workflow step against the same repositories and fails when their results differ.
 
 Private Python-library access requires all three explicit inputs: `requires-private-library: true`,
 `private-library-client-id`, and an immutable `private-library-revision`, plus the

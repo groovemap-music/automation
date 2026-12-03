@@ -2,6 +2,7 @@
 import importlib.util
 import os
 import py_compile
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -11,6 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts/publication-hygiene.py"
 WORKFLOW = ROOT / ".github/workflows/reusable-ci.yml"
+DOCS = ROOT / "docs/interfaces.md"
 sys.dont_write_bytecode = True
 
 spec = importlib.util.spec_from_file_location("publication_hygiene", SCRIPT)
@@ -401,73 +403,212 @@ class AllowlistTests(unittest.TestCase):
         self.assertIn("allowlist file not found", result.stderr)
 
 
-class WorkflowEmbeddingTests(unittest.TestCase):
-    STEP = "Reject committed bytecode and local home paths"
+AUTOMATION_URL = "https://github.com/groovemap-music/automation.git"
+STEP = "Reject committed bytecode and local home paths"
 
-    def embedded_script(self):
-        lines = WORKFLOW.read_text(encoding="utf-8").split("\n")
-        start = lines.index("          python3 - ${hygiene_range[@]+\"${hygiene_range[@]}\"} <<'PY'") + 1
-        end = lines.index("          PY", start)
-        return "\n".join(line[10:] if line.strip() else "" for line in lines[start:end]) + "\n"
 
-    def test_the_workflow_embeds_the_script_verbatim(self):
-        self.assertEqual(
-            self.embedded_script(),
-            SCRIPT.read_text(encoding="utf-8"),
-            "re-embed scripts/publication-hygiene.py in reusable-ci.yml, indented by ten spaces",
-        )
+class Automation:
+    """A local stand-in for this repository; git rewrites the public URL to it, so no test uses the network."""
 
-    def test_the_embedded_script_runs_from_standard_input(self):
+    def __init__(self, test, script=None):
+        self.repo = Repository(test)
+        git(self.repo.path, "config", "uploadpack.allowAnySHA1InWant", "true")
+        self.sha = self.publish(SCRIPT.read_text(encoding="utf-8") if script is None else script)
+        temporary = tempfile.TemporaryDirectory()
+        test.addCleanup(temporary.cleanup)
+        self.temporary = temporary.name
+
+    def publish(self, script):
+        return self.repo.commit("publish", {"scripts/publication-hygiene.py": script})
+
+    def environment(self):
+        return {
+            **GIT_ENV,
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": f"url.{self.repo.path.as_uri()}.insteadOf",
+            "GIT_CONFIG_VALUE_0": AUTOMATION_URL,
+            "RUNNER_TEMP": self.temporary,
+        }
+
+
+def step_block():
+    workflow = WORKFLOW.read_text(encoding="utf-8")
+    start = workflow.index(f"      - name: {STEP}\n")
+    return workflow[start : workflow.index("\n      - name: ", start + 1)]
+
+
+def run_step(automation, repo, sha=None, **event):
+    lines = step_block().split("        run: |\n", 1)[1].split("\n")
+    script = "\n".join(line[10:] for line in lines)
+    env = {
+        **automation.environment(),
+        "HYGIENE_SOURCE_REPOSITORY": "groovemap-music/automation",
+        "HYGIENE_SOURCE_SHA": automation.sha if sha is None else sha,
+        **{f"HYGIENE_{key}": value for key, value in event.items()},
+    }
+    return subprocess.run(["bash", "-c", script], cwd=repo.path, capture_output=True, text=True, env=env, check=False)
+
+
+def documented_recipe():
+    text = DOCS.read_text(encoding="utf-8")
+    block = text.split("<!-- publication-hygiene-recipe -->\n```just\n", 1)[1]
+    return block.split("```", 1)[0]
+
+
+def pin(repo, *shas):
+    """Write caller workflows pinning reusable-ci.yml; they stay untracked so scans see only the fixture."""
+    directory = repo.path / ".github/workflows"
+    directory.mkdir(parents=True, exist_ok=True)
+    for number, sha in enumerate(shas):
+        uses = f"    uses: groovemap-music/automation/.github/workflows/reusable-ci.yml@{sha} # synthetic\n"
+        (directory / f"ci{number}.yml").write_text(f"jobs:\n  required:\n{uses}", encoding="utf-8")
+
+
+def run_recipe(automation, repo, *args):
+    body = documented_recipe().split("hygiene *args:\n", 1)[1]
+    script = "\n".join(line[4:] for line in body.split("\n")).replace("{{args}}", " ".join(args))
+    return subprocess.run(["bash", "-c", script], cwd=repo.path, capture_output=True, text=True, env=automation.environment(), check=False)
+
+
+def outcome(result):
+    return result.returncode, result.stdout, result.stderr
+
+
+class LocalRecipeTests(unittest.TestCase):
+    def leaky_caller(self, automation):
         repo = Repository(self)
-        repo.commit("leak", {"notes.txt": f"{MAC_PATH}\n"})
-        result = subprocess.run(
-            [sys.executable, "-B", "-", "--repo", str(repo.path), "--history"],
-            input=self.embedded_script(),
-            capture_output=True,
-            text=True,
-            env=GIT_ENV,
-            check=False,
-        )
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("home-path-macos in worktree: notes.txt", result.stderr)
+        first = repo.commit("clean", {"README.md": "synthetic\n"})
+        leak = repo.commit("leak", {"notes.txt": f"{MAC_PATH}\n"})
+        head = repo.commit("remove", remove=("notes.txt",))
+        pin(repo, automation.sha)
+        fetched = run_recipe(automation, repo, "--fetch")
+        self.assertEqual(fetched.returncode, 0, fetched.stderr)
+        return repo, first, leak, head
 
-    def run_step(self, repo, **environment):
-        lines = WORKFLOW.read_text(encoding="utf-8").split("\n")
-        step = lines.index(f"      - name: {self.STEP}")
-        start = lines.index("        run: |", step) + 1
-        end = lines.index("          PY", start) + 1
-        script = "\n".join(line[10:] if line.strip() else "" for line in lines[start:end]) + "\n"
-        env = {**GIT_ENV, **{f"HYGIENE_{key}": value for key, value in environment.items()}}
-        return subprocess.run(["bash", "-c", script], cwd=repo.path, capture_output=True, text=True, env=env, check=False)
+    def test_the_recipe_and_the_step_agree(self):
+        automation = Automation(self)
+        repo, first, leak, head = self.leaky_caller(automation)
+        cases = (
+            (1, (first, head), "a leak removed inside the range"),
+            (0, (leak, head), "a leak before the range"),
+            (0, ("0" * 40, head), "a new branch"),
+        )
+
+        def compare(status, base, tip, label):
+            with self.subTest(label):
+                local = run_recipe(automation, repo, "--base", base, "--head", tip)
+                hosted = run_step(automation, repo, EVENT="push", PUSH_BEFORE=base, PUSH_AFTER=tip)
+                self.assertEqual(local.returncode, status, local.stderr)
+                self.assertEqual(outcome(local), outcome(hosted))
+
+        for status, (base, tip), label in cases:
+            compare(status, base, tip, label)
+        (repo.path / hygiene.ALLOWLIST_NAME).write_text("notes.txt\n", encoding="utf-8")
+        compare(0, first, head, "the caller's allowlist")
+        self.assertEqual(outcome(run_recipe(automation, repo)), outcome(run_step(automation, repo, EVENT="schedule")))
+        self.assertEqual(git(repo.path, "rev-parse", "--is-shallow-repository"), "false")
+
+    def test_both_routes_run_the_pinned_revision_not_a_newer_one(self):
+        automation = Automation(self, script="print('pinned revision')\n")
+        automation.publish("print('newer revision')\n")
+        repo = Repository(self)
+        repo.commit("clean", {"README.md": "synthetic\n"})
+        pin(repo, automation.sha)
+        self.assertEqual(run_recipe(automation, repo, "--fetch").returncode, 0)
+        self.assertEqual(run_recipe(automation, repo).stdout, "pinned revision\n")
+        self.assertEqual(run_step(automation, repo, EVENT="schedule").stdout, "pinned revision\n")
+
+    def test_the_recipe_is_offline_once_fetched_and_follows_the_pin(self):
+        automation = Automation(self, script="print('old')\n")
+        repo = Repository(self)
+        repo.commit("clean", {"README.md": "synthetic\n"})
+        pin(repo, automation.sha)
+        unfetched = run_recipe(automation, repo)
+        self.assertEqual(unfetched.returncode, 2)
+        self.assertIn("just hygiene --fetch", unfetched.stderr)
+        self.assertEqual(run_recipe(automation, repo, "--fetch").returncode, 0)
+        moved = automation.publish("print('new')\n")
+        automation.repo.path.rename(automation.repo.path.with_name("offline"))
+        self.assertEqual(run_recipe(automation, repo).stdout, "old\n")
+        pin(repo, moved)
+        self.assertEqual(run_recipe(automation, repo).returncode, 2, "a moved pin never runs the old script")
+        self.assertNotEqual(run_recipe(automation, repo, "--fetch").returncode, 0)
+        self.assertEqual(run_recipe(automation, repo).returncode, 2, "a failed fetch leaves no script behind")
+        automation.repo.path.with_name("offline").rename(automation.repo.path)
+        self.assertEqual(run_recipe(automation, repo, "--fetch").returncode, 0)
+        self.assertEqual(run_recipe(automation, repo).stdout, "new\n")
+
+    def test_a_missing_mutable_or_split_pin_fails(self):
+        automation = Automation(self)
+        for label, shas in (("none", ()), ("mutable", ("main",)), ("split", ("a" * 40, "b" * 40))):
+            with self.subTest(label):
+                repo = Repository(self)
+                pin(repo, *shas)
+                (repo.path / ".github/workflows").mkdir(parents=True, exist_ok=True)
+                (repo.path / ".github/workflows/other.yml").write_text("name: other\n", encoding="utf-8")
+                result = run_recipe(automation, repo, "--fetch")
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("exactly one full commit SHA", result.stderr)
+
+    @unittest.skipUnless(shutil.which("just"), "just is not installed")
+    def test_just_accepts_the_documented_recipe(self):
+        automation = Automation(self)
+        repo, first, _, head = self.leaky_caller(automation)
+        (repo.path / "Justfile").write_text(documented_recipe(), encoding="utf-8")
+        command = ["just", "hygiene", "--base", first, "--head", head]
+        result = subprocess.run(command, cwd=repo.path, capture_output=True, text=True, env=automation.environment(), check=False)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("home-path-macos in", result.stderr)
+
+
+class WorkflowStepTests(unittest.TestCase):
+    def test_the_step_has_no_copy_of_the_logic(self):
+        block = step_block()
+        self.assertNotIn("<<", block)
+        self.assertNotIn("import ", block)
+        self.assertNotIn("def ", block)
+        for source in (block, documented_recipe()):
+            self.assertIn(":scripts/publication-hygiene.py", source)
+
+    def test_the_step_refuses_a_revision_that_is_not_a_full_commit(self):
+        automation = Automation(self)
+        repo = Repository(self)
+        repo.commit("clean", {"README.md": "synthetic\n"})
+        for sha in ("", "main"):
+            with self.subTest(sha=sha):
+                result = run_step(automation, repo, sha=sha, EVENT="schedule")
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("not a full commit SHA", result.stderr)
 
     def test_the_step_scopes_each_event(self):
+        automation = Automation(self)
         repo = Repository(self)
         first = repo.commit("clean", {"README.md": "synthetic\n"})
         repo.commit("leak", {"notes.txt": f"{MAC_PATH}\n"})
         head = repo.commit("remove", remove=("notes.txt",))
         for event in ("schedule", "workflow_dispatch", "release"):
             with self.subTest(event=event):
-                result = self.run_step(repo, EVENT=event)
+                result = run_step(automation, repo, EVENT=event)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn("tracked tree at HEAD only", result.stdout)
-        result = self.run_step(repo, EVENT="push", PUSH_BEFORE="0" * 40, PUSH_AFTER=head)
+        result = run_step(automation, repo, EVENT="push", PUSH_BEFORE="0" * 40, PUSH_AFTER=head)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("head commit's own changes only", result.stdout)
-        result = self.run_step(repo, EVENT="push", PUSH_BEFORE=first, PUSH_AFTER=head)
+        result = run_step(automation, repo, EVENT="push", PUSH_BEFORE=first, PUSH_AFTER=head)
         self.assertEqual(result.returncode, 1)
         self.assertIn("home-path-macos in", result.stderr)
-        result = self.run_step(repo, EVENT="pull_request", PR_BASE=first, PR_HEAD=head)
+        result = run_step(automation, repo, EVENT="pull_request", PR_BASE=first, PR_HEAD=head)
         self.assertEqual(result.returncode, 1)
         (repo.path / "tree.txt").write_text(f"{LINUX_PATH}\n", encoding="utf-8")
         git(repo.path, "add", "tree.txt")
-        result = self.run_step(repo, EVENT="schedule")
+        result = run_step(automation, repo, EVENT="schedule")
         self.assertEqual(result.returncode, 1, "a leak in the tracked tree still fails a scheduled run")
         self.assertIn("home-path-linux in worktree: tree.txt", result.stderr)
 
     def test_the_step_is_in_required_validation_after_the_secret_scan(self):
         workflow = WORKFLOW.read_text(encoding="utf-8")
         scan = workflow.index("      - name: Scan repository and history for secrets")
-        step = workflow.index(f"      - name: {self.STEP}")
+        step = workflow.index(f"      - name: {STEP}")
         following = workflow.index("      - name: Build package or application artifact")
         self.assertLess(scan, step)
         self.assertLess(step, following)

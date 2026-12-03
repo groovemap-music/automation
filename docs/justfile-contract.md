@@ -44,6 +44,10 @@ the recipe, but does not add it to the shared vocabulary or give other repositor
 depend on its name or behavior. A stateful or network-backed extension also remains outside
 `check`, even when explicitly declared.
 
+A caller of `reusable-ci.yml` runs its publication-hygiene check locally through the `hygiene`
+extension recipe in the [interface guide](interfaces.md#run-publication-hygiene-locally), copied
+unchanged: `setup` fetches the pinned script and `check` runs it offline.
+
 ## Execution boundaries
 
 `check` is safe in a clean checkout and uses no credentials, network services, container registry,

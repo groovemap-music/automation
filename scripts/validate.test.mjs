@@ -1437,7 +1437,11 @@ test("requires the publication-hygiene step for every caller with an event-deriv
   const noRange = REUSABLE_CI.replace("github.event.pull_request.base.sha", "github.event.pull_request.number");
   const removed = REUSABLE_CI.replace(`- name: ${step}`, "- name: Renamed step");
   const fullHistory = REUSABLE_CI.replace("*) hygiene_range=() ;;", "*) hygiene_range=(--history) ;;");
+  const mutableSource = REUSABLE_CI.replace("${{ job.workflow_sha }}", "main");
+  const inlineCopy = REUSABLE_CI.replace('python3 -I -B "${hygiene_source}/publication-hygiene.py"', "python3 - <<'PY'");
   for (const [source, expected] of [
+    [mutableSource, "job.workflow_sha"],
+    [inlineCopy, "not an inline copy"],
     [fullHistory, "without a commit range"],
     [conditional, "without a condition"],
     [noRange, "github.event.pull_request.base.sha"],

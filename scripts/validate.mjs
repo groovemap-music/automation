@@ -449,7 +449,13 @@ export function workflowContractIssues(path, content) {
       "github.event.pull_request.base.sha",
       "github.event.pull_request.head.sha",
       "hygiene_range=()",
+      "HYGIENE_SOURCE_REPOSITORY: ${{ job.workflow_repository }}",
+      "HYGIENE_SOURCE_SHA: ${{ job.workflow_sha }}",
+      "show \"${HYGIENE_SOURCE_SHA}:scripts/publication-hygiene.py\"",
     ]);
+    if (stepBlock(content, HYGIENE_STEP).includes("<<")) {
+      errors.push(`${path}: ${HYGIENE_STEP} must run the fetched script, not an inline copy`);
+    }
     const codecovUploads = [...content.matchAll(/^\s+uses:\s+codecov\/codecov-action@/gm)];
     if (codecovUploads.length !== 2) {
       errors.push(`${path}: exactly the generic and per-browser explicit Codecov uploads are allowed`);

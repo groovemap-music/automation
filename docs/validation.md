@@ -68,8 +68,9 @@ bytecode and each home-path class fail in the worktree and in history (including
 then deleted inside the range), that output never contains the matched name, that the allowlist is
 exact, that an event with no commit range scans the tracked tree only and a push with no usable
 base scans the tree plus the head commit (full history needs an explicit `--history`), that the
-workflow step sets that scope for each event, and that the copy embedded in `reusable-ci.yml` is
-identical to the script. `just hygiene --history` runs the check on this repository, and `ci.yml`
+workflow step sets that scope for each event, and that the step and the caller recipe documented in
+the interface guide run the same pinned script with the same results. A synthetic local repository
+stands in for this one, so the fetches need no network. `just hygiene --history` runs the check on this repository, and `ci.yml`
 does the same.
 
 The command reads only the checkout and creates no tracked files. It does not require a package

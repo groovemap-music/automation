@@ -464,10 +464,28 @@ def pin(repo, *shas):
         (directory / f"ci{number}.yml").write_text(f"jobs:\n  required:\n{uses}", encoding="utf-8")
 
 
-def run_recipe(automation, repo, *args):
+def recipe_script(*args):
     body = documented_recipe().split("hygiene *args:\n", 1)[1]
-    script = "\n".join(line[4:] for line in body.split("\n")).replace("{{args}}", " ".join(args))
+    return "\n".join(line[4:] for line in body.split("\n")).replace("{{args}}", " ".join(args))
+
+
+def run_recipe(automation, repo, *args):
+    script = recipe_script(*args)
     return subprocess.run(["bash", "-c", script], cwd=repo.path, capture_output=True, text=True, env=automation.environment(), check=False)
+
+
+class Worktree:
+    """A linked worktree of `repo`, added the way a clean-checkout validator adds one: detached, with no setup."""
+
+    def __init__(self, test, repo, name):
+        directory = tempfile.TemporaryDirectory()
+        test.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / name
+        git(repo.path, "worktree", "add", "--quiet", "--detach", str(self.path), "HEAD")
+
+
+def hygiene_cache(repo):
+    return repo.path / ".git" / "publication-hygiene"
 
 
 def outcome(result):
@@ -534,9 +552,68 @@ class LocalRecipeTests(unittest.TestCase):
         self.assertEqual(run_recipe(automation, repo).returncode, 2, "a moved pin never runs the old script")
         self.assertNotEqual(run_recipe(automation, repo, "--fetch").returncode, 0)
         self.assertEqual(run_recipe(automation, repo).returncode, 2, "a failed fetch leaves no script behind")
+        self.assertEqual(sorted(path.name for path in hygiene_cache(repo).iterdir()), [f"{automation.sha}.py"])
         automation.repo.path.with_name("offline").rename(automation.repo.path)
         self.assertEqual(run_recipe(automation, repo, "--fetch").returncode, 0)
         self.assertEqual(run_recipe(automation, repo).stdout, "new\n")
+
+    def test_a_new_worktree_of_the_clone_reuses_the_fetched_script(self):
+        automation = Automation(self, script="print('pinned revision')\n")
+        repo = Repository(self)
+        repo.commit("clean", {"README.md": "synthetic\n"})
+        pin(repo, automation.sha)
+        self.assertEqual(run_recipe(automation, repo, "--fetch").returncode, 0)
+        self.assertTrue((hygiene_cache(repo) / f"{automation.sha}.py").is_file(), "the cache is in the common Git directory")
+        automation.repo.path.rename(automation.repo.path.with_name("offline"))
+        for name in ("verify-one", "verify-two"):
+            with self.subTest(name):
+                linked = Worktree(self, repo, name)
+                pin(linked, automation.sha)
+                result = run_recipe(automation, linked)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, "pinned revision\n")
+
+    def test_a_fetch_from_a_linked_worktree_serves_the_whole_clone(self):
+        automation = Automation(self, script="print('pinned revision')\n")
+        repo = Repository(self)
+        repo.commit("clean", {"README.md": "synthetic\n"})
+        seat = Worktree(self, repo, "seat")
+        pin(seat, automation.sha)
+        self.assertEqual(run_recipe(automation, seat, "--fetch").returncode, 0)
+        verify = Worktree(self, repo, "verify")
+        pin(verify, automation.sha)
+        pin(repo, automation.sha)
+        for checkout in (verify, repo):
+            with self.subTest(checkout=checkout.path.name):
+                self.assertEqual(run_recipe(automation, checkout).stdout, "pinned revision\n")
+        unpinned = Worktree(self, repo, "moved")
+        pin(unpinned, "f" * 40)
+        self.assertEqual(run_recipe(automation, unpinned).returncode, 2, "a different pin still needs its own fetch")
+
+    def test_concurrent_fetches_from_several_worktrees_all_succeed(self):
+        automation = Automation(self, script="print('pinned revision')\n")
+        repo = Repository(self)
+        repo.commit("clean", {"README.md": "synthetic\n"})
+        checkouts = [Worktree(self, repo, f"verify-{number}") for number in range(4)]
+        for checkout in checkouts:
+            pin(checkout, automation.sha)
+        processes = [
+            subprocess.Popen(
+                ["bash", "-c", recipe_script("--fetch")],
+                cwd=checkout.path,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=automation.environment(),
+            )
+            for checkout in checkouts
+        ]
+        for process in processes:
+            _, stderr = process.communicate(timeout=120)
+            self.assertEqual(process.returncode, 0, stderr)
+        self.assertEqual(sorted(path.name for path in hygiene_cache(repo).iterdir()), [f"{automation.sha}.py"])
+        for checkout in checkouts:
+            self.assertEqual(run_recipe(automation, checkout).stdout, "pinned revision\n")
 
     def test_a_missing_mutable_or_split_pin_fails(self):
         automation = Automation(self)

@@ -253,15 +253,17 @@ hygiene *args:
       echo "ERROR .github/workflows/*.yml must pin reusable-ci.yml to exactly one full commit SHA" >&2
       exit 2
     fi
-    cache="$(git rev-parse --git-path publication-hygiene)"
+    cache="$(git rev-parse --git-common-dir)/publication-hygiene"
     script="$cache/$pin.py"
     if [[ "${1:-}" == --fetch ]]; then
       if [[ ! -s "$script" ]]; then
         mkdir -p "$cache"
-        git init --quiet --bare "$cache/source"
-        git --git-dir="$cache/source" fetch --quiet --depth=1 --no-tags https://github.com/groovemap-music/automation.git "$pin"
-        git --git-dir="$cache/source" show "$pin:scripts/publication-hygiene.py" > "$script.partial"
-        mv "$script.partial" "$script"
+        work="$(mktemp -d "$cache/fetch.XXXXXX")"
+        trap 'rm -rf "$work"' EXIT
+        git init --quiet --bare "$work/source"
+        git --git-dir="$work/source" fetch --quiet --depth=1 --no-tags https://github.com/groovemap-music/automation.git "$pin"
+        git --git-dir="$work/source" show "$pin:scripts/publication-hygiene.py" > "$work/script.py"
+        mv "$work/script.py" "$script"
       fi
       exit 0
     fi
@@ -294,6 +296,19 @@ check: && (hygiene "--base" "origin/main")
   second pin to update. After a pin change, run `just setup`. Until then the recipe exits `2`
   instead of running an older revision. Workflows that pin different `reusable-ci.yml` revisions
   also exit `2`.
+- **One cache per clone.** The script is cached in the clone's common Git directory
+  (`git rev-parse --git-common-dir`), under `publication-hygiene/<pin>.py`, so the main checkout
+  and every linked worktree of that clone share it. A worktree created later, such as the
+  throwaway checkout a validation tool adds with `git worktree add`, finds the script that any
+  worktree's `setup` fetched for the same pin, and runs offline without running `setup` itself.
+  Each fetch works in its own temporary directory and renames the finished file into place, so
+  concurrent fetches from several worktrees do not collide, and a failed fetch leaves nothing
+  behind. Caches from earlier revisions of this recipe, under a worktree's own Git directory, are
+  no longer read; run `just setup` once after adopting this revision.
+- **Clean-checkout validators.** A tool that validates in a fresh worktree of a clone that has
+  never fetched the current pin (for example, right after a change to the pin) can run
+  `just hygiene --fetch` as a provisioning step before the check. Once that pin is cached, the
+  fetch makes no network request. The check itself never fetches.
 - **Remove vendored copies.** A caller with a vendored `scripts/publication-hygiene.py` and its pin
   file replaces both with this recipe.
 

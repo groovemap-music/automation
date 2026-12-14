@@ -324,7 +324,16 @@ Private Python-library access requires all three explicit inputs: `requires-priv
 `PRIVATE_LIBRARY_PRIVATE_KEY` secret. Missing credentials or an invalid revision fails before
 setup. The checkout is `${GITHUB_WORKSPACE}/python-libraries`, matching the root path excluded by
 consumer `.gitignore` and `.dockerignore` files. There is no source-only or dependency-update
-fallback.
+fallback. The GitHub App token is minted with `permission-contents: read` only, and is removed from
+the global Git configuration when the job ends.
+
+No checkout in either reusable workflow persists its token in `.git/config`
+(`persist-credentials: false`). A caller command that needs authenticated Git against its own
+repository must supply its own credentials; the private library is reached through the App token
+above.
+
+Each caller command runs verbatim as its own step, with `shell: bash` (`-eo pipefail`), no
+condition, and no `continue-on-error`, so a failing command always fails Required validation.
 
 A thin caller has this shape; the revision is deliberately synthetic and must be replaced by the
 reviewed automation commit:
@@ -402,7 +411,9 @@ Its required inputs are `repository-name`, `setup-command`, `check-command`, `re
 `private-library-revision` (empty). `PRIVATE_LIBRARY_PRIVATE_KEY` is the only declared secret. The
 workflow has no caller-visible outputs (its `release` job outputs only feed its own image jobs) and
 requests `contents: read`, plus `attestations: write`,
-`id-token: write`, and `packages: write` for its release evidence and optional image path.
+`id-token: write`, and `packages: write` for its release evidence and optional image path. Its
+checkouts do not persist the job token, and it installs the `.mise.toml` tools fresh (`cache:
+false`) instead of restoring a tool cache that another ref wrote.
 
 When `publish-image` is true, the image is
 `ghcr.io/<owner>/<repository-name>` or `ghcr.io/<owner>/<repository-name>-<image-variant>`. Only the

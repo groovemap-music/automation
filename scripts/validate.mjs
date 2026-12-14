@@ -256,9 +256,205 @@ function jobBlock(content, id) {
   return content.slice(start, next < 0 ? content.length : start + 1 + next);
 }
 
-function requireStepCondition(errors, path, content, name, condition) {
-  const block = stepBlock(content, name);
-  if (!block.includes(`if: ${condition}`)) errors.push(`${path}: ${name} must run with ${condition}`);
+// Compare the parsed condition, so appending `&& false` to a required condition is a drift too.
+function requireStepCondition(errors, path, content, name, condition, jobId = "validate") {
+  const job = parseWorkflowDefinition(content).jobs.find((candidate) => candidate.id === jobId);
+  const step = job?.steps.find((candidate) => candidate.name === name);
+  if (step?.condition !== condition) errors.push(`${path}: ${name} must run with exactly ${condition}`);
+}
+
+// A caller-configured gate runs the caller's command verbatim, unconditionally, under the fail-fast
+// `bash` shell (`-eo pipefail`). Anything else lets an edit switch the gate off while it reads green.
+const INPUT_GATE_STEPS = {
+  "reusable-ci.yml": {
+    validate: [
+      ["Install locked dependencies", "setup-command"],
+      ["Run format, lint, type, test, and contract checks", "check-command"],
+      ["Generate coverage evidence", "coverage-command"],
+      ["Run dependency audit", "audit-command"],
+      ["Validate locked dependency licenses", "license-command"],
+      ["Scan repository and history for secrets", "secret-scan-command"],
+      ["Build package or application artifact", "package-command"],
+      ["Install and smoke-test built artifact", "install-command"],
+    ],
+    "browser-e2e": [
+      ["Install locked dependencies", "setup-command"],
+      ["Run browser end-to-end tests", "e2e-command"],
+    ],
+  },
+  "reusable-release.yml": {
+    release: [
+      ["Install locked dependencies", "setup-command"],
+      ["Validate tagged source", "check-command"],
+      ["Generate release artifacts from locked dependencies", "release-command"],
+    ],
+    image: [["Install locked dependencies", "setup-command"]],
+  },
+};
+
+// Guard and evidence steps that must run for every caller. Behavior tests run their programs.
+const UNCONDITIONAL_STEPS = {
+  "reusable-ci.yml": {
+    validate: [
+      "Check out repository",
+      "Set up pinned repository tools",
+      "Validate interface and fail closed",
+      "Validate extra test-artifact paths",
+      "Verify Beadhive-compatible command interface",
+      "Require the fleet uv version",
+      HYGIENE_STEP,
+    ],
+    "browser-e2e": ["Resolve browser project evidence", "Check out repository", "Set up pinned repository tools"],
+    "browser-codecov": ["Restore workspace-relative coverage evidence", "Prepare publisher-verified Codecov CLI"],
+    result: ["Enforce complete validation result"],
+  },
+  "reusable-release.yml": {
+    release: [
+      "Enforce version-tag trigger and repository identity",
+      "Check out tagged source",
+      "Set up pinned repository tools",
+      "Verify checksums, notices, SBOM, and artifact set",
+      "Attest release artifacts",
+      "Retain repository-named release artifact",
+    ],
+    image: [
+      "Verify native image runner",
+      "Check out tagged source",
+      "Set up pinned repository tools",
+      "Build and push platform image by digest",
+      "Resolve platform manifest digest",
+      "Attest platform image",
+      "Retain platform build digest",
+    ],
+    "image-index": [
+      "Download platform build digests",
+      "Create and verify multi-platform image index",
+      "Attest published image index",
+    ],
+  },
+};
+
+// Every job's exact condition and dependencies. `result` must run after any failure, or a failed
+// `validate` leaves the required check skipped, which branch protection reads as passing.
+const JOB_SHAPES = {
+  "reusable-ci.yml": {
+    validate: { condition: "", needs: "" },
+    "browser-e2e": { condition: "inputs.e2e-matrix && inputs.browser-coverage-mapping != ''", needs: "" },
+    "browser-codecov": {
+      condition: "always() && inputs.upload-codecov && inputs.browser-coverage-mapping != ''"
+        + " && needs.validate.outputs.browser-mapping-valid == 'true'",
+      needs: "[validate, browser-e2e]",
+    },
+    result: { condition: "always()", needs: "[validate, browser-e2e, browser-codecov]" },
+  },
+  "reusable-release.yml": {
+    release: { condition: "", needs: "" },
+    image: { condition: "inputs.publish-image && inputs.platforms != 'linux/amd64'", needs: "release" },
+    "image-index": { condition: "inputs.publish-image && inputs.platforms != 'linux/amd64'", needs: "[release, image]" },
+  },
+};
+
+const CODECOV_UPLOAD_STEPS = [["validate", "Upload coverage to Codecov"], ["browser-codecov", "Upload browser coverage to Codecov"]];
+
+// The one command allowed to swallow its failure: best-effort credential cleanup, which runs after
+// the gates have already reported and has nothing to remove when the token was never minted.
+const CLEANUP_STEP = "Remove private Git credentials";
+const CLEANUP_RUN = 'git config --global --remove-section "url.https://x-access-token:${APP_TOKEN}@github.com/" || true';
+const SWALLOWED_FAILURE = /\|\|\s*(?:true|:|exit\s+0)(?=[\s;)]|$)|\bset\s+\+e\b/;
+// zizmor findings this repository accepts by design, each as a comment line directly above the
+// line it covers. Any other suppression is drift.
+const ZIZMOR_SUPPRESSIONS = [
+  // The reusable interface runs caller-owned commands; callers pass code, not event data.
+  ["template-injection", /^        run: \$\{\{ inputs\.[a-z0-9-]+-command \}\}$/],
+  // The opt-in BuildKit cache mounts exist to restore this cache in the tag-only release.
+  ["cache-poisoning", /^        uses: actions\/cache@[0-9a-f]{40} # v[0-9.]+$/],
+];
+
+function isDeclaredZizmorSuppression(line, next = "") {
+  const rule = line.match(/^        # zizmor: ignore\[([a-z-]+)\] \S/)?.[1];
+  return ZIZMOR_SUPPRESSIONS.some(([name, covered]) => name === rule && covered.test(next));
+}
+
+// Whether line `index` is the `run:` line of the declared credential-cleanup step.
+function isDeclaredCleanup(lines, index) {
+  let start = index;
+  while (start >= 0 && !/^      - name: /.test(lines[start])) start -= 1;
+  if (start < 0) return false;
+  let end = index + 1;
+  while (end < lines.length && !/^      - name: /.test(lines[end]) && !/^  \S/.test(lines[end])) end += 1;
+  const [step] = parseWorkflowDefinition(`jobs:\n  step:\n    steps:\n${lines.slice(start, end).join("\n")}\n`).jobs[0].steps;
+  return step.name === CLEANUP_STEP
+    && step.condition === "always() && inputs.requires-private-library"
+    && step.run === CLEANUP_RUN
+    && lines[index] === `        run: ${CLEANUP_RUN}`;
+}
+
+// File-wide: no step or job may continue past a failure, and no command may swallow one.
+export function failureSwallowingIssues(path, content) {
+  const issues = [];
+  const lines = content.split("\n");
+  for (const [index, line] of lines.entries()) {
+    if (/^\s*(?:-\s*)?continue-on-error:/.test(line)) {
+      issues.push(`${path}:${index + 1}: continue-on-error is prohibited; a failed gate must fail its job`);
+    }
+    if (SWALLOWED_FAILURE.test(line) && !isDeclaredCleanup(lines, index)) {
+      issues.push(`${path}:${index + 1}: a gate must not swallow a failure: ${line.trim()}`);
+    }
+    if (line.includes("zizmor: ignore") && !isDeclaredZizmorSuppression(line, lines[index + 1])) {
+      issues.push(`${path}:${index + 1}: undeclared zizmor suppression: ${line.trim()}`);
+    }
+  }
+  return issues;
+}
+
+// Parsed-step structure of the shipped gates, independent of any marker text.
+export function gateStructureIssues(path, content) {
+  const name = path.split("/").at(-1);
+  const issues = [];
+  const jobs = new Map(parseWorkflowDefinition(content).jobs.map((job) => [job.id, job]));
+  for (const [id, shape] of Object.entries(JOB_SHAPES[name] ?? {})) {
+    const job = jobs.get(id);
+    if (!job) {
+      issues.push(`${path}: required job is missing: ${id}`);
+      continue;
+    }
+    if (job.condition !== shape.condition) {
+      issues.push(`${path}: job ${id} must run with exactly ${shape.condition ? `if: ${shape.condition}` : "no condition"}`);
+    }
+    if (job.needs !== shape.needs) issues.push(`${path}: job ${id} must need exactly ${shape.needs || "nothing"}`);
+    if (job.continueOnError) issues.push(`${path}: job ${id} must not continue on error`);
+  }
+  const step = (jobId, stepName) => jobs.get(jobId)?.steps.find((candidate) => candidate.name === stepName);
+  for (const [jobId, gates] of Object.entries(INPUT_GATE_STEPS[name] ?? {})) {
+    for (const [stepName, input] of gates) {
+      const gate = step(jobId, stepName);
+      if (!gate) {
+        issues.push(`${path}: ${jobId} is missing the required gate step: ${stepName}`);
+        continue;
+      }
+      if (gate.run !== `\${{ inputs.${input} }}`) {
+        issues.push(`${path}: ${jobId} ${stepName} must run exactly \${{ inputs.${input} }}`);
+      }
+      if (gate.shell !== "bash") issues.push(`${path}: ${jobId} ${stepName} must use shell: bash`);
+      if (gate.condition) issues.push(`${path}: ${jobId} ${stepName} must run without a condition`);
+      if (gate.continueOnError) issues.push(`${path}: ${jobId} ${stepName} must not continue on error`);
+    }
+  }
+  for (const [jobId, names] of Object.entries(UNCONDITIONAL_STEPS[name] ?? {})) {
+    for (const stepName of names) {
+      const guard = step(jobId, stepName);
+      if (!guard) issues.push(`${path}: ${jobId} is missing the required step: ${stepName}`);
+      else if (guard.condition) issues.push(`${path}: ${jobId} ${stepName} must run without a condition`);
+    }
+  }
+  if (name === "reusable-ci.yml") {
+    for (const [jobId, stepName] of CODECOV_UPLOAD_STEPS) {
+      if (step(jobId, stepName)?.with.fail_ci_if_error !== true) {
+        issues.push(`${path}: ${jobId} ${stepName} must set fail_ci_if_error: true`);
+      }
+    }
+  }
+  return issues;
 }
 
 function requireStepMarkers(errors, path, content, name, markers) {
@@ -369,6 +565,9 @@ export function workflowContractIssues(path, content) {
       "GROOVEMAP_LIBRARIES_REPO=${GITHUB_WORKSPACE}/python-libraries",
     ]);
   }
+
+  errors.push(...gateStructureIssues(path, content));
+  errors.push(...failureSwallowingIssues(path, content));
 
   if (path.endsWith("reusable-ci.yml")) {
     requireMarkers(errors, path, content, [
@@ -535,7 +734,8 @@ export function workflowContractIssues(path, content) {
       path,
       content,
       "Upload coverage to Codecov",
-      "always() && inputs.upload-codecov && steps.interface.outcome == 'success'",
+      "always() && inputs.upload-codecov && steps.interface.outcome == 'success'"
+        + " && steps.signed-codecov.outcome == 'success'",
     );
   }
 
@@ -755,23 +955,55 @@ export function selfCiIssues(ciSource, justfileSource) {
   return issues;
 }
 
+// A Justfile recipe's dependencies and its body lines, trimmed; `null` when the recipe is absent.
+function justRecipe(justfileSource, name) {
+  const lines = justfileSource.split("\n");
+  const header = lines.findIndex((line) => new RegExp(`^${name}(?:\\s[^:]*)?:(?!=)`).test(line));
+  if (header < 0) return null;
+  const dependencies = lines[header].split(":").slice(1).join(":").trim().split(/\s+/).filter(Boolean);
+  const body = [];
+  for (const line of lines.slice(header + 1)) {
+    if (line.trim() !== "" && !/^\s/.test(line)) break;
+    if (line.trim() !== "") body.push(line.trim());
+  }
+  return { dependencies, body };
+}
+
 // Every behavior test under scripts/ must be reachable from `just check`, which CI runs.
 export function justfileTestCoverageIssues(justfileSource, testFiles) {
   const issues = [];
-  const lines = justfileSource.split("\n");
-  const header = (name) => lines.findIndex((line) => new RegExp(`^${name}(?:\\s[^:]*)?:(?!=)`).test(line));
-  const checkHeader = header("check");
-  const checkDependencies = checkHeader < 0 ? [] : lines[checkHeader].split(":").slice(1).join(":").trim().split(/\s+/);
-  if (!checkDependencies.includes("test")) issues.push("Justfile: the check recipe must depend on test");
-  const testHeader = header("test");
-  const testBody = [];
-  for (const line of testHeader < 0 ? [] : lines.slice(testHeader + 1)) {
-    if (line.trim() !== "" && !/^\s/.test(line)) break;
-    testBody.push(line);
+  if (!justRecipe(justfileSource, "check")?.dependencies.includes("test")) {
+    issues.push("Justfile: the check recipe must depend on test");
   }
-  const words = new Set(testBody.join("\n").split(/\s+/));
+  const words = new Set((justRecipe(justfileSource, "test")?.body ?? []).join("\n").split(/\s+/));
   for (const file of testFiles) {
     if (!words.has(file)) issues.push(`Justfile: the test recipe does not run ${file}`);
+  }
+  return issues;
+}
+
+const WORKFLOW_LINTERS = ["actionlint", "shellcheck", "zizmor"];
+const WORKFLOW_LINT_COMMANDS = [
+  `for tool in ${WORKFLOW_LINTERS.join(" ")}; do command -v "$tool" >/dev/null || { echo "$tool is required; run just setup" >&2; exit 1; }; done`,
+  'actionlint -shellcheck="$(command -v shellcheck)" -pyflakes=',
+  "zizmor --offline --no-progress .github",
+];
+
+// `just check` lints every workflow and composite action offline with pinned linters. actionlint
+// silently drops its shell checks without shellcheck, so the recipe refuses to run without it.
+export function workflowLintIssues(justfileSource, miseSource) {
+  const issues = [];
+  if (!justRecipe(justfileSource, "check")?.dependencies.includes("lint")) {
+    issues.push("Justfile: the check recipe must depend on lint");
+  }
+  const body = justRecipe(justfileSource, "lint")?.body ?? [];
+  if (body.join("\n") !== WORKFLOW_LINT_COMMANDS.join("\n")) {
+    issues.push(`Justfile: the lint recipe must run exactly:\n${WORKFLOW_LINT_COMMANDS.join("\n")}`);
+  }
+  for (const tool of WORKFLOW_LINTERS) {
+    if (!new RegExp(`^${tool} = "[0-9]+\\.[0-9]+\\.[0-9]+"$`, "m").test(miseSource)) {
+      issues.push(`.mise.toml: ${tool} must be pinned to an exact version`);
+    }
   }
   return issues;
 }
@@ -806,6 +1038,7 @@ function checkAutomationPolicy(errors, files) {
     if (workflowPaths.includes(path)) {
       errors.push(...validateWorkflowSource(content).map((issue) => `${relative(ROOT, path)}: ${issue}`));
     }
+    if (!/reusable-[^/]+\.ya?ml$/.test(path)) errors.push(...failureSwallowingIssues(relative(ROOT, path), content));
   }
 
   for (const path of workflowPaths.filter((path) => path.includes("reusable-"))) {
@@ -822,6 +1055,7 @@ function checkAutomationPolicy(errors, files) {
     .sort()
     .map((name) => `scripts/${name}`);
   errors.push(...justfileTestCoverageIssues(justfile, testFiles));
+  errors.push(...workflowLintIssues(justfile, readFileSync(resolve(ROOT, ".mise.toml"), "utf8")));
 
   const dependabot = readFileSync(resolve(ROOT, ".github/dependabot.yml"), "utf8");
   const ecosystems = detectEcosystems(ROOT, files, workflows);

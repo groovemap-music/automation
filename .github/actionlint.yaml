@@ -1,0 +1,7 @@
+# actionlint configuration, read by `just lint`.
+paths:
+  .github/workflows/reusable-ci.yml:
+    ignore:
+      # The hygiene step pins its script to the reusable workflow's own commit through
+      # job.workflow_repository and job.workflow_sha; actionlint 1.7.12 predates those properties.
+      - 'property "workflow_(repository|sha)" is not defined in object type'

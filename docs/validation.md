@@ -6,7 +6,7 @@ The authoritative local command is:
 just check
 ```
 
-It performs three deterministic groups of checks:
+It performs four deterministic groups of checks:
 
 1. Node and Python syntax checks for the validators and tests.
 2. Standard-library behavior tests for links, exposure rules, action pins, organization Actions
@@ -19,6 +19,38 @@ It performs three deterministic groups of checks:
    Mermaid diagrams, CI permissions, the repository CI gate, Dependabot ecosystems/labels,
    immutable action references, organization Actions allowlist membership, reusable interface
    contracts, tag-only publication, and private-material patterns.
+4. `just lint`: `actionlint` with `shellcheck`, then `zizmor --offline`, over every workflow,
+   composite action, and the Dependabot configuration. All three are pinned in `.mise.toml`; the
+   recipe fails when one is missing, because actionlint otherwise skips its shell checks silently.
+
+## Gates that cannot be switched off
+
+On 2026-12-14 a ship-readiness review made 18 one-line edits to the reusable workflows, and 14 of
+them passed this gate: `continue-on-error` on a gate step or on the `validate` job, `|| true` after
+a caller command, the hygiene script or the checksum check, `if: false` on the secret scan or the
+release attestation, `fail_ci_if_error: false` on Codecov, a deleted `Validate tagged source` step,
+a package step that ran `'true'`, `if: always()` removed from `Required result`, the release tag
+guard's `||` changed to `&&`, and the `exit 1` removed after the blank-input and missing-credential
+errors. The validator checked for marker text, and every edit kept the markers.
+
+Validation now reads the parsed steps instead. Every caller-configured gate must run exactly
+`${{ inputs.<name> }}` under `shell: bash`, with no condition; the guard and evidence steps must run
+without a condition; and every job keeps its exact condition and dependencies. `continue-on-error`,
+`|| true`, `|| :`, `|| exit 0`, and `set +e` are rejected file-wide, apart from the best-effort
+`Remove private Git credentials` cleanup, whose step name, condition, and command are pinned. Both
+Codecov uploads must keep `fail_ci_if_error: true`. Behavior tests run the interface,
+private-library, release-identity, and checksum programs from the workflows, under GitHub's own
+`bash --noprofile --norc -eo pipefail`, with bad input and require a non-zero exit. A replay test
+applies each of the 14 edits to the live workflow and requires the validator to report it, or the
+guard it disables to let the bad input through, so the runtime tests fail on it.
+
+The zizmor findings this repository accepts by design are suppressed by a comment line directly
+above the line they cover, and validation rejects any other suppression. They are
+`template-injection` on the `run: ${{ inputs.*-command }}` lines, because the interface runs the
+caller's own commands, and `cache-poisoning` on the opt-in BuildKit cache-mount restore in the
+tag-only release. The remaining findings were fixed: checkouts do not persist credentials, the
+private-library App token is limited to `contents: read`, the release installs its tools without
+a cache, and Dependabot waits seven days before it proposes a new action release.
 
 This repository's own `ci.yml` installs the `.mise.toml` toolchain with the pinned
 `jdx/mise-action`, then runs `just check` and `just hygiene --history`. Validation rejects a
@@ -81,8 +113,8 @@ the interface guide run the same pinned script with the same results. A syntheti
 stands in for this one, so the fetches need no network. `just hygiene --history` runs the check on this repository, and `ci.yml`
 does the same.
 
-The command reads only the checkout and creates no tracked files. It does not require a package
-install, network connection, GitHub token, organization secret, container runtime, or live service.
+The command reads only the checkout and creates no tracked files. Apart from the `.mise.toml`
+tools that `just setup` installs, it does not require a package install, network connection, GitHub token, organization secret, container runtime, or live service.
 It validates Dependabot against the declared OpenTofu label taxonomy; confirming and applying the
 corresponding live labels is a separate infrastructure gate.
 

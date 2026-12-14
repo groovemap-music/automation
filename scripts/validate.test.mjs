@@ -13,6 +13,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 
@@ -20,7 +21,9 @@ import {
   allowlistSnapshotIssues,
   detectEcosystems,
   extractLinks,
+  failureSwallowingIssues,
   findExposureIssues,
+  gateStructureIssues,
   justfileTestCoverageIssues,
   matchesActionPattern,
   readActionsAllowlist,
@@ -31,6 +34,7 @@ import {
   validateActionPin,
   validateActionReference,
   workflowContractIssues,
+  workflowLintIssues,
 } from "./validate.mjs";
 import {
   parseWorkflowDefinition,
@@ -54,6 +58,9 @@ const REUSABLE_RELEASE = readFileSync(resolve(ROOT, ".github/workflows/reusable-
 const DEPENDABOT = readFileSync(resolve(ROOT, ".github/dependabot.yml"), "utf8");
 const FIXTURE_ROOT = resolve(ROOT, "fixtures/contracts");
 const fixture = (name) => JSON.parse(readFileSync(resolve(FIXTURE_ROOT, name), "utf8"));
+
+// GitHub runs a `shell: bash` step as `bash --noprofile --norc -eo pipefail {0}`; runtime cases match it.
+const GITHUB_BASH = ["--noprofile", "--norc", "-eo", "pipefail", "-c"];
 
 const justfileFixture = (name) => readFileSync(resolve(ROOT, "fixtures/justfiles", name), "utf8");
 
@@ -196,7 +203,7 @@ function runReleaseIdentityRuntime({ artifactVariant = "", platforms = "linux/am
   const directory = mkdtempSync(resolve(tmpdir(), "groovemap-release-identity-"));
   const output = resolve(directory, "github-output");
   try {
-    const result = spawnSync("bash", ["-euo", "pipefail", "-c", script], {
+    const result = spawnSync("bash", [...GITHUB_BASH, script], {
       encoding: "utf8",
       env: {
         ...process.env,
@@ -796,7 +803,7 @@ function runStepBash(jobId, stepName, environment) {
   const directory = mkdtempSync(resolve(tmpdir(), "groovemap-step-bash-"));
   const output = resolve(directory, "github-output");
   try {
-    const result = spawnSync("bash", ["-e", "-c", stepBash(jobId, stepName)], {
+    const result = spawnSync("bash", [...GITHUB_BASH, stepBash(jobId, stepName)], {
       cwd: directory,
       encoding: "utf8",
       env: { ...process.env, GITHUB_OUTPUT: output, ...environment },
@@ -2647,8 +2654,8 @@ test("repository CI rejects a toolchain installed late, a gated or skippable che
   assert.deepEqual(selfCiIssues(LIVE_CI.replace(checkStep, checkStep + "        continue-on-error: true\n"), LIVE_JUSTFILE), [
     "CI must not continue past a failed step",
   ]);
-  assert.deepEqual(selfCiIssues(LIVE_CI.replace("run: just hygiene --history", "run: just lint"), LIVE_JUSTFILE), [
-    'CI step "Reject committed bytecode and local home paths" runs a recipe the Justfile does not define: lint',
+  assert.deepEqual(selfCiIssues(LIVE_CI.replace("run: just hygiene --history", "run: just deploy"), LIVE_JUSTFILE), [
+    'CI step "Reject committed bytecode and local home paths" runs a recipe the Justfile does not define: deploy',
   ]);
   assert.deepEqual(selfCiIssues(LIVE_CI.replace("run: just check", "run: |\n          just check\n          true"), LIVE_JUSTFILE), [
     'CI step "Run repository check" must run a Justfile recipe, not a hand-copied command: true',
@@ -2667,7 +2674,7 @@ test("just check runs every behavior test under scripts/", () => {
   assert.deepEqual(justfileTestCoverageIssues(dropped, testFiles), [
     "Justfile: the test recipe does not run scripts/validate-python-policy.test.py",
   ]);
-  assert.deepEqual(justfileTestCoverageIssues(LIVE_JUSTFILE.replace(/^check: test$/m, "check:"), testFiles), [
+  assert.deepEqual(justfileTestCoverageIssues(LIVE_JUSTFILE.replace(/^check: test lint$/m, "check: lint"), testFiles), [
     "Justfile: the check recipe must depend on test",
   ]);
 });
@@ -2692,5 +2699,342 @@ test("a shared validator made a no-op fails its behavior test, so just check fai
     }
   } finally {
     rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+// --- Shipped gates cannot be switched off (2026-12-14 ship-readiness finding F1) -------------------
+// The judge made 18 one-line edits to the reusable workflows; 14 passed both `node scripts/validate.mjs`
+// and this suite. The cases below run each guard's real program with bad input and replay each edit.
+
+const CI_PATH = ".github/workflows/reusable-ci.yml";
+const RELEASE_PATH = ".github/workflows/reusable-release.yml";
+
+function workflowStep(workflow, jobId, stepName) {
+  const job = parseWorkflowDefinition(workflow).jobs.find((candidate) => candidate.id === jobId);
+  const step = job?.steps.find((candidate) => candidate.name === stepName);
+  assert.ok(step, `${jobId} must contain ${stepName}`);
+  assert.equal(typeof step.run, "string", `${stepName} must run a program`);
+  return step;
+}
+
+// Run one step's program exactly as GitHub's `shell: bash` would, in a scratch working directory.
+function runWorkflowStep(workflow, jobId, stepName, environment, { files = {} } = {}) {
+  const directory = mkdtempSync(resolve(tmpdir(), "groovemap-gate-"));
+  try {
+    for (const [path, content] of Object.entries(files)) {
+      mkdirSync(dirname(resolve(directory, path)), { recursive: true });
+      writeFileSync(resolve(directory, path), content);
+    }
+    return spawnSync("bash", [...GITHUB_BASH, workflowStep(workflow, jobId, stepName).run], {
+      cwd: directory,
+      encoding: "utf8",
+      env: { ...process.env, GITHUB_OUTPUT: resolve(directory, "github-output"), ...environment },
+    });
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+const INTERFACE_STEP = "Validate interface and fail closed";
+const SHA = "0123456789abcdef0123456789abcdef01234567";
+const VALID_INTERFACE = {
+  LANGUAGE: "mixed",
+  RUST_COMPILER_CACHE: "auto",
+  SETUP_COMMAND: "just setup",
+  CHECK_COMMAND: "just check",
+  COVERAGE_COMMAND: "just coverage",
+  AUDIT_COMMAND: "just audit",
+  LICENSE_COMMAND: "just license-check",
+  SECRET_SCAN_COMMAND: "just secret-scan",
+  PACKAGE_COMMAND: "just build",
+  INSTALL_COMMAND: "just install-check",
+  COVERAGE_FILES: "coverage.xml",
+  BROWSER_COVERAGE_MAPPING: "",
+  E2E_SETUP_COMMAND: "",
+  E2E_INSTRUMENT_COMMAND: "",
+  E2E_COMMAND: "",
+  E2E_POST_COMMAND: "",
+  E2E_MATRIX: "false",
+  REQUIRES_PRIVATE_LIBRARY: "false",
+  PRIVATE_LIBRARY_CLIENT_ID: "",
+  PRIVATE_LIBRARY_PRIVATE_KEY: "",
+  PRIVATE_LIBRARY_REVISION: "",
+};
+const PRIVATE_LIBRARY = {
+  REQUIRES_PRIVATE_LIBRARY: "true",
+  PRIVATE_LIBRARY_CLIENT_ID: "synthetic-client",
+  PRIVATE_LIBRARY_PRIVATE_KEY: "synthetic-key-material",
+  PRIVATE_LIBRARY_REVISION: SHA,
+};
+const runInterface = (environment, workflow = REUSABLE_CI) =>
+  runWorkflowStep(workflow, "validate", INTERFACE_STEP, { ...VALID_INTERFACE, ...environment });
+
+test("the CI interface step exits non-zero on a blank required input", () => {
+  const accepted = runInterface({});
+  assert.equal(accepted.status, 0, accepted.stdout + accepted.stderr);
+  for (const name of [
+    "SETUP_COMMAND", "CHECK_COMMAND", "COVERAGE_COMMAND", "AUDIT_COMMAND", "LICENSE_COMMAND",
+    "SECRET_SCAN_COMMAND", "PACKAGE_COMMAND", "INSTALL_COMMAND", "COVERAGE_FILES",
+  ]) {
+    for (const blank of ["", "  \n\t"]) {
+      const rejected = runInterface({ [name]: blank });
+      assert.notEqual(rejected.status, 0, `${name}=${JSON.stringify(blank)}`);
+      assert.match(rejected.stdout, /required validation inputs must not be blank/, name);
+    }
+  }
+  for (const [environment, message] of [
+    [{ LANGUAGE: "go" }, /language must be python, rust, node, or mixed/],
+    [{ RUST_COMPILER_CACHE: "always" }, /rust-compiler-cache must be auto, on, or off/],
+    [{ E2E_COMMAND: "just e2e" }, /e2e-post-command is required/],
+  ]) {
+    const rejected = runInterface(environment);
+    assert.notEqual(rejected.status, 0, JSON.stringify(environment));
+    assert.match(rejected.stdout, message);
+  }
+});
+
+test("both workflows' private-library guards exit non-zero on missing credentials or a mutable revision", () => {
+  const accepted = runInterface(PRIVATE_LIBRARY);
+  assert.equal(accepted.status, 0, accepted.stdout + accepted.stderr);
+  const releaseGuard = "Validate private-library inputs and fail closed";
+  const runGuards = (environment) => [
+    ["reusable-ci validate", runInterface({ ...PRIVATE_LIBRARY, ...environment })],
+    ...["release", "image"].map((job) => [
+      `reusable-release ${job}`,
+      runWorkflowStep(REUSABLE_RELEASE, job, releaseGuard, { ...PRIVATE_LIBRARY, ...environment }),
+    ]),
+  ];
+  for (const [label, result] of runGuards({})) assert.equal(result.status, 0, `${label}: ${result.stdout}`);
+  for (const [environment, message] of [
+    [{ PRIVATE_LIBRARY_CLIENT_ID: "" }, /private-library GitHub App credentials are required/],
+    [{ PRIVATE_LIBRARY_PRIVATE_KEY: "" }, /private-library GitHub App credentials are required/],
+    [{ PRIVATE_LIBRARY_REVISION: "main" }, /private-library-revision must be a full lowercase commit SHA/],
+    [{ PRIVATE_LIBRARY_REVISION: SHA.toUpperCase() }, /private-library-revision must be a full lowercase commit SHA/],
+  ]) {
+    for (const [label, result] of runGuards(environment)) {
+      assert.notEqual(result.status, 0, `${label}: ${JSON.stringify(environment)}`);
+      assert.match(result.stdout, message, label);
+    }
+  }
+});
+
+const IDENTITY_STEP = "Enforce version-tag trigger and repository identity";
+const VALID_IDENTITY = {
+  EVENT_NAME: "push",
+  REF: "refs/tags/v1.2.3",
+  REPOSITORY_NAME: "fixture-container",
+  ACTUAL_REPOSITORY_NAME: "fixture-container",
+  REVISION: SHA,
+  IMAGE_VARIANT: "",
+  ARTIFACT_VARIANT: "",
+  TAG_NAME: "v1.2.3",
+  PUBLISH_IMAGE: "true",
+  PLATFORMS: "linux/amd64",
+};
+const runIdentity = (environment, workflow = REUSABLE_RELEASE) =>
+  runWorkflowStep(workflow, "release", IDENTITY_STEP, { ...VALID_IDENTITY, ...environment });
+
+test("the release identity step exits non-zero for anything but a pushed version tag of this repository", () => {
+  const accepted = runIdentity({});
+  assert.equal(accepted.status, 0, accepted.stdout + accepted.stderr);
+  for (const [environment, message] of [
+    [{ REF: "refs/heads/main", TAG_NAME: "main" }, /restricted to pushed version tags/],
+    [{ REF: "refs/heads/v1" }, /restricted to pushed version tags/],
+    [{ REF: "refs/tags/latest" }, /restricted to pushed version tags/],
+    [{ EVENT_NAME: "workflow_dispatch" }, /restricted to pushed version tags/],
+    [{ EVENT_NAME: "pull_request", REF: "refs/pull/7/merge" }, /restricted to pushed version tags/],
+    [{ ACTUAL_REPOSITORY_NAME: "another-repository" }, /repository-name must exactly match/],
+    [{ REVISION: SHA.slice(0, 12) }, /image revision must be a full lowercase commit SHA/],
+    [{ IMAGE_VARIANT: "Worker" }, /image-variant must be a lowercase OCI name suffix/],
+    [{ PLATFORMS: "linux/arm64" }, /platforms must be linux\/amd64 or linux\/amd64,linux\/arm64/],
+    [{ PLATFORMS: "linux/amd64,linux/arm64", PUBLISH_IMAGE: "false" }, /multi-platform platforms value requires publish-image/],
+  ]) {
+    const rejected = runIdentity(environment);
+    assert.notEqual(rejected.status, 0, JSON.stringify(environment));
+    assert.match(rejected.stdout, message, JSON.stringify(environment));
+  }
+});
+
+const CHECKSUM_STEP = "Verify checksums, notices, SBOM, and artifact set";
+const sha256 = (content) => createHash("sha256").update(content).digest("hex");
+const RELEASE_FILES = (() => {
+  const artifact = "synthetic release artifact\n";
+  return {
+    "dist/fixture-container.tar.gz": artifact,
+    "dist/THIRD_PARTY_NOTICES.json": "[]\n",
+    "dist/sbom.json": "{\"bomFormat\":\"CycloneDX\"}\n",
+    "dist/SHA256SUMS": `${sha256(artifact)}  fixture-container.tar.gz\n`,
+  };
+})();
+const VALID_CHECKSUM_ENVIRONMENT = {
+  CHECKSUMS_PATH: "dist/SHA256SUMS",
+  NOTICES_PATH: "dist/THIRD_PARTY_NOTICES.json",
+  SBOM_PATH: "dist/sbom.json",
+  ARTIFACT_PATH: "dist/fixture-container.tar.gz",
+};
+const runChecksums = (files, environment = {}, workflow = REUSABLE_RELEASE) =>
+  runWorkflowStep(workflow, "release", CHECKSUM_STEP, { ...VALID_CHECKSUM_ENVIRONMENT, ...environment }, { files });
+
+test("the release checksum step exits non-zero on a tampered artifact or missing evidence", () => {
+  const accepted = runChecksums(RELEASE_FILES);
+  assert.equal(accepted.status, 0, accepted.stdout + accepted.stderr);
+  const without = (path) => Object.fromEntries(Object.entries(RELEASE_FILES).filter(([name]) => name !== path));
+  for (const [label, files, environment] of [
+    ["tampered artifact", { ...RELEASE_FILES, "dist/fixture-container.tar.gz": "replaced\n" }, {}],
+    ["artifact listed but missing", without("dist/fixture-container.tar.gz"), {}],
+    ["no checksum manifest", without("dist/SHA256SUMS"), {}],
+    ["empty checksum manifest", { ...RELEASE_FILES, "dist/SHA256SUMS": "" }, {}],
+    ["no legal notices", without("dist/THIRD_PARTY_NOTICES.json"), {}],
+    ["empty SBOM", { ...RELEASE_FILES, "dist/sbom.json": "" }, {}],
+    ["blank artifact path", RELEASE_FILES, { ARTIFACT_PATH: " \n" }],
+  ]) {
+    assert.notEqual(runChecksums(files, environment).status, 0, label);
+  }
+});
+
+test("every caller-configured gate runs its input verbatim, unconditionally, under fail-fast bash", () => {
+  assert.deepEqual(gateStructureIssues(CI_PATH, REUSABLE_CI), []);
+  assert.deepEqual(gateStructureIssues(RELEASE_PATH, REUSABLE_RELEASE), []);
+  assert.deepEqual(failureSwallowingIssues(CI_PATH, REUSABLE_CI), []);
+  assert.deepEqual(failureSwallowingIssues(RELEASE_PATH, REUSABLE_RELEASE), []);
+  assert.equal(workflowStep(REUSABLE_CI, "validate", "Run dependency audit").run, "${{ inputs.audit-command }}");
+
+  const gate = "      - name: Run dependency audit\n        shell: bash\n";
+  assert.ok(REUSABLE_CI.includes(gate));
+  for (const [edit, expected] of [
+    [gate.replace("bash", "sh"), "Run dependency audit must use shell: bash"],
+    [gate.replace("        shell: bash\n", "        shell: bash\n        if: inputs.language != 'node'\n"), "Run dependency audit must run without a condition"],
+    [gate + "        timeout-minutes: 5\n", null],
+  ]) {
+    const issues = gateStructureIssues(CI_PATH, REUSABLE_CI.replace(gate, edit));
+    if (expected === null) assert.deepEqual(issues, []);
+    else assert.ok(issues.some((issue) => issue.endsWith(expected)), `${expected}\n${issues.join("\n")}`);
+  }
+  for (const run of ["just audit", "${{ inputs.audit-command }} || true", "${{ inputs.audit-command }}; true", "${{ inputs.check-command }}"]) {
+    const issues = gateStructureIssues(CI_PATH, REUSABLE_CI.replace("run: ${{ inputs.audit-command }}", `run: ${run}`));
+    assert.ok(issues.some((issue) => issue.includes("Run dependency audit must run exactly ${{ inputs.audit-command }}")), run);
+  }
+});
+
+test("only the declared credential cleanup may swallow a failure, and only declared zizmor findings are suppressed", () => {
+  const cleanup = '        run: git config --global --remove-section "url.https://x-access-token:${APP_TOKEN}@github.com/" || true';
+  assert.ok(REUSABLE_CI.includes(cleanup));
+  const moved = REUSABLE_CI.replace(cleanup, cleanup.replace(" || true", "")).replace(
+    "run: ${{ inputs.license-command }}",
+    "run: |\n          ${{ inputs.license-command }} || :",
+  );
+  assert.ok(failureSwallowingIssues(CI_PATH, moved).some((issue) => issue.endsWith("must not swallow a failure: ${{ inputs.license-command }} || :")));
+  const renamed = REUSABLE_CI.replace(
+    "      - name: Remove private Git credentials\n        if: always() && inputs.requires-private-library\n",
+    "      - name: Tidy up\n        if: always() && inputs.requires-private-library\n",
+  );
+  assert.notEqual(renamed, REUSABLE_CI);
+  assert.ok(failureSwallowingIssues(CI_PATH, renamed).some((issue) => issue.includes("must not swallow a failure")));
+  for (const swallow of ["set +e", "just audit || exit 0", "just audit || true # tolerated"]) {
+    const issues = failureSwallowingIssues(CI_PATH, REUSABLE_CI.replace("run: ${{ inputs.audit-command }}", `run: |\n          ${swallow}`));
+    assert.ok(issues.some((issue) => issue.includes("must not swallow a failure")), swallow);
+  }
+
+  const suppression = "        # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data\n";
+  assert.ok(REUSABLE_CI.includes(`${suppression}        run: \${{ inputs.audit-command }}\n`));
+  for (const source of [
+    REUSABLE_CI.replace("        run: |\n          set -euo pipefail\n", `${suppression}        run: |\n          set -euo pipefail\n`),
+    REUSABLE_CI.replace(suppression, suppression.replace("template-injection", "artipacked")),
+    REUSABLE_CI.replace(suppression, "        # zizmor: ignore[template-injection]\n"),
+  ]) {
+    assert.notEqual(source, REUSABLE_CI);
+    assert.ok(failureSwallowingIssues(CI_PATH, source).some((issue) => issue.includes("undeclared zizmor suppression")));
+  }
+});
+
+test("just check lints every workflow offline with pinned actionlint, shellcheck, and zizmor", () => {
+  const mise = readFileSync(resolve(ROOT, ".mise.toml"), "utf8");
+  assert.deepEqual(workflowLintIssues(LIVE_JUSTFILE, mise), []);
+  assert.deepEqual(workflowLintIssues(LIVE_JUSTFILE.replace(/^check: test lint$/m, "check: test"), mise), [
+    "Justfile: the check recipe must depend on lint",
+  ]);
+  for (const [from, to] of [
+    ["zizmor --offline --no-progress .github", "zizmor --no-progress .github"],
+    ["zizmor --offline --no-progress .github", "-zizmor --offline --no-progress .github"],
+    ['actionlint -shellcheck="$(command -v shellcheck)" -pyflakes=', "actionlint -shellcheck= -pyflakes="],
+    ["for tool in actionlint shellcheck zizmor;", "for tool in actionlint zizmor;"],
+  ]) {
+    assert.ok(LIVE_JUSTFILE.includes(from), from);
+    const issues = workflowLintIssues(LIVE_JUSTFILE.replace(from, to), mise);
+    assert.ok(issues.some((issue) => issue.startsWith("Justfile: the lint recipe must run exactly")), to);
+  }
+  for (const tool of ["actionlint", "shellcheck", "zizmor"]) {
+    assert.deepEqual(workflowLintIssues(LIVE_JUSTFILE, mise.replace(new RegExp(`^${tool} = .*$`, "m"), `${tool} = "latest"`)), [
+      `.mise.toml: ${tool} must be pinned to an exact version`,
+    ]);
+  }
+});
+
+// Each edit from the finding, applied to the live workflow. `static` edits must be reported by the
+// repository validator; `runtime` edits must turn a guard's rejection of bad input into a pass, which
+// the runtime cases above then fail on.
+const replaceOnce = (source, from, to) => {
+  assert.equal(source.split(from).length, 2, `mutation anchor must occur exactly once: ${from}`);
+  return source.replace(from, to);
+};
+const MUTATIONS = [
+  ["M1 continue-on-error on the check step", CI_PATH, (s) => replaceOnce(s,
+    "      - name: Run format, lint, type, test, and contract checks\n",
+    "      - name: Run format, lint, type, test, and contract checks\n        continue-on-error: true\n"), { static: true }],
+  ["M2 audit command || true", CI_PATH, (s) => replaceOnce(s,
+    "run: ${{ inputs.audit-command }}\n", "run: ${{ inputs.audit-command }} || true\n"), { static: true }],
+  ["M3 hygiene script || true", CI_PATH, (s) => replaceOnce(s,
+    '"${hygiene_source}/publication-hygiene.py" ${hygiene_range[@]+"${hygiene_range[@]}"}\n',
+    '"${hygiene_source}/publication-hygiene.py" ${hygiene_range[@]+"${hygiene_range[@]}"} || true\n'), { static: true }],
+  ["M5 continue-on-error on the validate job", CI_PATH, (s) => replaceOnce(s,
+    "  validate:\n    name: Required validation\n",
+    "  validate:\n    name: Required validation\n    continue-on-error: true\n"), { static: true }],
+  ["M7 tag guard || became &&", RELEASE_PATH, (s) => replaceOnce(s,
+    '"${EVENT_NAME}" != "push" || ! "${REF}"', '"${EVENT_NAME}" != "push" && ! "${REF}"'),
+    { runtime: (workflow) => runIdentity({ REF: "refs/heads/main", TAG_NAME: "main" }, workflow) }],
+  ["M8 checksum check || true", RELEASE_PATH, (s) => replaceOnce(s,
+    'sha256sum --check "${checksum_file}")\n', 'sha256sum --check "${checksum_file}" || true)\n'),
+    { static: true, runtime: (workflow) => runChecksums({ ...RELEASE_FILES, "dist/fixture-container.tar.gz": "replaced\n" }, {}, workflow) }],
+  ["M9 secret scan if: false", CI_PATH, (s) => replaceOnce(s,
+    "      - name: Scan repository and history for secrets\n",
+    "      - name: Scan repository and history for secrets\n        if: false\n"), { static: true }],
+  ["M10 fail_ci_if_error: false on both uploads", CI_PATH, (s) => {
+    assert.equal(s.split("fail_ci_if_error: true").length, 3);
+    return s.replaceAll("fail_ci_if_error: true", "fail_ci_if_error: false");
+  }, { static: true }],
+  ["M11 missing private-library credentials no longer exit 1", CI_PATH, (s) => replaceOnce(s,
+    "no reduced gate is available\"\n              exit 1\n", "no reduced gate is available\"\n"),
+    { runtime: (workflow) => runInterface({ ...PRIVATE_LIBRARY, PRIVATE_LIBRARY_PRIVATE_KEY: "" }, workflow) }],
+  ["M12 blank required input no longer exit 1", CI_PATH, (s) => replaceOnce(s,
+    "must not be blank\"\n              exit 1\n", "must not be blank\"\n"),
+    { runtime: (workflow) => runInterface({ AUDIT_COMMAND: " " }, workflow) }],
+  ["M13 Validate tagged source deleted", RELEASE_PATH, (s) => {
+    const deleted = s.replace(/      - name: Validate tagged source\n(?:        .*\n)+\n/, "");
+    assert.notEqual(deleted, s);
+    return deleted;
+  }, { static: true }],
+  ["M14 attest release artifacts if: false", RELEASE_PATH, (s) => replaceOnce(s,
+    "      - name: Attest release artifacts\n", "      - name: Attest release artifacts\n        if: false\n"), { static: true }],
+  ["M17 if: always() removed from Required result", CI_PATH, (s) => replaceOnce(s,
+    "    name: Required result\n    if: always()\n", "    name: Required result\n"), { static: true }],
+  ["M18 package step body replaced by 'true'", CI_PATH, (s) => replaceOnce(s,
+    "run: ${{ inputs.package-command }}\n", "run: 'true'\n"), { static: true }],
+];
+
+test("each edit that switched a shipped gate off is now rejected", () => {
+  const live = { [CI_PATH]: REUSABLE_CI, [RELEASE_PATH]: REUSABLE_RELEASE };
+  assert.equal(MUTATIONS.length, 14);
+  for (const [label, path, mutate, { static: reported = false, runtime }] of MUTATIONS) {
+    const mutated = mutate(live[path]);
+    assert.notEqual(mutated, live[path], label);
+    const issues = workflowContractIssues(path, mutated);
+    if (reported) assert.notDeepEqual(issues, [], `${label} must be reported by the validator`);
+    else assert.ok(runtime, `${label} needs a static or runtime check`);
+    if (runtime) {
+      const guarded = runtime(live[path]);
+      const disabled = runtime(mutated);
+      assert.notEqual(guarded.status, 0, `${label}: the live guard must reject the bad input`);
+      assert.equal(disabled.status, 0, `${label}: the edit must let the bad input through, or this case proves nothing`);
+    }
   }
 });

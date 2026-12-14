@@ -116,6 +116,23 @@ function parseCallEntries(lines, section) {
   return entries;
 }
 
+// A step's `run:` value: the plain scalar without a trailing comment, or the dedented block body.
+// `null` means the step has no `run:` key.
+function parseStepRun(raw) {
+  const lines = raw.split("\n");
+  const start = lines.findIndex((line) => /^        run:/.test(line));
+  if (start < 0) return null;
+  const inline = lines[start].replace(/^        run:\s*/, "");
+  if (!/^[|>][-+]?\s*$/.test(inline)) return String(parseScalar(inline));
+  const body = [];
+  for (const line of lines.slice(start + 1)) {
+    if (line.trim() !== "" && !/^          /.test(line)) break;
+    body.push(line.slice(10));
+  }
+  while (body.length > 0 && body.at(-1).trim() === "") body.pop();
+  return body.join("\n");
+}
+
 function parseJobs(content) {
   const jobs = [];
   const jobsStart = content.search(/^jobs:\s*$/m);
@@ -150,11 +167,16 @@ function parseJobs(content) {
         name: stepMatch[1].trim(),
         condition: raw.match(/^        if:\s*(.+)$/m)?.[1]?.trim() ?? "",
         uses: raw.match(/^        uses:\s*([^\s#]+)/m)?.[1] ?? "",
+        shell: raw.match(/^        shell:\s*(.+)$/m)?.[1]?.trim() ?? "",
+        run: parseStepRun(raw),
+        continueOnError: /^        continue-on-error:/m.test(raw),
         with: withInputs,
         raw,
       });
     }
-    jobs.push({ id: match[1], name, condition, needs, steps, raw: block });
+    const header = block.slice(0, stepMatches[0]?.index ?? block.length);
+    const continueOnError = /^    continue-on-error:/m.test(header);
+    jobs.push({ id: match[1], name, condition, needs, continueOnError, steps, raw: block });
   }
   return jobs;
 }

@@ -169,6 +169,7 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Set up pinned repository tools
@@ -408,6 +409,7 @@ jobs:
         if: inputs.requires-private-library
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
+          permission-contents: read
           client-id: ${{ inputs.private-library-client-id }}
           private-key: ${{ secrets.PRIVATE_LIBRARY_PRIVATE_KEY }}
           owner: groovemap-music
@@ -417,6 +419,7 @@ jobs:
         if: inputs.requires-private-library
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           repository: groovemap-music/python-libraries
           ref: ${{ inputs.private-library-revision }}
           token: ${{ steps.app-token.outputs.token }}
@@ -496,26 +499,32 @@ jobs:
 
       - name: Install locked dependencies
         shell: bash
+        # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data
         run: ${{ inputs.setup-command }}
 
       - name: Run format, lint, type, test, and contract checks
         shell: bash
+        # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data
         run: ${{ inputs.check-command }}
 
       - name: Generate coverage evidence
         shell: bash
+        # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data
         run: ${{ inputs.coverage-command }}
 
       - name: Run dependency audit
         shell: bash
+        # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data
         run: ${{ inputs.audit-command }}
 
       - name: Validate locked dependency licenses
         shell: bash
+        # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data
         run: ${{ inputs.license-command }}
 
       - name: Scan repository and history for secrets
         shell: bash
+        # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data
         run: ${{ inputs.secret-scan-command }}
 
       - name: Reject committed bytecode and local home paths
@@ -553,40 +562,48 @@ jobs:
 
       - name: Build package or application artifact
         shell: bash
+        # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data
         run: ${{ inputs.package-command }}
 
       - name: Install and smoke-test built artifact
         shell: bash
+        # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data
         run: ${{ inputs.install-command }}
 
       - name: Install browser dependencies
         if: inputs.e2e-command != '' && inputs.e2e-setup-command != '' && !inputs.e2e-matrix
         shell: bash
+        # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data
         run: ${{ inputs.e2e-setup-command }}
 
       - name: Instrument browser JavaScript
         if: inputs.e2e-command != '' && inputs.e2e-instrument-command != '' && !inputs.e2e-matrix
         shell: bash
+        # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data
         run: ${{ inputs.e2e-instrument-command }}
 
       - name: Run browser end-to-end tests
         if: inputs.e2e-command != '' && !inputs.e2e-matrix
         shell: bash
+        # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data
         run: ${{ inputs.e2e-command }}
 
       - name: Run service-backed contract and integration checks
         if: inputs.integration-command != ''
         shell: bash
+        # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data
         run: ${{ inputs.integration-command }}
 
       - name: Run E2E post-processing and teardown
         if: always() && inputs.e2e-post-command != '' && !inputs.e2e-matrix
         shell: bash
+        # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data
         run: ${{ inputs.e2e-post-command }}
 
       - name: Build and inspect local container
         if: inputs.image-command != ''
         shell: bash
+        # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data
         run: ${{ inputs.image-command }}
 
       - name: Stage workspace-relative coverage evidence
@@ -917,6 +934,7 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Set up pinned repository tools
@@ -930,6 +948,7 @@ jobs:
         if: inputs.requires-private-library
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
+          permission-contents: read
           client-id: ${{ inputs.private-library-client-id }}
           private-key: ${{ secrets.PRIVATE_LIBRARY_PRIVATE_KEY }}
           owner: groovemap-music
@@ -939,6 +958,7 @@ jobs:
         if: inputs.requires-private-library
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           repository: groovemap-music/python-libraries
           ref: ${{ inputs.private-library-revision }}
           token: ${{ steps.app-token.outputs.token }}
@@ -974,25 +994,30 @@ jobs:
 
       - name: Install locked dependencies
         shell: bash
+        # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data
         run: ${{ inputs.setup-command }}
 
       - name: Install browser dependencies
         if: inputs.e2e-setup-command != ''
         shell: bash
+        # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data
         run: ${{ inputs.e2e-setup-command }}
 
       - name: Instrument browser JavaScript
         if: inputs.e2e-instrument-command != ''
         shell: bash
+        # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data
         run: ${{ inputs.e2e-instrument-command }}
 
       - name: Run browser end-to-end tests
         shell: bash
+        # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data
         run: ${{ inputs.e2e-command }}
 
       - name: Run E2E post-processing and teardown
         if: always() && inputs.e2e-post-command != ''
         shell: bash
+        # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data
         run: ${{ inputs.e2e-post-command }}
 
       - name: Stage workspace-relative coverage evidence

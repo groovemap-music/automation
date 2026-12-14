@@ -8,6 +8,15 @@ required.
 Readiness is proven locally by `just check` without credentials or live service access:
 
 - the actual workflow interfaces are parsed and every referenced input must be declared;
+- every caller-configured gate is a parsed step that runs exactly its input under `shell: bash`,
+  with no condition; guard and evidence steps run without a condition; every job keeps its exact
+  condition and dependencies, so `Required result` still runs after a failure;
+- no workflow or composite action may use `continue-on-error` or swallow a failure with `|| true`,
+  `|| :`, `|| exit 0`, or `set +e`, apart from one declared best-effort credential cleanup;
+- the interface, private-library, release-identity, and checksum guards are run with bad input and
+  must exit non-zero;
+- `actionlint` (with `shellcheck`) and `zizmor` lint every workflow offline, and the only zizmor
+  suppressions are the declared ones;
 - synthetic Python, Rust, Node, container, and tag-release calls render their job contracts;
 - ordinary and Dependabot calls must render identical CI jobs and steps;
 - mutable actions, unscoped secret inheritance, and incomplete dependency labels are rejected;

@@ -193,6 +193,7 @@ jobs:
       - name: Check out tagged source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
           ref: ${{ github.ref }}
 
@@ -200,7 +201,8 @@ jobs:
         uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
         with:
           install: true
-          cache: true
+          # A release installs its pinned tools fresh rather than restoring a cache another ref wrote.
+          cache: false
 
       - name: Validate private-library inputs and fail closed
         if: inputs.requires-private-library
@@ -224,6 +226,7 @@ jobs:
         if: inputs.requires-private-library
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
+          permission-contents: read
           client-id: ${{ inputs.private-library-client-id }}
           private-key: ${{ secrets.PRIVATE_LIBRARY_PRIVATE_KEY }}
           owner: groovemap-music
@@ -233,6 +236,7 @@ jobs:
         if: inputs.requires-private-library
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           repository: groovemap-music/python-libraries
           ref: ${{ inputs.private-library-revision }}
           token: ${{ steps.app-token.outputs.token }}
@@ -250,14 +254,17 @@ jobs:
 
       - name: Install locked dependencies
         shell: bash
+        # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data
         run: ${{ inputs.setup-command }}
 
       - name: Validate tagged source
         shell: bash
+        # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data
         run: ${{ inputs.check-command }}
 
       - name: Generate release artifacts from locked dependencies
         shell: bash
+        # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data
         run: ${{ inputs.release-command }}
 
       - name: Verify checksums, notices, SBOM, and artifact set
@@ -300,6 +307,7 @@ jobs:
       - name: Prepare Docker build context
         if: inputs.publish-image && inputs.platforms == 'linux/amd64' && inputs.prepare-image-command != ''
         shell: bash
+        # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data
         run: ${{ inputs.prepare-image-command }}
 
       - name: Log in to GHCR
@@ -396,6 +404,7 @@ jobs:
       - name: Restore BuildKit cache mounts
         id: buildkit-cache-restore
         if: inputs.publish-image && inputs.platforms == 'linux/amd64' && inputs.buildkit-cache-mounts != ''
+        # zizmor: ignore[cache-poisoning] opt-in BuildKit mounts restore only keys this tag release saves
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.buildkit-cache.outputs.paths }}
@@ -481,6 +490,7 @@ jobs:
       - name: Check out tagged source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
           ref: ${{ github.ref }}
 
@@ -488,7 +498,8 @@ jobs:
         uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
         with:
           install: true
-          cache: true
+          # A release installs its pinned tools fresh rather than restoring a cache another ref wrote.
+          cache: false
 
       - name: Validate private-library inputs and fail closed
         if: inputs.requires-private-library
@@ -512,6 +523,7 @@ jobs:
         if: inputs.requires-private-library
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
+          permission-contents: read
           client-id: ${{ inputs.private-library-client-id }}
           private-key: ${{ secrets.PRIVATE_LIBRARY_PRIVATE_KEY }}
           owner: groovemap-music
@@ -521,6 +533,7 @@ jobs:
         if: inputs.requires-private-library
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           repository: groovemap-music/python-libraries
           ref: ${{ inputs.private-library-revision }}
           token: ${{ steps.app-token.outputs.token }}
@@ -538,11 +551,13 @@ jobs:
 
       - name: Install locked dependencies
         shell: bash
+        # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data
         run: ${{ inputs.setup-command }}
 
       - name: Prepare Docker build context
         if: inputs.prepare-image-command != ''
         shell: bash
+        # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data
         run: ${{ inputs.prepare-image-command }}
 
       - name: Log in to GHCR
@@ -635,6 +650,7 @@ jobs:
       - name: Restore BuildKit cache mounts
         id: buildkit-cache-restore
         if: inputs.buildkit-cache-mounts != ''
+        # zizmor: ignore[cache-poisoning] opt-in BuildKit mounts restore only keys this tag release saves
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.buildkit-cache.outputs.paths }}

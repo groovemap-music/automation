@@ -5,6 +5,8 @@ import { dirname, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
+  parseJustfileRecipes,
+  parseWorkflowDefinition,
   renderCiContract,
   renderReleaseContract,
   validateDependabotLabels,
@@ -701,6 +703,79 @@ function checkLegalBoundary(errors) {
   }
 }
 
+// The commands a workflow step runs, one per non-blank, non-comment line of its `run:` value.
+function stepRunCommands(raw) {
+  const lines = raw.split("\n");
+  const start = lines.findIndex((line) => /^        run:/.test(line));
+  if (start < 0) return [];
+  const inline = lines[start].replace(/^        run:\s*/, "").trim();
+  const body = [];
+  if (!/^[|>][-+]?$/.test(inline)) body.push(inline);
+  else {
+    for (const line of lines.slice(start + 1)) {
+      if (line.trim() !== "" && !/^          /.test(line)) break;
+      body.push(line);
+    }
+  }
+  return body.map((line) => line.trim()).filter((line) => line !== "" && !line.startsWith("#"));
+}
+
+// This repository's own CI must run the gate contributors run locally, on the toolchain .mise.toml
+// pins. A hand-copied list of test commands drifts from the Justfile: on 2026-12-14 it skipped two of
+// the six test files, so both shared validators could be made no-ops while CI stayed green.
+export function selfCiIssues(ciSource, justfileSource) {
+  const issues = [];
+  const recipes = parseJustfileRecipes(justfileSource);
+  const steps = parseWorkflowDefinition(ciSource).jobs.flatMap((job) => job.steps);
+  const miseIndex = steps.findIndex((step) => step.uses.startsWith("jdx/mise-action@"));
+  const checkIndex = steps.findIndex((step) => stepRunCommands(step.raw).includes("just check"));
+
+  if (miseIndex < 0) {
+    issues.push("CI must install the .mise.toml toolchain with the pinned jdx/mise-action");
+  } else if (steps[miseIndex].with.install !== true) {
+    issues.push("CI's jdx/mise-action step must set install: true");
+  }
+  if (checkIndex < 0) {
+    issues.push("CI must run `just check`");
+  } else {
+    if (miseIndex > checkIndex) issues.push("CI must install the .mise.toml toolchain before it runs `just check`");
+    if (steps[checkIndex].condition) issues.push("CI's `just check` step must not be conditional");
+  }
+  if (/^\s*continue-on-error:\s*true\b/m.test(ciSource)) issues.push("CI must not continue past a failed step");
+  for (const step of steps) {
+    for (const command of stepRunCommands(step.raw)) {
+      const recipe = command.match(/^just\s+([A-Za-z0-9][A-Za-z0-9_-]*)(?:\s|$)/)?.[1];
+      if (!recipe) {
+        issues.push(`CI step "${step.name}" must run a Justfile recipe, not a hand-copied command: ${command}`);
+      } else if (!recipes.has(recipe)) {
+        issues.push(`CI step "${step.name}" runs a recipe the Justfile does not define: ${recipe}`);
+      }
+    }
+  }
+  return issues;
+}
+
+// Every behavior test under scripts/ must be reachable from `just check`, which CI runs.
+export function justfileTestCoverageIssues(justfileSource, testFiles) {
+  const issues = [];
+  const lines = justfileSource.split("\n");
+  const header = (name) => lines.findIndex((line) => new RegExp(`^${name}(?:\\s[^:]*)?:(?!=)`).test(line));
+  const checkHeader = header("check");
+  const checkDependencies = checkHeader < 0 ? [] : lines[checkHeader].split(":").slice(1).join(":").trim().split(/\s+/);
+  if (!checkDependencies.includes("test")) issues.push("Justfile: the check recipe must depend on test");
+  const testHeader = header("test");
+  const testBody = [];
+  for (const line of testHeader < 0 ? [] : lines.slice(testHeader + 1)) {
+    if (line.trim() !== "" && !/^\s/.test(line)) break;
+    testBody.push(line);
+  }
+  const words = new Set(testBody.join("\n").split(/\s+/));
+  for (const file of testFiles) {
+    if (!words.has(file)) issues.push(`Justfile: the test recipe does not run ${file}`);
+  }
+  return issues;
+}
+
 function loadAllowlistSnapshot(errors) {
   let snapshot;
   try {
@@ -740,6 +815,13 @@ function checkAutomationPolicy(errors, files) {
   const ci = readFileSync(resolve(ROOT, ".github/workflows/ci.yml"), "utf8");
   if (!ci.includes("permissions:\n  contents: read")) errors.push(".github/workflows/ci.yml: read-only contents permission is required");
   if (ci.includes("secrets.") || ci.includes("secrets: inherit")) errors.push(".github/workflows/ci.yml: repository validation must not use secrets");
+  const justfile = readFileSync(resolve(ROOT, "Justfile"), "utf8");
+  errors.push(...selfCiIssues(ci, justfile).map((issue) => `.github/workflows/ci.yml: ${issue}`));
+  const testFiles = readdirSync(resolve(ROOT, "scripts"))
+    .filter((name) => /\.test\.(?:mjs|py)$/.test(name))
+    .sort()
+    .map((name) => `scripts/${name}`);
+  errors.push(...justfileTestCoverageIssues(justfile, testFiles));
 
   const dependabot = readFileSync(resolve(ROOT, ".github/dependabot.yml"), "utf8");
   const ecosystems = detectEcosystems(ROOT, files, workflows);

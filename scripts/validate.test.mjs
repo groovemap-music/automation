@@ -5,6 +5,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -20,8 +21,10 @@ import {
   detectEcosystems,
   extractLinks,
   findExposureIssues,
+  justfileTestCoverageIssues,
   matchesActionPattern,
   readActionsAllowlist,
+  selfCiIssues,
   validate,
   validateActionAllowlist,
   validateActionAllowlistLine,
@@ -2585,6 +2588,108 @@ test("stages declared test artifacts that exist and rejects symlinks inside them
     });
     assert.notEqual(linked.status, 0, "a symlink inside a declared artifact directory must fail closed");
     assert.match(linked.stderr, /must not contain symlinks/);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+// The step list ci.yml carried until 2026-12-14: hand-copied, on the runner's own Node, and missing
+// the two shared-validator test files the Justfile runs.
+const HAND_COPIED_CI = `name: CI
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@${"b".repeat(40)} # v7.0.1
+      - name: Validate syntax
+        run: |
+          node --check scripts/validate.mjs
+      - name: Run behavior tests
+        run: |
+          node --test scripts/validate.test.mjs
+          python3 scripts/signed-codecov.test.py
+      - name: Validate repository policy
+        run: node scripts/validate.mjs
+`;
+const LIVE_CI = readFileSync(resolve(ROOT, ".github/workflows/ci.yml"), "utf8");
+const LIVE_JUSTFILE = readFileSync(resolve(ROOT, "Justfile"), "utf8");
+
+test("repository CI installs the pinned toolchain and runs the same just check gate as contributors", () => {
+  assert.deepEqual(selfCiIssues(LIVE_CI, LIVE_JUSTFILE), []);
+  const issues = selfCiIssues(HAND_COPIED_CI, LIVE_JUSTFILE);
+  assert.ok(issues.includes("CI must install the .mise.toml toolchain with the pinned jdx/mise-action"), issues.join("\n"));
+  assert.ok(issues.includes("CI must run `just check`"), issues.join("\n"));
+  for (const command of ["node --check scripts/validate.mjs", "python3 scripts/signed-codecov.test.py", "node scripts/validate.mjs"]) {
+    assert.ok(issues.some((issue) => issue.endsWith(`not a hand-copied command: ${command}`)), command);
+  }
+});
+
+test("repository CI rejects a toolchain installed late, a gated or skippable check, and unknown recipes", () => {
+  const mise = LIVE_CI.match(/      - name: Install pinned repository tools\n(?:        .*\n)+/)[0];
+  const checkStep = "      - name: Run repository check\n        run: just check\n";
+  assert.ok(LIVE_CI.includes(mise) && LIVE_CI.includes(checkStep));
+  const late = LIVE_CI.replace(mise, "").replace(checkStep, checkStep + mise);
+  assert.deepEqual(selfCiIssues(late, LIVE_JUSTFILE), ["CI must install the .mise.toml toolchain before it runs `just check`"]);
+  assert.deepEqual(selfCiIssues(LIVE_CI.replace("          install: true\n", "          install: false\n"), LIVE_JUSTFILE), [
+    "CI's jdx/mise-action step must set install: true",
+  ]);
+  assert.deepEqual(selfCiIssues(LIVE_CI.replace(checkStep, checkStep.replace("        run:", "        if: false\n        run:")), LIVE_JUSTFILE), [
+    "CI's `just check` step must not be conditional",
+  ]);
+  assert.deepEqual(selfCiIssues(LIVE_CI.replace(checkStep, checkStep + "        continue-on-error: true\n"), LIVE_JUSTFILE), [
+    "CI must not continue past a failed step",
+  ]);
+  assert.deepEqual(selfCiIssues(LIVE_CI.replace("run: just hygiene --history", "run: just lint"), LIVE_JUSTFILE), [
+    'CI step "Reject committed bytecode and local home paths" runs a recipe the Justfile does not define: lint',
+  ]);
+  assert.deepEqual(selfCiIssues(LIVE_CI.replace("run: just check", "run: |\n          just check\n          true"), LIVE_JUSTFILE), [
+    'CI step "Run repository check" must run a Justfile recipe, not a hand-copied command: true',
+  ]);
+});
+
+test("just check runs every behavior test under scripts/", () => {
+  const testFiles = readdirSync(resolve(ROOT, "scripts"))
+    .filter((name) => /\.test\.(?:mjs|py)$/.test(name))
+    .map((name) => `scripts/${name}`);
+  assert.ok(testFiles.includes("scripts/validate-database-fixtures.test.py"));
+  assert.ok(testFiles.includes("scripts/validate-python-policy.test.py"));
+  assert.deepEqual(justfileTestCoverageIssues(LIVE_JUSTFILE, testFiles), []);
+
+  const dropped = LIVE_JUSTFILE.replace(/^.*scripts\/validate-python-policy\.test\.py\n/m, "");
+  assert.deepEqual(justfileTestCoverageIssues(dropped, testFiles), [
+    "Justfile: the test recipe does not run scripts/validate-python-policy.test.py",
+  ]);
+  assert.deepEqual(justfileTestCoverageIssues(LIVE_JUSTFILE.replace(/^check: test$/m, "check:"), testFiles), [
+    "Justfile: the check recipe must depend on test",
+  ]);
+});
+
+test("a shared validator made a no-op fails its behavior test, so just check fails in CI", () => {
+  const directory = mkdtempSync(resolve(tmpdir(), "noop-validators-"));
+  try {
+    cpSync(resolve(ROOT, "fixtures/database-fixtures"), resolve(directory, "fixtures/database-fixtures"), { recursive: true });
+    for (const [action, testFile] of [
+      ["validate-database-fixtures", "scripts/validate-database-fixtures.test.py"],
+      ["validate-python-policy", "scripts/validate-python-policy.test.py"],
+    ]) {
+      const actionDirectory = resolve(directory, ".github/actions", action);
+      mkdirSync(actionDirectory, { recursive: true });
+      cpSync(resolve(ROOT, ".github/actions", action, "action.yml"), resolve(actionDirectory, "action.yml"));
+      writeFileSync(resolve(actionDirectory, "validate.py"), "import sys\nsys.exit(0)\n");
+      mkdirSync(resolve(directory, "scripts"), { recursive: true });
+      cpSync(resolve(ROOT, testFile), resolve(directory, testFile));
+      const result = spawnSync("python3", ["-B", testFile], { cwd: directory, encoding: "utf8" });
+      assert.notEqual(result.status, 0, `${testFile} must fail against a no-op validator`);
+      assert.match(result.stderr, /AssertionError/, testFile);
+    }
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

@@ -16,9 +16,17 @@ It performs three deterministic groups of checks:
    evidence, and the opt-in multi-platform image path, whose inline digest resolver and index
    publisher run against a stub `docker`.
 3. Repository validation covering required files, Markdown/local links, MIT and notice metadata,
-   Mermaid diagrams, CI permissions, Dependabot ecosystems/labels, immutable action references,
-   organization Actions allowlist membership, reusable interface contracts, tag-only publication,
-   and private-material patterns.
+   Mermaid diagrams, CI permissions, the repository CI gate, Dependabot ecosystems/labels,
+   immutable action references, organization Actions allowlist membership, reusable interface
+   contracts, tag-only publication, and private-material patterns.
+
+This repository's own `ci.yml` installs the `.mise.toml` toolchain with the pinned
+`jdx/mise-action`, then runs `just check` and `just hygiene --history`. Validation rejects a
+`ci.yml` that skips the toolchain, installs it after `just check`, makes the check conditional or
+skippable, or runs anything other than a Justfile recipe, and it rejects a Justfile whose `test`
+recipe leaves out any `scripts/*.test.*` file. CI therefore runs exactly the gate contributors run;
+before 2026-12-14 it ran a hand-copied subset that skipped both shared-validator tests. A behavior
+test proves that each shared validator, made a no-op, fails its own test and so fails `just check`.
 
 Synthetic fixtures live in `fixtures/contracts`. Validation parses the real reusable workflow
 declarations, applies fixture inputs and defaults, renders active jobs and steps, and derives

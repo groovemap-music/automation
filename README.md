@@ -25,6 +25,9 @@ references, checks Dependabot coverage, and scans the current tree for common pr
 patterns. It does not access organization secrets, call GitHub APIs, publish artifacts, or change
 external state.
 
+CI runs the same `just check` on the same pinned tools, so a green local run and a green CI run
+mean the same thing.
+
 Python callers can also pin the credential-free
 [`validate-database-fixtures`](docs/interfaces.md#composite-actions) composite action to reject new
 unspecced Neo4j and PostgreSQL pytest fixtures before running their repository-owned `just check`.

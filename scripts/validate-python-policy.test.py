@@ -20,7 +20,12 @@ NOW = datetime.datetime(2026, 10, 23, 12, 0, 0, tzinfo=datetime.UTC)
 
 spec = importlib.util.spec_from_file_location("validate_python_policy", VALIDATOR)
 policy = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(policy)
+try:
+    spec.loader.exec_module(policy)
+except SystemExit as exited:
+    # A validator that exits while being imported would end this test with its own status, so a
+    # no-op `sys.exit(0)` would pass every assertion below unseen.
+    raise AssertionError(f"importing {VALIDATOR.name} must not exit (status {exited.code!r})") from None
 
 PYPROJECT = """\
 [build-system]

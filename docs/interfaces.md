@@ -426,11 +426,41 @@ Its required inputs are `repository-name`, `setup-command`, `check-command`, `re
 `buildkit-cache-mounts` (empty), `prepare-image-command` (empty),
 `requires-private-library` (`false`), `private-library-client-id` (empty), and
 `private-library-revision` (empty). `PRIVATE_LIBRARY_PRIVATE_KEY` is the only declared secret. The
-workflow has no caller-visible outputs (its `release` job outputs only feed its own image jobs) and
-requests `contents: read`, plus `attestations: write`,
-`id-token: write`, and `packages: write` for its release evidence and optional image path. Its
+workflow has no caller-visible outputs (its `identity` job outputs only feed its own jobs). The
+caller grants `contents: read`, `attestations: write`, `id-token: write`, and `packages: write`, as
+in the example below, but no job that runs caller code receives the three write scopes. Its
 checkouts do not persist the job token, and it installs the `.mise.toml` tools fresh (`cache:
 false`) instead of restoring a tool cache that another ref wrote.
+
+### Job graph and permissions
+
+`setup-command`, `check-command`, `release-command`, and `prepare-image-command` run the caller's
+code and every dependency it installs. The workflow therefore splits each release into jobs that
+build and jobs that publish, and declares `permissions: {}` at the top so each job states its own:
+
+| Job | Permissions | Runs caller code | Does |
+| --- | --- | --- | --- |
+| `identity` | none | no | Validates the tag, repository name, variants, platforms, and release paths, and computes the artifact and image names every later job uses. |
+| `build` | `contents: read` | yes | Checks out the tag, refuses a commit off the default branch, runs the three commands, verifies checksums, notices, and SBOM, and hands the release files to `publish` as a one-day artifact. With the default `platforms`, it also builds the image as a local OCI layout, without pushing it, and hands that off too. |
+| `publish` | `attestations: write`, `contents: read`, `id-token: write` | no | Downloads the handed-off files into the workspace, checks that they came from this release's `build` job, verifies them again with the same checksum program, attests them, and retains the repository-named artifact. |
+| `publish-image` | `attestations`, `id-token`, and `packages` write, `contents: read` | no | Default `platforms` with `publish-image` only. Verifies the handed-off OCI layout, pushes it under the version tag with `docker buildx imagetools create`, refuses the push unless the registry reports the digest it verified, and attests that digest. |
+| `image`, `image-index` | as `build` and `publish-image` | as `build` and `publish-image` | Multi-platform only; see below. |
+
+A job with a write scope checks out no source, installs no caller tools, restores no cache, builds
+nothing, and reads names only from `identity`, never from an output of a job that ran caller code. A
+compromised dependency can still change the bytes its own build produces, as with any build, but it
+can no longer push to GHCR, tag an image, or obtain an attestation for bytes or names of its
+choosing. Validation enforces this split and fails on a workflow in which a job runs a caller
+command while holding a write scope.
+
+The handoff keeps each release file at its workspace-relative path, so `artifact-path`,
+`checksums-path`, `notices-path`, and `sbom-path` must be relative to the workspace: an absolute
+path, a leading `~`, a backslash, or a `..` segment fails in the `identity` job. The workspace root
+must not already contain `groovemap-release-handoff.txt`, the marker that anchors the handoff. The
+retained `<repository-name>-<version>` artifact keeps the layout it had before the split.
+
+The image build runs without registry credentials. Base images and any other image the Dockerfile
+pulls must be publicly readable; a private GHCR base image fails the build.
 
 When `publish-image` is true, the image is
 `ghcr.io/<owner>/<repository-name>` or `ghcr.io/<owner>/<repository-name>-<image-variant>`. Only the
@@ -455,30 +485,33 @@ used.
 ### Multi-platform images
 
 `platforms` accepts exactly two values. The default, `linux/amd64`, keeps the single-platform image
-that the `release` job builds and publishes itself, with the steps, tags, cache, and attestations
-described above. `linux/amd64,linux/arm64` publishes one multi-platform index for the same version
+that the `build` job builds and the `publish-image` job publishes, with the steps, tags, cache, and
+attestations described above. `linux/amd64,linux/arm64` publishes one multi-platform index for the same version
 tag instead. Any other value, including a different order, added spaces, or `linux/arm64` alone,
 fails in the identity step before release work begins, and so does the multi-platform value
 without `publish-image: true`.
 
-With the multi-platform value the `release` job still validates the tag, runs `check-command`, and
-produces, verifies, attests, and retains the release artifacts, but publishes no image. Two jobs
-then run after it:
+With the multi-platform value the `build` and `publish` jobs still validate the tag, run
+`check-command`, and produce, verify, attest, and retain the release artifacts, but build no image.
+Two jobs then run:
 
-1. `image` runs once per platform, on `runner` for `linux/amd64` and on `arm64-runner` for
-   `linux/arm64`. Its first step fails unless the runner is native Linux of the platform's
-   architecture, so no platform is ever built under QEMU emulation. Each run checks out the tag,
-   repeats the private-library steps, `setup-command`, and `prepare-image-command`, restores its
-   own BuildKit cache mounts, and pushes its platform image by digest only, untagged, with BuildKit
-   SBOM and `mode=max` provenance. It then resolves the platform image manifest inside that push,
-   requires a BuildKit provenance attestation for it, attests that manifest digest to the registry
-   with GitHub build provenance, and hands the build digest to the next job as a one-day artifact.
-2. `image-index` downloads both build digests, plans the index with `docker buildx imagetools
-   create --dry-run`, and refuses to publish unless the plan contains exactly the requested
-   platforms, each once, each with its BuildKit provenance attestation. It then pushes the index
-   under the version tag only, with OCI description, source, revision, and version annotations
-   (plus licenses where the images label them), checks the published index again from the registry,
-   and attests the index digest to the registry.
+1. `image` (`contents: read`) runs once per platform after `build`, on `runner` for `linux/amd64`
+   and on `arm64-runner` for `linux/arm64`. Its first step fails unless the runner is native Linux
+   of the platform's architecture, so no platform is ever built under QEMU emulation. Each run
+   checks out the tag, repeats the private-library steps, `setup-command`, and
+   `prepare-image-command`, restores its own BuildKit cache mounts, and builds its platform image
+   as a local OCI layout with BuildKit SBOM and `mode=max` provenance. It requires exactly one image
+   manifest of its platform with a BuildKit provenance attestation, and hands the layout to the
+   next job as a one-day artifact. It pushes nothing.
+2. `image-index` (`attestations`, `id-token`, and `packages` write) runs after `publish` and both
+   `image` runs. It downloads both layouts and checks each with the same program, plans the index
+   from them with `docker buildx imagetools create --dry-run`, and refuses to publish unless the
+   plan contains exactly the requested platforms, each once, each with its BuildKit provenance
+   attestation. It then pushes the index, with the platform manifests and their provenance, under
+   the version tag only, with OCI description, source, revision, and version annotations (plus
+   licenses where the images label them). It checks the published index again from the registry,
+   requires it to reference the same platform manifests as the plan, attests each platform manifest
+   digest and the index digest to the registry, and runs no caller code.
 
    The index description, and its source and licenses when labelled, are read from the platform
    images' own config labels (`org.opencontainers.image.description`, `.source`, `.licenses`, set by
@@ -488,7 +521,7 @@ then run after it:
    with their next pin move.
 
 The version tag is therefore written once, after every platform has built: if any platform fails,
-nothing is tagged and only untagged per-platform digests remain. Each platform keeps its own
+nothing is pushed at all. Each platform keeps its own
 provenance in three places: the BuildKit attestation manifest in the index, a registry attestation
 on its platform manifest digest, and the registry attestation on the index that references it.
 `gh attestation verify oci://ghcr.io/<owner>/<image>@<digest> --owner groovemap-music` accepts
@@ -517,12 +550,12 @@ A caller opts in with two lines:
 
 Each platform builds natively and in parallel, so the arm64 image takes about as long as the amd64
 build of the same Dockerfile on a comparable runner, not the several-fold slowdown of an emulated
-build. Wall-clock time becomes the `release` job (now without its image build), then the slower of
-the two platform jobs, then the index job, which only moves manifests and finishes in a few
-minutes. Each platform job repeats `setup-command` and `prepare-image-command`, so callers with a
+build. Wall-clock time becomes the `build` job (now without its image build), then the slower of
+the two platform jobs, then the index job, which uploads both images to the registry and finishes in
+a few minutes. Each platform job repeats `setup-command` and `prepare-image-command`, so callers with a
 slow setup pay that cost once per platform. The first arm64 release starts with empty layer and
 cache-mount caches and builds everything from scratch; later releases reuse them. Each platform job
-has the same 45-minute timeout as the release job, and the index job 15 minutes.
+has the same 45-minute timeout as the build job, and the index job 15 minutes.
 
 #### Python service repositories
 

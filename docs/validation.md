@@ -52,6 +52,17 @@ tag-only release. The remaining findings were fixed: checkouts do not persist cr
 private-library App token is limited to `contents: read`, the release installs its tools without
 a cache, and Dependabot waits seven days before it proposes a new action release.
 
+Validation also enforces the release's job privileges. Every release job declares its own
+permissions under a top-level `permissions: {}`. A job in either reusable workflow that runs a
+caller command must hold no write scope, and a job that holds one must not check out source, install
+caller tools, restore a cache, build an image, or read an output from a job that ran caller code.
+The release's build and publish jobs must verify the handed-off files with the same checksum
+program, and every image layout check must run the same program. Every `actions/checkout` step in
+every workflow must set `persist-credentials: false`. Behavior tests run the release-path,
+handoff-marker, layout-check, image-publisher, and index programs with bad input, and a test
+rebuilds the release as it stood before the split (one inherited grant of `attestations`,
+`id-token`, and `packages` write) and requires validation to reject it.
+
 This repository's own `ci.yml` installs the `.mise.toml` toolchain with the pinned
 `jdx/mise-action`, then runs `just check` and `just hygiene --history`. Validation rejects a
 `ci.yml` that skips the toolchain, installs it after `just check`, makes the check conditional or

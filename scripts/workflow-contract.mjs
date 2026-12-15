@@ -165,6 +165,7 @@ function parseJobs(content) {
       }
       steps.push({
         name: stepMatch[1].trim(),
+        id: raw.match(/^        id:\s*(.+)$/m)?.[1]?.trim() ?? "",
         condition: raw.match(/^        if:\s*(.+)$/m)?.[1]?.trim() ?? "",
         uses: raw.match(/^        uses:\s*([^\s#]+)/m)?.[1] ?? "",
         shell: raw.match(/^        shell:\s*(.+)$/m)?.[1]?.trim() ?? "",

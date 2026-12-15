@@ -876,6 +876,7 @@ test("e2e-matrix runs each browser project in its own job and keeps every other 
     ...E2E_STEPS,
     "Stage workspace-relative coverage evidence",
     "Retain browser project evidence",
+    "Require declared coverage reports",
   ]);
   assert.equal(matrix.jobs.find((job) => job.id === "browser-e2e").needs, "");
   assert.deepEqual(steps(matrix, "browser-codecov").slice(0, 2), [
@@ -1091,6 +1092,90 @@ test("rejects an e2e-matrix wiring that drops a project, its evidence, or its ti
     ],
   ];
   for (const [source, expected] of cases) {
+    assert.notEqual(source, REUSABLE_CI, expected);
+    assert.ok(
+      workflowContractIssues(path, source).some((issue) => issue.includes(expected)),
+      `${expected}: ${workflowContractIssues(path, source).join("; ")}`,
+    );
+  }
+});
+
+function runRequireReports(files, environment) {
+  const directory = mkdtempSync(resolve(tmpdir(), "groovemap-require-reports-"));
+  try {
+    for (const file of files) {
+      mkdirSync(dirname(resolve(directory, file)), { recursive: true });
+      writeFileSync(resolve(directory, file), "TN:\n");
+    }
+    return runWorkflowPythonStep("Require declared coverage reports", {
+      BROWSER_COVERAGE_MAPPING: "",
+      BROWSER_REPORTS_DUE: "false",
+      GITHUB_WORKSPACE: directory,
+      ...environment,
+    });
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+const missingReports = (result) =>
+  [...result.stdout.matchAll(/^::error::declared coverage report was not produced: (.*)$/gm)].map((match) => match[1]);
+
+test("fails when any declared coverage report is absent after a successful coverage command", () => {
+  const declared = ["coverage.xml", "coverage/unit.info", "explore/coverage/lcov.info"];
+  const interfaceRun = runInterfaceRuntime({ coverageFiles: `${declared.join("\n")}\n` });
+  assert.equal(interfaceRun.status, 0, interfaceRun.stderr);
+  const REQUIRED_REPORTS = interfaceRun.output.match(/^codecov-files=(.*)$/m)[1];
+
+  const partial = runRequireReports(["coverage/unit.info"], { REQUIRED_REPORTS });
+  assert.notEqual(partial.status, 0);
+  assert.deepEqual(missingReports(partial), ["coverage.xml", "explore/coverage/lcov.info"]);
+
+  const complete = runRequireReports(declared, { REQUIRED_REPORTS });
+  assert.equal(complete.status, 0, complete.stdout + complete.stderr);
+
+  const directory = runRequireReports(["coverage.xml/placeholder"], { REQUIRED_REPORTS: "coverage.xml" });
+  assert.deepEqual(missingReports(directory), ["coverage.xml"]);
+  assert.notEqual(runRequireReports([], { REQUIRED_REPORTS: "" }).status, 0);
+});
+
+test("requires mapped browser LCOVs once their producers succeed, but never failure artifacts", () => {
+  const BROWSER_COVERAGE_MAPPING = fixture("browser-ci.json").inputs["browser-coverage-mapping"];
+  const lcovs = JSON.parse(BROWSER_COVERAGE_MAPPING).map((entry) => entry.lcov);
+  const environment = { REQUIRED_REPORTS: "coverage.xml", BROWSER_COVERAGE_MAPPING, BROWSER_REPORTS_DUE: "true" };
+
+  const partial = runRequireReports(["coverage.xml", lcovs[0]], environment);
+  assert.notEqual(partial.status, 0);
+  assert.deepEqual(missingReports(partial), lcovs.slice(1));
+
+  const complete = runRequireReports(["coverage.xml", ...lcovs], environment);
+  assert.equal(complete.status, 0, complete.stdout + complete.stderr);
+
+  const notDue = runRequireReports(["coverage.xml"], { ...environment, BROWSER_REPORTS_DUE: "false" });
+  assert.equal(notDue.status, 0, notDue.stdout + notDue.stderr);
+});
+
+test("rejects edits that switch the declared-report check off", () => {
+  const path = ".github/workflows/reusable-ci.yml";
+  const cases = [
+    ["        id: coverage\n", "", "Generate coverage evidence must keep id: coverage"],
+    ["        id: e2e-tests\n", "", "must keep id: e2e-tests"],
+    ["        id: e2e-post\n", "", "must keep id: e2e-post"],
+    [
+      "if: always() && steps.coverage.outcome == 'success'",
+      "if: success() && steps.coverage.outcome == 'success'",
+      "Require declared coverage reports must run with exactly",
+    ],
+    [
+      "REQUIRED_REPORTS: ${{ steps.interface.outputs.codecov-files }}",
+      "REQUIRED_REPORTS: coverage.xml",
+      "contract marker is missing: REQUIRED_REPORTS",
+    ],
+    ["REQUIRED_REPORTS: ${{ matrix.browser.lcov }}", "REQUIRED_REPORTS: coverage.xml", "contract marker is missing: REQUIRED_REPORTS"],
+    ["              raise SystemExit(1)\n", "              pass\n", "require reports with the same program"],
+  ];
+  for (const [from, to, expected] of cases) {
+    const source = REUSABLE_CI.replace(from, to);
     assert.notEqual(source, REUSABLE_CI, expected);
     assert.ok(
       workflowContractIssues(path, source).some((issue) => issue.includes(expected)),

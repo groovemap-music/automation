@@ -63,6 +63,15 @@ own entries without affecting another repository. Cache statistics run with `alw
 `sccache --show-stats` after validation, so a failed gate still records cache effectiveness and
 cannot be turned green by the report.
 
+Every `coverage-files` entry must be a file once a successful `coverage-command` has run. The
+`Require declared coverage reports` step in `validate` fails the job and names each missing entry,
+so one report that stops being written cannot hide behind the others. It runs after the evidence is
+retained, and after the browser steps, so an entry may also be a report that `e2e-post-command`
+writes. When `e2e-command` and `e2e-post-command` both succeed, every mapped LCOV must exist too.
+With `e2e-matrix: true` each project job applies that rule to its own LCOV. Only the mapped
+failure-artifact paths are skipped when missing. When `coverage-command` does not succeed the job
+has already failed, and whatever evidence exists is retained without this check.
+
 Artifact retention consumes `coverage-files` with its newline-separated shape intact. After
 validation, the workflow deterministically joins the same ordered paths with commas for Codecov's
 `files` input. Callers therefore declare one canonical path list without relying on Codecov to
@@ -378,8 +387,9 @@ jobs:
 
 When E2E is enabled, `e2e-post-command` is mandatory and should be safe to invoke after partial
 setup or a failed test. It owns Istanbul report generation and any teardown required to flush
-browser coverage. The retained artifact step uses `if-no-files-found: error`, so losing both the
-ordinary and browser reports is visible even when an earlier command has already failed.
+browser coverage. The staging step fails when no declared path exists at all, even after an earlier
+command has already failed; after successful producers, `Require declared coverage reports` also
+fails on any single missing report.
 Mapped project LCOV files and failure directories are added to that retained artifact automatically;
 they do not need entries in `coverage-files`. If a mapped LCOV is also a generic coverage report,
 the retained-path union includes it only once while the generic Codecov upload still receives it.

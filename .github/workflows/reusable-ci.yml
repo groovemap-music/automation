@@ -97,7 +97,9 @@ on:
         default: false
         type: boolean
       coverage-files:
-        description: Newline-separated explicit repository-relative coverage report paths.
+        description: >-
+          Newline-separated explicit repository-relative coverage report files. Each one must exist
+          after a successful coverage-command, or validation fails.
         required: true
         type: string
       artifact-paths:
@@ -508,6 +510,7 @@ jobs:
         run: ${{ inputs.check-command }}
 
       - name: Generate coverage evidence
+        id: coverage
         shell: bash
         # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data
         run: ${{ inputs.coverage-command }}
@@ -583,6 +586,7 @@ jobs:
         run: ${{ inputs.e2e-instrument-command }}
 
       - name: Run browser end-to-end tests
+        id: e2e-tests
         if: inputs.e2e-command != '' && !inputs.e2e-matrix
         shell: bash
         # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data
@@ -595,6 +599,7 @@ jobs:
         run: ${{ inputs.integration-command }}
 
       - name: Run E2E post-processing and teardown
+        id: e2e-post
         if: always() && inputs.e2e-post-command != '' && !inputs.e2e-matrix
         shell: bash
         # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data
@@ -704,6 +709,30 @@ jobs:
           if-no-files-found: error
           include-hidden-files: true
           retention-days: 14
+
+      - name: Require declared coverage reports
+        if: always() && steps.coverage.outcome == 'success'
+        shell: bash
+        env:
+          REQUIRED_REPORTS: ${{ steps.interface.outputs.codecov-files }}
+          BROWSER_REPORTS_DUE: ${{ steps.e2e-tests.outcome == 'success' && steps.e2e-post.outcome == 'success' }}
+          BROWSER_COVERAGE_MAPPING: ${{ inputs.browser-coverage-mapping }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          workspace = Path(os.environ["GITHUB_WORKSPACE"])
+          required = os.environ["REQUIRED_REPORTS"].split(",")
+          if os.environ["BROWSER_REPORTS_DUE"] == "true" and os.environ.get("BROWSER_COVERAGE_MAPPING"):
+              required += [entry["lcov"] for entry in json.loads(os.environ["BROWSER_COVERAGE_MAPPING"])]
+          missing = [report for report in dict.fromkeys(required) if not (workspace / report).is_file()]
+          for report in missing:
+              print(f"::error::declared coverage report was not produced: {report}")
+          if missing:
+              raise SystemExit(1)
+          PY
 
       - name: Stage extra test artifacts
         id: stage-artifacts
@@ -1010,11 +1039,13 @@ jobs:
         run: ${{ inputs.e2e-instrument-command }}
 
       - name: Run browser end-to-end tests
+        id: e2e-tests
         shell: bash
         # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data
         run: ${{ inputs.e2e-command }}
 
       - name: Run E2E post-processing and teardown
+        id: e2e-post
         if: always() && inputs.e2e-post-command != ''
         shell: bash
         # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data
@@ -1118,6 +1149,29 @@ jobs:
           if-no-files-found: error
           include-hidden-files: true
           retention-days: 14
+
+      - name: Require declared coverage reports
+        if: always() && steps.e2e-tests.outcome == 'success' && steps.e2e-post.outcome == 'success'
+        shell: bash
+        env:
+          REQUIRED_REPORTS: ${{ matrix.browser.lcov }}
+          BROWSER_REPORTS_DUE: "false"
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          workspace = Path(os.environ["GITHUB_WORKSPACE"])
+          required = os.environ["REQUIRED_REPORTS"].split(",")
+          if os.environ["BROWSER_REPORTS_DUE"] == "true" and os.environ.get("BROWSER_COVERAGE_MAPPING"):
+              required += [entry["lcov"] for entry in json.loads(os.environ["BROWSER_COVERAGE_MAPPING"])]
+          missing = [report for report in dict.fromkeys(required) if not (workspace / report).is_file()]
+          for report in missing:
+              print(f"::error::declared coverage report was not produced: {report}")
+          if missing:
+              raise SystemExit(1)
+          PY
 
       - name: Remove private Git credentials
         if: always() && inputs.requires-private-library

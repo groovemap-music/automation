@@ -3165,6 +3165,35 @@ test("the release checksum step exits non-zero on a tampered artifact or missing
   }
 });
 
+test("the release checksum step checks content, not just that files exist", () => {
+  const artifact = "synthetic release artifact\n";
+  const wheel = "dist/fixture-1.0-py3-none-any.whl";
+  const sdist = "dist/fixture-1.0.tar.gz";
+  const manifest = (...names) => names.map((name) => `${sha256(artifact)}  ${name.replace("dist/", "")}\n`).join("");
+  const base = {
+    [wheel]: artifact,
+    [sdist]: artifact,
+    "dist/THIRD_PARTY_NOTICES.json": "[]\n",
+    "dist/sbom.json": "{\"bomFormat\":\"CycloneDX\"}\n",
+    "dist/SHA256SUMS": manifest(wheel, sdist),
+  };
+  const environment = { ARTIFACT_PATH: "dist/*.whl\ndist/*.tar.gz" };
+  for (const job of ["build", "publish"]) {
+    const ok = runChecksums(base, environment, REUSABLE_RELEASE, job);
+    assert.equal(ok.status, 0, job + ok.stdout + ok.stderr);
+    for (const [label, files, env] of [
+      ["manifest lists only the SBOM", { ...base, "dist/SHA256SUMS": `${sha256(base["dist/sbom.json"])}  sbom.json\n` }, environment],
+      ["one artifact missing from the manifest", { ...base, "dist/SHA256SUMS": manifest(wheel) }, environment],
+      ["SBOM is not JSON", { ...base, "dist/sbom.json": "not json, not an SBOM\n" }, environment],
+      ["SBOM is not CycloneDX", { ...base, "dist/sbom.json": "{\"bomFormat\":\"SPDX\"}\n" }, environment],
+      ["notice is not JSON", { ...base, "dist/THIRD_PARTY_NOTICES.json": "x\n" }, environment],
+      ["artifact pattern matches nothing", base, { ARTIFACT_PATH: "dist/*.nupkg" }],
+    ]) {
+      assert.notEqual(runChecksums(files, env, REUSABLE_RELEASE, job).status, 0, `${job}: ${label}`);
+    }
+  }
+});
+
 test("every caller-configured gate runs its input verbatim, unconditionally, under fail-fast bash", () => {
   assert.deepEqual(gateStructureIssues(CI_PATH, REUSABLE_CI), []);
   assert.deepEqual(gateStructureIssues(RELEASE_PATH, REUSABLE_RELEASE), []);

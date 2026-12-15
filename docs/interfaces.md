@@ -405,7 +405,9 @@ that rollout is incomplete, those runs fail visibly with the full graph intact.
 refused), refuses a tag whose commit is not reachable from the repository's default branch, and
 rejects a `repository-name` that differs from the caller. The caller's `release-command`
 must build from its lock file and produce the declared artifact set, `SHA256SUMS`, locked dependency
-notice, and CycloneDX SBOM. The workflow verifies every checksum, retains a repository-and-version
+notice, and CycloneDX SBOM. The workflow verifies every checksum, requires `SHA256SUMS` to list every
+file `artifact-path` expands to (a pattern that matches nothing fails), requires the SBOM to be JSON with
+`bomFormat` of `CycloneDX` and the notice file to be JSON, retains a repository-and-version
 named artifact, and creates a GitHub build-provenance attestation. A caller that invokes the
 workflow once keeps the stable `<repository-name>-<version>` artifact name. A caller with multiple
 release jobs for the same tag must give each job a distinct `artifact-variant`; the resulting name

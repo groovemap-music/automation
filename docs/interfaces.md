@@ -400,8 +400,10 @@ that rollout is incomplete, those runs fail visibly with the full graph intact.
 
 ## Tag release
 
-`.github/workflows/reusable-release.yml` refuses every event except a pushed `v`-prefixed version
-tag and rejects a `repository-name` that differs from the caller. The caller's `release-command`
+`.github/workflows/reusable-release.yml` refuses every event except a pushed semantic-version tag
+(`vMAJOR.MINOR.PATCH` with an optional `-prerelease`; `v1`, `v9junk` and `v0-do-not-ship` are
+refused), refuses a tag whose commit is not reachable from the repository's default branch, and
+rejects a `repository-name` that differs from the caller. The caller's `release-command`
 must build from its lock file and produce the declared artifact set, `SHA256SUMS`, locked dependency
 notice, and CycloneDX SBOM. The workflow verifies every checksum, retains a repository-and-version
 named artifact, and creates a GitHub build-provenance attestation. A caller that invokes the
@@ -409,6 +411,11 @@ workflow once keeps the stable `<repository-name>-<version>` artifact name. A ca
 release jobs for the same tag must give each job a distinct `artifact-variant`; the resulting name
 is `<repository-name>-<version>-<artifact-variant>`. Variants are lowercase hyphen-separated slugs,
 so unsafe or path-like values fail before release work begins.
+
+Required control: the workflow's ancestry check stops a tag on an unmerged commit, but anyone who
+can push a tag can still trigger it, so infrastructure must also keep a tag ruleset on every
+caller repository that restricts who may create `v*` tags. The workflow treats that ruleset as a
+second, required layer and does not replace it.
 
 Its required inputs are `repository-name`, `setup-command`, `check-command`, `release-command`, and
 `artifact-path`. Optional inputs and defaults are `runner` (`ubuntu-24.04`), `artifact-variant`

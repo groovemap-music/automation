@@ -2926,6 +2926,10 @@ test("the release identity step exits non-zero for anything but a pushed version
     [{ REF: "refs/heads/main", TAG_NAME: "main" }, /restricted to pushed version tags/],
     [{ REF: "refs/heads/v1" }, /restricted to pushed version tags/],
     [{ REF: "refs/tags/latest" }, /restricted to pushed version tags/],
+    [{ REF: "refs/tags/v0-do-not-ship", TAG_NAME: "v0-do-not-ship" }, /restricted to pushed version tags/],
+    [{ REF: "refs/tags/v9junk", TAG_NAME: "v9junk" }, /restricted to pushed version tags/],
+    [{ REF: "refs/tags/v1", TAG_NAME: "v1" }, /restricted to pushed version tags/],
+    [{ REF: "refs/tags/v1.2.3-", TAG_NAME: "v1.2.3-" }, /restricted to pushed version tags/],
     [{ EVENT_NAME: "workflow_dispatch" }, /restricted to pushed version tags/],
     [{ EVENT_NAME: "pull_request", REF: "refs/pull/7/merge" }, /restricted to pushed version tags/],
     [{ ACTUAL_REPOSITORY_NAME: "another-repository" }, /repository-name must exactly match/],
@@ -2937,6 +2941,52 @@ test("the release identity step exits non-zero for anything but a pushed version
     const rejected = runIdentity(environment);
     assert.notEqual(rejected.status, 0, JSON.stringify(environment));
     assert.match(rejected.stdout, message, JSON.stringify(environment));
+  }
+});
+
+test("the release identity step accepts semver tags including a prerelease", () => {
+  for (const tag of ["v1.2.3", "v10.20.30-rc.1"]) {
+    const result = runIdentity({ REF: `refs/tags/${tag}`, TAG_NAME: tag });
+    assert.equal(result.status, 0, tag + result.stdout + result.stderr);
+  }
+});
+
+test("the release refuses a tag whose commit is not on the default branch", () => {
+  const step = workflowStep(REUSABLE_RELEASE, "release", "Require the tagged commit to be on the default branch").run;
+  const directory = mkdtempSync(resolve(tmpdir(), "groovemap-release-ancestry-"));
+  try {
+    const git = (...args) => {
+      const result = spawnSync("git", args, { cwd: resolve(directory, "work"), encoding: "utf8" });
+      assert.equal(result.status, 0, result.stderr);
+      return result.stdout.trim();
+    };
+    const init = (...args) => spawnSync("git", args, { cwd: directory, encoding: "utf8" });
+    init("init", "--bare", "--initial-branch=main", "origin.git");
+    init("clone", resolve(directory, "origin.git"), "work");
+    git("config", "user.email", "t@example.invalid");
+    git("config", "user.name", "t");
+    git("config", "commit.gpgsign", "false");
+    git("commit", "--allow-empty", "-m", "merged");
+    git("branch", "-M", "main");
+    git("push", "origin", "main");
+    const merged = git("rev-parse", "HEAD");
+    git("checkout", "-b", "unreviewed");
+    git("commit", "--allow-empty", "-m", "unreviewed");
+    git("push", "origin", "unreviewed");
+    const unmerged = git("rev-parse", "HEAD");
+    const run = (revision, branch = "main") =>
+      spawnSync("bash", [...GITHUB_BASH, step], {
+        cwd: resolve(directory, "work"),
+        encoding: "utf8",
+        env: { ...process.env, REVISION: revision, DEFAULT_BRANCH: branch },
+      });
+    assert.equal(run(merged).status, 0);
+    const rejected = run(unmerged);
+    assert.notEqual(rejected.status, 0);
+    assert.match(rejected.stdout, /reachable from main/);
+    assert.notEqual(run(merged, "").status, 0);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
   }
 });
 

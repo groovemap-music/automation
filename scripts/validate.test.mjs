@@ -2974,17 +2974,22 @@ test("the release refuses a tag whose commit is not on the default branch", () =
     git("commit", "--allow-empty", "-m", "unreviewed");
     git("push", "origin", "unreviewed");
     const unmerged = git("rev-parse", "HEAD");
-    const run = (revision, branch = "main") =>
-      spawnSync("bash", [...GITHUB_BASH, step], {
+    const run = (revision, branch = "main", checkedOut = revision) => {
+      git("checkout", "-q", "--detach", checkedOut);
+      return spawnSync("bash", [...GITHUB_BASH, step], {
         cwd: resolve(directory, "work"),
         encoding: "utf8",
         env: { ...process.env, REVISION: revision, DEFAULT_BRANCH: branch },
       });
+    };
     assert.equal(run(merged).status, 0);
     const rejected = run(unmerged);
     assert.notEqual(rejected.status, 0);
     assert.match(rejected.stdout, /reachable from main/);
     assert.notEqual(run(merged, "").status, 0);
+    const moved = run(merged, "main", unmerged);
+    assert.notEqual(moved.status, 0);
+    assert.match(moved.stdout, /no longer points at the commit/);
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

@@ -207,6 +207,10 @@ jobs:
             echo "::error::the repository default branch could not be determined"
             exit 1
           fi
+          if [[ "$(git rev-parse HEAD)" != "${REVISION}" ]]; then
+            echo "::error::the checked-out tag no longer points at the commit that triggered the release"
+            exit 1
+          fi
           git fetch --no-tags origin "+refs/heads/${DEFAULT_BRANCH}:refs/remotes/origin/${DEFAULT_BRANCH}"
           if ! git merge-base --is-ancestor "${REVISION}" "refs/remotes/origin/${DEFAULT_BRANCH}"; then
             echo "::error::release tags must point at a commit reachable from ${DEFAULT_BRANCH}"

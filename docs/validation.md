@@ -6,7 +6,7 @@ The authoritative local command is:
 just check
 ```
 
-It performs four deterministic groups of checks:
+It performs five deterministic groups of checks:
 
 1. Node and Python syntax checks for the validators and tests.
 2. Standard-library behavior tests for links, exposure rules, action pins, organization Actions
@@ -22,6 +22,12 @@ It performs four deterministic groups of checks:
 4. `just lint`: `actionlint` with `shellcheck`, then `zizmor --offline`, over every workflow,
    composite action, and the Dependabot configuration. All three are pinned in `.mise.toml`; the
    recipe fails when one is missing, because actionlint otherwise skips its shell checks silently.
+5. `scripts/changelog.py check`, against the full local history and tags: `CHANGELOG.md` starts
+   with `## Unreleased`; every version section names a commit that `HEAD` contains and that
+   descends from the version below it; every `(breaking)` entry, and no other, has a
+   **Caller action required** paragraph; every commit marked breaking adds one; and every local
+   `v*` tag is annotated, on its section's revision, with that section as its message. A shallow
+   clone exits `2` rather than passing on partial history.
 
 ## Gates that cannot be switched off
 

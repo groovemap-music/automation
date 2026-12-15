@@ -343,7 +343,7 @@ jobs:
           (cd "${checksum_directory}" && sha256sum --check "${checksum_file}")
           # The checksum check only proves that the files the manifest lists match. It says nothing
           # about files the manifest leaves out, or about notice and SBOM content, so check those here.
-          python3 - <<'PY'
+          python3 -I - <<'PY'
           import glob, json, os, sys
 
           def fail(message):
@@ -691,7 +691,7 @@ jobs:
           (cd "${checksum_directory}" && sha256sum --check "${checksum_file}")
           # The checksum check only proves that the files the manifest lists match. It says nothing
           # about files the manifest leaves out, or about notice and SBOM content, so check those here.
-          python3 - <<'PY'
+          python3 -I - <<'PY'
           import glob, json, os, sys
 
           def fail(message):

@@ -25,5 +25,7 @@ flowchart LR
 - Pull requests use one consistent required job graph, including dependency-update pull requests.
 - Missing private-library credentials fail the complete gate; they never select a smaller gate.
 - Publishing is isolated to reviewed tag-only release interfaces.
+- A job that runs caller commands holds no signing or publishing scope; the jobs that attest and
+  push run no caller or dependency code.
 - Local contract tests exercise success, failure, cancellation, and artifact behavior without
   organization credentials.

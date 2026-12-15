@@ -13,13 +13,15 @@ Readiness is proven locally by `just check` without credentials or live service 
   condition and dependencies, so `Required result` still runs after a failure;
 - no workflow or composite action may use `continue-on-error` or swallow a failure with `|| true`,
   `|| :`, `|| exit 0`, or `set +e`, apart from one declared best-effort credential cleanup;
-- the interface, private-library, release-identity, and checksum guards are run with bad input and
-  must exit non-zero;
+- the interface, private-library, release-identity, release-path, release-handoff, and checksum
+  guards are run with bad input and must exit non-zero;
 - `actionlint` (with `shellcheck`) and `zizmor` lint every workflow offline, and the only zizmor
   suppressions are the declared ones;
 - synthetic Python, Rust, Node, container, and tag-release calls render their job contracts;
 - ordinary and Dependabot calls must render identical CI jobs and steps;
 - mutable actions, unscoped secret inheritance, and incomplete dependency labels are rejected;
+- no job that runs a caller command holds a write scope, the release jobs that attest and publish
+  run no caller code, and every checkout keeps the job token off disk;
 - release trigger, repository, artifact, image, and revision identities are checked; and
 - checksum, legal-notice, SBOM, artifact-provenance, and image-provenance evidence is derived from
   the rendered release steps and required by the release fixture.

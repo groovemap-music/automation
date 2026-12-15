@@ -283,7 +283,7 @@ const INPUT_GATE_STEPS = {
     ],
   },
   "reusable-release.yml": {
-    release: [
+    build: [
       ["Install locked dependencies", "setup-command"],
       ["Validate tagged source", "check-command"],
       ["Generate release artifacts from locked dependencies", "release-command"],
@@ -309,27 +309,47 @@ const UNCONDITIONAL_STEPS = {
     result: ["Enforce complete validation result"],
   },
   "reusable-release.yml": {
-    release: [
-      "Enforce version-tag trigger and repository identity",
+    identity: ["Enforce version-tag trigger and repository identity", "Require workspace-relative release paths"],
+    build: [
       "Check out tagged source",
       "Require the tagged commit to be on the default branch",
       "Set up pinned repository tools",
       "Verify checksums, notices, SBOM, and artifact set",
+      "Mark the release handoff root",
+      "Hand off unattested release files",
+    ],
+    publish: [
+      "Download unattested release files",
+      "Verify the release handoff",
+      "Verify checksums, notices, SBOM, and artifact set",
       "Attest release artifacts",
       "Retain repository-named release artifact",
+    ],
+    "publish-image": [
+      "Download the unpublished image",
+      "Set up Docker Buildx",
+      "Verify image layout",
+      "Log in to GHCR",
+      "Generate version-only image metadata",
+      "Publish and verify versioned image",
+      "Attest published image",
     ],
     image: [
       "Verify native image runner",
       "Check out tagged source",
       "Set up pinned repository tools",
-      "Build and push platform image by digest",
-      "Resolve platform manifest digest",
-      "Attest platform image",
-      "Retain platform build digest",
+      "Build platform image as an OCI layout",
+      "Verify image layout",
+      "Hand off the unpublished platform image",
     ],
     "image-index": [
-      "Download platform build digests",
+      "Download the unpublished linux/amd64 image",
+      "Download the unpublished linux/arm64 image",
+      "Verify linux/amd64 image layout",
+      "Verify linux/arm64 image layout",
       "Create and verify multi-platform image index",
+      "Attest linux/amd64 image manifest",
+      "Attest linux/arm64 image manifest",
       "Attest published image index",
     ],
   },
@@ -349,9 +369,12 @@ const JOB_SHAPES = {
     result: { condition: "always()", needs: "[validate, browser-e2e, browser-codecov]" },
   },
   "reusable-release.yml": {
-    release: { condition: "", needs: "" },
-    image: { condition: "inputs.publish-image && inputs.platforms != 'linux/amd64'", needs: "release" },
-    "image-index": { condition: "inputs.publish-image && inputs.platforms != 'linux/amd64'", needs: "[release, image]" },
+    identity: { condition: "", needs: "" },
+    build: { condition: "", needs: "identity" },
+    publish: { condition: "", needs: "[identity, build]" },
+    "publish-image": { condition: "inputs.publish-image && inputs.platforms == 'linux/amd64'", needs: "[identity, publish]" },
+    image: { condition: "inputs.publish-image && inputs.platforms != 'linux/amd64'", needs: "[identity, build]" },
+    "image-index": { condition: "inputs.publish-image && inputs.platforms != 'linux/amd64'", needs: "[identity, publish, image]" },
   },
 };
 
@@ -609,6 +632,7 @@ export function workflowContractIssues(path, content) {
 
   errors.push(...gateStructureIssues(path, content));
   errors.push(...failureSwallowingIssues(path, content));
+  errors.push(...privilegeIssues(path, content, { requireJobPermissions: path.endsWith("reusable-release.yml") }));
 
   if (path.endsWith("reusable-ci.yml")) {
     requireMarkers(errors, path, content, [
@@ -796,9 +820,10 @@ export function workflowContractIssues(path, content) {
       "sha256sum --check",
       "actions/attest-build-provenance@",
       "actions/upload-artifact@",
+      "actions/download-artifact@",
       "artifact-variant:",
       "artifact-name=${artifact_name}",
-      "name: ${{ steps.identity.outputs.artifact-name }}",
+      "name: ${{ needs.identity.outputs.artifact-name }}",
       "type=ref,event=tag",
       "provenance: mode=max",
       "sbom: true",
@@ -815,11 +840,13 @@ export function workflowContractIssues(path, content) {
       "platforms:",
       "arm64-runner:",
       "platform-list=${platform_list}",
-      "push-by-digest=true",
-      "subject-digest: ${{ steps.platform-digest.outputs.digest }}",
+      "outputs: type=oci,dest=${{ runner.temp }}/image-layout,tar=false",
+      "subject-digest: ${{ steps.index.outputs.linux-amd64-digest }}",
+      "subject-digest: ${{ steps.index.outputs.linux-arm64-digest }}",
       "subject-digest: ${{ steps.index.outputs.digest }}",
     ]);
     errors.push(...releasePlatformContractIssues(path, content));
+    errors.push(...releaseHandoffIssues(path, content));
     if (/type=(?:raw|sha)[^\n]*(?:latest|main)|flavor:\s*[\s\S]*latest=true/i.test(content)) {
       errors.push(`${path}: floating or unversioned image tags are prohibited`);
     }
@@ -832,61 +859,233 @@ const RELEASE_CACHE_STEPS = ["Resolve BuildKit cache mounts", "Restore BuildKit 
 const SINGLE_PLATFORM_GATE = "inputs.publish-image && inputs.platforms == 'linux/amd64'";
 const MULTI_PLATFORM_GATE = "inputs.publish-image && inputs.platforms != 'linux/amd64'";
 
-// The default linux/amd64 value keeps image publication inside the release job; the multi-platform
-// value moves it to one native-runner job per platform plus an index job. Exactly one path may
-// publish, so every release-job image step carries the single-platform gate and the two
-// multi-platform jobs carry the opposite one.
+// The default linux/amd64 value builds the image in the build job and publishes it from the
+// publish-image job; the multi-platform value builds one image per native runner in the image job and
+// publishes one index from the image-index job. Exactly one path may publish, so the single-platform
+// steps and job carry the single-platform gate and the two multi-platform jobs the opposite one.
+const SINGLE_IMAGE_BUILD_STEPS = [
+  "Generate version-only image metadata",
+  "Set up Docker Buildx",
+  "Read reproducible build metadata",
+  "Build versioned image as an OCI layout",
+  "Verify image layout",
+  "Hand off the unpublished image",
+];
+
 function releasePlatformContractIssues(path, content) {
   const errors = [];
-  const release = jobBlock(content, "release");
+  const build = jobBlock(content, "build");
+  const publishImage = jobBlock(content, "publish-image");
   const image = jobBlock(content, "image");
   const index = jobBlock(content, "image-index");
   for (const step of RELEASE_CACHE_STEPS) {
-    if (!stepBlock(release, step).includes(`\n        if: ${SINGLE_PLATFORM_GATE} && inputs.buildkit-cache-mounts != ''\n`)) {
-      errors.push(`${path}: release ${step} must be gated on publish-image, linux/amd64, and a nonempty buildkit-cache-mounts`);
+    if (!stepBlock(build, step).includes(`\n        if: ${SINGLE_PLATFORM_GATE} && inputs.buildkit-cache-mounts != ''\n`)) {
+      errors.push(`${path}: build ${step} must be gated on publish-image, linux/amd64, and a nonempty buildkit-cache-mounts`);
     }
     if (!stepBlock(image, step).includes("\n        if: inputs.buildkit-cache-mounts != ''\n")) {
       errors.push(`${path}: image ${step} must be gated on a nonempty buildkit-cache-mounts`);
     }
   }
-  for (const condition of release.matchAll(/^        if: (.*inputs\.publish-image.*)$/gm)) {
-    if (!condition[1].startsWith(SINGLE_PLATFORM_GATE)) {
-      errors.push(`${path}: release image steps must be gated on ${SINGLE_PLATFORM_GATE}: ${condition[1]}`);
+  for (const step of SINGLE_IMAGE_BUILD_STEPS) {
+    if (!stepBlock(build, step).includes(`\n        if: ${SINGLE_PLATFORM_GATE}\n`)) {
+      errors.push(`${path}: build image steps must be gated on ${SINGLE_PLATFORM_GATE}: ${step}`);
     }
   }
-  for (const [id, block] of [["image", image], ["image-index", index]]) {
+  for (const condition of build.matchAll(/^        if: (.*inputs\.publish-image.*)$/gm)) {
+    if (!condition[1].startsWith(SINGLE_PLATFORM_GATE)) {
+      errors.push(`${path}: build image steps must be gated on ${SINGLE_PLATFORM_GATE}: ${condition[1]}`);
+    }
+  }
+  for (const [id, block, gate] of [
+    ["publish-image", publishImage, SINGLE_PLATFORM_GATE],
+    ["image", image, MULTI_PLATFORM_GATE],
+    ["image-index", index, MULTI_PLATFORM_GATE],
+  ]) {
     if (!block) {
-      errors.push(`${path}: the multi-platform mode needs the ${id} job`);
+      errors.push(`${path}: the image publication needs the ${id} job`);
       continue;
     }
-    if (!block.includes(`\n    if: ${MULTI_PLATFORM_GATE}\n`)) {
-      errors.push(`${path}: ${id} must run with exactly ${MULTI_PLATFORM_GATE}`);
-    }
-    if (!/^    timeout-minutes: [1-9][0-9]*$/m.test(block)) errors.push(`${path}: job ${id} must declare an explicit timeout-minutes`);
+    if (!block.includes(`\n    if: ${gate}\n`)) errors.push(`${path}: ${id} must run with exactly ${gate}`);
+  }
+  for (const id of ["identity", "build", "publish", "publish-image", "image", "image-index"]) {
+    const block = jobBlock(content, id);
+    if (block && !/^    timeout-minutes: [1-9][0-9]*$/m.test(block)) errors.push(`${path}: job ${id} must declare an explicit timeout-minutes`);
   }
   requireMarkers(errors, `${path} image`, image, [
-    "    needs: release\n",
+    "    needs: [identity, build]\n",
     "    runs-on: ${{ matrix.platform == 'linux/arm64' && inputs.arm64-runner || inputs.runner }}\n",
-    "        platform: ${{ fromJSON(needs.release.outputs.platform-list) }}\n",
+    "        platform: ${{ fromJSON(needs.identity.outputs.platform-list) }}\n",
     "BUILDKIT_CACHE_RUNNER: ${{ matrix.platform == 'linux/arm64' && inputs.arm64-runner || inputs.runner }}",
     "platforms: ${{ matrix.platform }}",
-    "outputs: type=image,push-by-digest=true,name-canonical=true,push=true",
+    "outputs: type=oci,dest=${{ runner.temp }}/image-layout,tar=false",
     "provenance: mode=max",
     "sbom: true",
+    "PLATFORM: ${{ matrix.platform }}",
+    "name: ${{ needs.identity.outputs.artifact-name }}-image-${{ steps.platform.outputs.slug }}",
     "if-no-files-found: error",
   ]);
   if (/^\s+(?:-\s*)?uses:\s+docker\/setup-qemu-action@/m.test(content) || content.includes("tonistiigi/binfmt")) {
     errors.push(`${path}: image platforms must build on native runners, not under emulation`);
   }
   requireMarkers(errors, `${path} image-index`, index, [
-    "    needs: [release, image]\n",
-    "merge-multiple: true",
-    "pattern: ${{ needs.release.outputs.artifact-name }}-image-digest-*",
+    "    needs: [identity, publish, image]\n",
+    "name: ${{ needs.identity.outputs.artifact-name }}-image-linux-amd64\n",
+    "path: ${{ runner.temp }}/image-layouts/linux-amd64\n",
+    "name: ${{ needs.identity.outputs.artifact-name }}-image-linux-arm64\n",
+    "path: ${{ runner.temp }}/image-layouts/linux-arm64\n",
+    "LAYOUT_DIRECTORY: ${{ runner.temp }}/image-layouts\n",
   ]);
-  if (inlineProgram(stepBlock(release, "Resolve BuildKit cache mounts")) !== inlineProgram(stepBlock(image, "Resolve BuildKit cache mounts"))) {
-    errors.push(`${path}: the release and image jobs must share one BuildKit cache-mount resolver`);
+  if (inlineProgram(stepBlock(build, "Resolve BuildKit cache mounts")) !== inlineProgram(stepBlock(image, "Resolve BuildKit cache mounts"))) {
+    errors.push(`${path}: the build and image jobs must share one BuildKit cache-mount resolver`);
   }
   return errors;
+}
+
+const HANDOFF_MARKER = "groovemap-release-handoff.txt";
+const LAYOUT_VERIFIERS = [
+  ["build", "Verify image layout"],
+  ["publish-image", "Verify image layout"],
+  ["image", "Verify image layout"],
+  ["image-index", "Verify linux/amd64 image layout"],
+  ["image-index", "Verify linux/arm64 image layout"],
+];
+
+// The build jobs hand their output to the publishing jobs as artifacts. Each side must verify it with
+// the same program, and the publishing side must restore it where the declared inputs point.
+export function releaseHandoffIssues(path, content) {
+  const errors = [];
+  const jobs = new Map(parseWorkflowDefinition(content).jobs.map((job) => [job.id, job]));
+  const step = (jobId, name) => jobs.get(jobId)?.steps.find((candidate) => candidate.name === name);
+
+  const checksumRuns = ["build", "publish"].map((jobId) => step(jobId, "Verify checksums, notices, SBOM, and artifact set")?.run);
+  if (!checksumRuns[0] || checksumRuns[0] !== checksumRuns[1]) {
+    errors.push(`${path}: the build and publish jobs must verify release files with the same program`);
+  }
+  const mark = step("build", "Mark the release handoff root");
+  const upload = step("build", "Hand off unattested release files");
+  const download = step("publish", "Download unattested release files");
+  const handoff = step("publish", "Verify the release handoff");
+  const handoffName = "${{ needs.identity.outputs.artifact-name }}-unattested";
+  if (
+    !mark?.run?.includes(`> ${HANDOFF_MARKER}`)
+    || !upload?.raw.includes(`          path: |\n            ${HANDOFF_MARKER}\n`)
+    || upload?.with.name !== handoffName
+    || upload?.with["retention-days"] !== "1"
+  ) {
+    errors.push(`${path}: the build job must hand off its release files under the ${HANDOFF_MARKER} root`);
+  }
+  for (const input of ["artifact-path", "checksums-path", "notices-path", "sbom-path"]) {
+    if (!upload?.raw.includes(`            \${{ inputs.${input} }}\n`)) {
+      errors.push(`${path}: the build job must hand off every file in inputs.${input}`);
+    }
+  }
+  if (download?.with.name !== handoffName || download?.with.path !== "${{ github.workspace }}") {
+    errors.push(`${path}: the publish job must restore the handed-off release files into the workspace`);
+  }
+  if (!handoff?.run?.includes(HANDOFF_MARKER) || !/!= "\$\{expected\}"/.test(handoff.run)) {
+    errors.push(`${path}: the publish job must check the release handoff marker before attesting`);
+  }
+
+  const programs = LAYOUT_VERIFIERS.map(([jobId, name]) => {
+    const verifier = step(jobId, name);
+    if (!verifier) errors.push(`${path}: ${jobId} is missing the image layout check: ${name}`);
+    return inlineProgram(verifier?.raw ?? "");
+  });
+  if (!programs[0] || programs.some((program) => program !== programs[0])) {
+    errors.push(`${path}: every image layout check must run the same program`);
+  }
+  const imageUpload = step("build", "Hand off the unpublished image");
+  const imageDownload = step("publish-image", "Download the unpublished image");
+  if (
+    imageUpload?.with.name !== "${{ needs.identity.outputs.artifact-name }}-image"
+    || imageDownload?.with.name !== imageUpload?.with.name
+    || imageUpload?.with.path !== "${{ runner.temp }}/image-layout"
+    || imageDownload?.with.path !== imageUpload?.with.path
+  ) {
+    errors.push(`${path}: the publish-image job must download the image layout the build job handed off`);
+  }
+  const published = step("publish-image", "Publish and verify versioned image");
+  if (
+    published?.id !== "image"
+    || !published.raw.includes("SOURCE: ${{ steps.layout.outputs.source }}")
+    || !published.raw.includes("BUILD_DIGEST: ${{ steps.layout.outputs.build-digest }}")
+    || !published.raw.includes("if digest != build_digest:")
+    || step("publish-image", "Verify image layout")?.id !== "layout"
+  ) {
+    errors.push(`${path}: the publish-image job must push exactly the verified image layout`);
+  }
+  return errors;
+}
+
+// Steps that run code the caller or its dependencies control, or restore state such code wrote.
+const UNTRUSTED_EXECUTION = [
+  /^actions\/checkout@/,
+  /^jdx\/mise-action@/,
+  /^docker\/build-push-action@/,
+  /^actions\/cache@/,
+  /^reproducible-containers\/buildkit-cache-dance@/,
+];
+
+function grantedWrites(permissions) {
+  if (permissions === "write-all") return ["write-all"];
+  if (permissions === null || typeof permissions !== "object") return [];
+  return Object.entries(permissions).filter(([, access]) => access === "write").map(([scope]) => scope).sort();
+}
+
+// A caller command runs every dependency the caller installs, so the job that runs it must hold no
+// write scope (no attestations, id-token, or packages write), and a job that holds one must run no
+// caller or dependency code and must not trust an output that such a job computed.
+export function privilegeIssues(path, content, { requireJobPermissions = false } = {}) {
+  const issues = [];
+  const definition = parseWorkflowDefinition(content);
+  const runsCallerCode = (job) => job.steps.some((step) => /\binputs\.[a-z0-9-]+-command\b/.test(step.run ?? ""));
+  const callerJobs = new Set(definition.jobs.filter(runsCallerCode).map((job) => job.id));
+  if (requireJobPermissions) {
+    const top = definition.permissions;
+    if (top === null || typeof top !== "object" || Object.keys(top).length > 0) {
+      issues.push(`${path}: the workflow must default to permissions: {} so every job states its own`);
+    }
+  }
+  for (const job of definition.jobs) {
+    if (requireJobPermissions && job.permissions === null) issues.push(`${path}: job ${job.id} must declare its own permissions`);
+    const effective = job.permissions ?? definition.permissions;
+    const writes = grantedWrites(effective);
+    if (callerJobs.has(job.id)) {
+      if (effective === null) {
+        issues.push(`${path}: job ${job.id} runs caller commands and must declare read-only permissions`);
+      } else if (writes.length > 0) {
+        issues.push(`${path}: job ${job.id} runs caller commands, so it must not hold write access: ${writes.join(", ")}`);
+      }
+      continue;
+    }
+    if (writes.length === 0) continue;
+    for (const step of job.steps) {
+      if (UNTRUSTED_EXECUTION.some((pattern) => pattern.test(step.uses))) {
+        issues.push(`${path}: job ${job.id} holds write access, so it must not run ${step.uses.split("@")[0]}: ${step.name}`);
+      }
+    }
+    for (const [, source] of job.raw.matchAll(/\bneeds\.([A-Za-z0-9_-]+)\.outputs\./g)) {
+      if (callerJobs.has(source)) {
+        issues.push(`${path}: job ${job.id} holds write access, so it must not trust outputs of ${source}, which runs caller commands`);
+      }
+    }
+  }
+  return [...new Set(issues)];
+}
+
+// A checkout that persists the job token leaves it in .git/config for every later step to read.
+export function checkoutCredentialIssues(path, content) {
+  const issues = [];
+  const steps = parseWorkflowDefinition(content).jobs.flatMap((job) => job.steps);
+  const checkouts = steps.filter((step) => step.uses.startsWith("actions/checkout@"));
+  for (const step of checkouts) {
+    if (step.with["persist-credentials"] !== false) {
+      issues.push(`${path}: ${step.name} must set persist-credentials: false`);
+    }
+  }
+  const declared = [...content.matchAll(/^\s+(?:-\s+)?uses:\s+actions\/checkout@/gm)].length;
+  if (declared !== checkouts.length) issues.push(`${path}: every actions/checkout step must be a named step`);
+  return issues;
 }
 
 export function detectEcosystems(root, files, workflowText) {
@@ -1080,6 +1279,7 @@ function checkAutomationPolicy(errors, files) {
     }
     if (workflowPaths.includes(path)) {
       errors.push(...validateWorkflowSource(content).map((issue) => `${relative(ROOT, path)}: ${issue}`));
+      errors.push(...checkoutCredentialIssues(relative(ROOT, path), content));
     }
     if (!/reusable-[^/]+\.ya?ml$/.test(path)) errors.push(...failureSwallowingIssues(relative(ROOT, path), content));
   }

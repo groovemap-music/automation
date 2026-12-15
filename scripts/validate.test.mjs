@@ -19,6 +19,7 @@ import test from "node:test";
 
 import {
   allowlistSnapshotIssues,
+  checkoutCredentialIssues,
   detectEcosystems,
   extractLinks,
   failureSwallowingIssues,
@@ -26,7 +27,9 @@ import {
   gateStructureIssues,
   justfileTestCoverageIssues,
   matchesActionPattern,
+  privilegeIssues,
   readActionsAllowlist,
+  releaseHandoffIssues,
   selfCiIssues,
   validate,
   validateActionAllowlist,
@@ -191,6 +194,18 @@ function runWorkflowPythonStep(stepName, environment) {
   });
 }
 
+// Replace `from` inside one job of a workflow, so a mutation lands where the case says it does.
+function replaceInJob(workflow, jobId, from, to) {
+  const start = workflow.search(new RegExp(`^  ${jobId}:\\s*$`, "m"));
+  assert.ok(start >= 0, `job ${jobId} must exist`);
+  const rest = workflow.slice(start + 1);
+  const next = rest.search(/^  [A-Za-z0-9_-]+:\s*$/m);
+  const end = next < 0 ? workflow.length : start + 1 + next;
+  const block = workflow.slice(start, end);
+  assert.ok(block.includes(from), `${jobId} must contain ${from}`);
+  return workflow.slice(0, start) + block.replace(from, to) + workflow.slice(end);
+}
+
 function runReleaseIdentityRuntime({ artifactVariant = "", platforms = "linux/amd64", publishImage = "true" } = {}) {
   const jobs = parseWorkflowDefinition(REUSABLE_RELEASE).jobs;
   const step = jobs
@@ -230,9 +245,7 @@ function runReleaseIdentityRuntime({ artifactVariant = "", platforms = "linux/am
 }
 
 function runBuildkitCacheRuntime(mapping, { imageName = "fixture-container-worker", runner = "ubuntu-24.04" } = {}) {
-  const match = REUSABLE_RELEASE.match(/          python3 - <<'PY'\n([\s\S]*?)\n          PY/);
-  assert.ok(match, "BuildKit cache-mount resolver must be present");
-  const script = match[1].split("\n").map((line) => line.slice(10)).join("\n");
+  const script = inlinePythonForStep("Resolve BuildKit cache mounts", REUSABLE_RELEASE);
   const directory = mkdtempSync(resolve(tmpdir(), "groovemap-buildkit-cache-"));
   const output = resolve(directory, "github-output");
   try {
@@ -1631,7 +1644,7 @@ test("rejects repository, artifact, and image identity drift", () => {
     ],
     [
       REUSABLE_RELEASE.replace(
-        "\n          name: ${{ steps.identity.outputs.artifact-name }}\n",
+        "\n          name: ${{ needs.identity.outputs.artifact-name }}\n",
         "\n          name: synthetic-artifact\n",
       ),
       "artifact identity",
@@ -1644,20 +1657,16 @@ test("rejects repository, artifact, and image identity drift", () => {
       "artifact variant naming",
     ],
     [
-      REUSABLE_RELEASE.replace("/${{ steps.identity.outputs.image-name }}\n", "/synthetic-image\n"),
-      "image identity",
-    ],
-    [
       REUSABLE_RELEASE.replace(
         "      image-name: ${{ steps.identity.outputs.image-name }}\n",
         "      image-name: synthetic-image\n",
       ),
       "validated image-name job output",
     ],
-    [
-      REUSABLE_RELEASE.replace("/${{ needs.release.outputs.image-name }}\n", "/synthetic-image\n"),
-      "validated image identity in the image job",
-    ],
+    ...["build", "publish-image", "image", "image-index"].map((id) => [
+      replaceInJob(REUSABLE_RELEASE, id, "/${{ needs.identity.outputs.image-name }}\n", "/synthetic-image\n"),
+      `validated image identity in the ${id} job`,
+    ]),
   ];
   for (const [source, expected] of sourceCases) {
     assert.ok(renderReleaseContract(source, scenario).issues.some((issue) => issue.includes(expected)), expected);
@@ -1696,7 +1705,22 @@ test("rejects missing legal, SBOM, and provenance release evidence", () => {
     [REUSABLE_RELEASE.replaceAll("SBOM_PATH", "REMOVED_SBOM"), "sbom"],
     [REUSABLE_RELEASE.replace("Attest release artifacts", "Omit release attestation"), "artifact-provenance"],
     [REUSABLE_RELEASE.replace("provenance: mode=max", "provenance: false"), "image-sbom-provenance"],
-    [REUSABLE_RELEASE.replace("Attest published image", "Omit image attestation"), "image-registry-attestation"],
+    [
+      REUSABLE_RELEASE.replace(
+        "outputs: type=oci,dest=${{ runner.temp }}/image-layout,tar=false\n          labels",
+        "push: true\n          labels",
+      ),
+      "image-sbom-provenance",
+    ],
+    [REUSABLE_RELEASE.replace("Attest published image\n", "Omit image attestation\n"), "image-registry-attestation"],
+    [
+      replaceInJob(REUSABLE_RELEASE, "publish", "sha256sum --check", "sha256sum --quiet"),
+      "checksums",
+    ],
+    [
+      replaceInJob(REUSABLE_RELEASE, "build", "            ${{ inputs.sbom-path }}\n", ""),
+      "sbom",
+    ],
   ];
   for (const [source, evidence] of cases) {
     assert.ok(renderReleaseContract(source, scenario).issues.includes(`missing release evidence: ${evidence}`), evidence);
@@ -1723,7 +1747,7 @@ test("an unconfigured buildkit-cache-mounts leaves the release image build uncha
   assert.equal(rendered.buildkitCacheKeyPrefix, "");
   for (const name of BUILDKIT_CACHE_STEP_NAMES) assert.ok(!rendered.steps.includes(name), name);
   assert.ok(rendered.steps.includes("Set up Docker Buildx"));
-  assert.ok(rendered.steps.includes("Build and publish versioned image"));
+  assert.ok(rendered.steps.includes("Build versioned image as an OCI layout"));
   assert.ok(rendered.steps.includes("Attest published image"));
 });
 
@@ -1744,7 +1768,7 @@ test("configured buildkit-cache-mounts inject and extract every named cache moun
     "buildkit-mounts-cargo-registry-sccache-cache-fixture-container-worker-ubuntu-24-04",
   );
   for (const name of BUILDKIT_CACHE_STEP_NAMES) assert.ok(rendered.steps.includes(name), name);
-  const buildIndex = rendered.steps.indexOf("Build and publish versioned image");
+  const buildIndex = rendered.steps.indexOf("Build versioned image as an OCI layout");
   for (const name of BUILDKIT_CACHE_STEP_NAMES) assert.ok(rendered.steps.indexOf(name) < buildIndex, name);
   assert.ok(rendered.steps.indexOf("Set up Docker Buildx") < rendered.steps.indexOf(BUILDKIT_CACHE_STEP_NAMES[0]));
 
@@ -1805,7 +1829,7 @@ test("rejects a release that drops or ungates its BuildKit cache-mount wiring", 
         "if: inputs.publish-image && inputs.platforms == 'linux/amd64' && inputs.buildkit-cache-mounts != ''",
         "if: inputs.publish-image && inputs.platforms == 'linux/amd64'",
       ),
-      "must be gated on publish-image and a nonempty mapping (release job)",
+      "must be gated on publish-image and a nonempty mapping (build job)",
     ],
     [
       REUSABLE_RELEASE.replaceAll("        if: inputs.buildkit-cache-mounts != ''\n", ""),
@@ -2148,10 +2172,17 @@ const IMAGE_LABELS = {
   "org.opencontainers.image.title": "fixture-container",
 };
 
-function runReleaseImageRuntime(stepName, environment, { inspect, planned, indexDigest = `sha256:${"9".repeat(64)}`, digests, metadata, configs } = {}) {
+// A one-image OCI layout index.json, as BuildKit's `type=oci,tar=false` exporter writes it.
+function layoutIndex(digest) {
+  return { schemaVersion: 2, mediaType: OCI_INDEX, manifests: [{ mediaType: OCI_INDEX, digest, size: 856 }] };
+}
+
+// `layouts` maps a directory name under {layouts} to the index.json written there (a string is written
+// verbatim, `null` writes no index.json). Environment values may name that root as {layouts}.
+function runReleaseImageRuntime(stepName, environment, { inspect, planned, indexDigest = `sha256:${"9".repeat(64)}`, layouts, metadata, configs } = {}) {
   const directory = mkdtempSync(resolve(tmpdir(), "groovemap-release-image-"));
   const bin = resolve(directory, "bin");
-  const digestDirectory = resolve(directory, "image-digests");
+  const layoutRoot = resolve(directory, "image-layouts");
   mkdirSync(bin);
   const files = {
     log: resolve(directory, "docker.log"),
@@ -2190,18 +2221,23 @@ function runReleaseImageRuntime(stepName, environment, { inspect, planned, index
     ].join("\n"),
     { mode: 0o755 },
   );
-  if (digests) {
-    mkdirSync(digestDirectory);
-    for (const [slug, digest] of Object.entries(digests)) writeFileSync(resolve(digestDirectory, slug), `${digest}\n`);
+  if (layouts) {
+    mkdirSync(layoutRoot);
+    for (const [name, index] of Object.entries(layouts)) {
+      mkdirSync(resolve(layoutRoot, name));
+      if (index !== null) {
+        writeFileSync(resolve(layoutRoot, name, "index.json"), typeof index === "string" ? index : JSON.stringify(index));
+      }
+    }
   }
+  const expand = (value) => (typeof value === "string" ? value.replaceAll("{layouts}", layoutRoot) : value);
   try {
     const result = spawnSync("python3", ["-c", inlinePythonForStep(stepName, REUSABLE_RELEASE)], {
       encoding: "utf8",
       env: {
         ...process.env,
-        ...environment,
+        ...Object.fromEntries(Object.entries(environment).map(([key, value]) => [key, expand(value)])),
         PATH: `${bin}:${process.env.PATH}`,
-        DIGEST_DIRECTORY: digestDirectory,
         FAKE_DOCKER_LOG: files.log,
         FAKE_DOCKER_INSPECT: files.inspect,
         FAKE_DOCKER_PLANNED: files.planned,
@@ -2212,6 +2248,7 @@ function runReleaseImageRuntime(stepName, environment, { inspect, planned, index
     });
     return {
       ...result,
+      layoutRoot,
       output: existsSync(files.output) ? readFileSync(files.output, "utf8") : "",
       calls: existsSync(files.log) ? readFileSync(files.log, "utf8").trim().split("\n") : [],
     };
@@ -2220,20 +2257,39 @@ function runReleaseImageRuntime(stepName, environment, { inspect, planned, index
   }
 }
 
-test("the default platforms value keeps the single-job amd64 image publication unchanged", () => {
+test("the default platforms value builds the amd64 image unprivileged and publishes it from a separate job", () => {
   const scenario = fixture("container-release.json");
   const rendered = renderReleaseContract(REUSABLE_RELEASE, scenario);
   assert.deepEqual(rendered.issues, []);
   assert.equal(rendered.inputs.platforms, "linux/amd64");
   assert.equal(rendered.inputs["arm64-runner"], "ubuntu-24.04-arm");
-  assert.deepEqual(rendered.jobs.map((job) => job.id), ["release"]);
+  assert.deepEqual(rendered.jobs.map((job) => job.id), ["identity", "build", "publish", "publish-image"]);
   assert.deepEqual(rendered.imagePlatforms, [{ platform: "linux/amd64", slug: "linux-amd64", runner: "ubuntu-24.04" }]);
-  assert.deepEqual(rendered.steps.slice(-6), [
-    "Log in to GHCR",
+  const [, build, publish, publishImage] = rendered.jobs;
+  assert.deepEqual(build.steps.slice(-6), [
     "Generate version-only image metadata",
     "Set up Docker Buildx",
     "Read reproducible build metadata",
-    "Build and publish versioned image",
+    "Build versioned image as an OCI layout",
+    "Verify image layout",
+    "Hand off the unpublished image",
+  ]);
+  assert.ok(!build.steps.includes("Log in to GHCR"));
+  assert.deepEqual(publish.steps, [
+    "Download unattested release files",
+    "Verify the release handoff",
+    "Verify checksums, notices, SBOM, and artifact set",
+    "Attest release artifacts",
+    "Retain repository-named release artifact",
+  ]);
+  assert.equal(publishImage.needs, "[identity, publish]");
+  assert.deepEqual(publishImage.steps, [
+    "Download the unpublished image",
+    "Set up Docker Buildx",
+    "Verify image layout",
+    "Log in to GHCR",
+    "Generate version-only image metadata",
+    "Publish and verify versioned image",
     "Attest published image",
   ]);
   const runtime = runReleaseIdentityRuntime();
@@ -2245,42 +2301,49 @@ test("the linux/arm64 option publishes one attested index from native per-platfo
   const scenario = fixture("container-release-arm64.json");
   const rendered = renderReleaseContract(REUSABLE_RELEASE, scenario);
   assert.deepEqual(rendered.issues, []);
-  assert.deepEqual(rendered.jobs.map((job) => job.id), ["release", "image", "image-index"]);
+  assert.deepEqual(rendered.jobs.map((job) => job.id), ["identity", "build", "publish", "image", "image-index"]);
   assert.deepEqual(rendered.imagePlatforms, [
     { platform: "linux/amd64", slug: "linux-amd64", runner: "ubuntu-24.04" },
     { platform: "linux/arm64", slug: "linux-arm64", runner: "ubuntu-24.04-arm" },
   ]);
-  const [release, image, index] = rendered.jobs;
-  assert.equal(release.steps.at(-1), "Retain repository-named release artifact");
-  for (const name of ["Build and publish versioned image", "Attest published image", "Log in to GHCR"]) {
-    assert.ok(!release.steps.includes(name), name);
+  const jobs = Object.fromEntries(rendered.jobs.map((job) => [job.id, job]));
+  const { build, image, "image-index": index } = jobs;
+  assert.equal(build.steps.at(-1), "Hand off unattested release files");
+  for (const name of ["Build versioned image as an OCI layout", "Hand off the unpublished image", "Log in to GHCR"]) {
+    assert.ok(!build.steps.includes(name), name);
   }
-  assert.equal(image.needs, "release");
+  assert.equal(image.needs, "[identity, build]");
   assert.equal(image.steps[0], "Verify native image runner");
   for (const name of BUILDKIT_CACHE_STEP_NAMES) assert.ok(image.steps.includes(name), name);
   assert.ok(!image.steps.includes("Prepare Docker build context"));
+  assert.ok(!image.steps.includes("Log in to GHCR"));
   const prepared = renderReleaseContract(REUSABLE_RELEASE, {
     ...scenario,
     inputs: { ...scenario.inputs, "prepare-image-command": "just prepare-runtime-wheel" },
   });
-  assert.ok(prepared.jobs[1].steps.includes("Prepare Docker build context"));
-  assert.ok(!prepared.jobs[0].steps.includes("Prepare Docker build context"));
+  const preparedJobs = Object.fromEntries(prepared.jobs.map((job) => [job.id, job]));
+  assert.ok(preparedJobs.image.steps.includes("Prepare Docker build context"));
+  assert.ok(!preparedJobs.build.steps.includes("Prepare Docker build context"));
   const order = [
     "Install locked dependencies",
     "Inject BuildKit cache mounts",
-    "Build and push platform image by digest",
-    "Resolve platform manifest digest",
-    "Attest platform image",
-    "Retain platform build digest",
+    "Build platform image as an OCI layout",
+    "Verify image layout",
+    "Hand off the unpublished platform image",
   ];
   assert.deepEqual(order.map((name) => image.steps.indexOf(name)).sort((a, b) => a - b), order.map((name) => image.steps.indexOf(name)));
-  assert.equal(index.needs, "[release, image]");
+  assert.equal(index.needs, "[identity, publish, image]");
   assert.deepEqual(index.steps, [
-    "Download platform build digests",
+    "Download the unpublished linux/amd64 image",
+    "Download the unpublished linux/arm64 image",
+    "Set up Docker Buildx",
+    "Verify linux/amd64 image layout",
+    "Verify linux/arm64 image layout",
     "Log in to GHCR",
     "Generate version-only image metadata",
-    "Set up Docker Buildx",
     "Create and verify multi-platform image index",
+    "Attest linux/amd64 image manifest",
+    "Attest linux/arm64 image manifest",
     "Attest published image index",
   ]);
   assert.deepEqual(rendered.evidence, [
@@ -2328,7 +2391,7 @@ test("platforms accepts only the two supported sets and requires image publicati
     inputs: { ...scenario.inputs, "publish-image": false, "image-variant": "", platforms: "linux/amd64,linux/arm64" },
   });
   assert.ok(withoutImage.issues.includes("a multi-platform platforms value requires publish-image"));
-  assert.deepEqual(withoutImage.jobs.map((job) => job.id), ["release"]);
+  assert.deepEqual(withoutImage.jobs.map((job) => job.id), ["identity", "build", "publish"]);
   const runtime = runReleaseIdentityRuntime({ platforms: "linux/amd64,linux/arm64", publishImage: "false" });
   assert.notEqual(runtime.status, 0);
   assert.match(runtime.stdout, /multi-platform platforms value requires publish-image/);
@@ -2339,7 +2402,14 @@ test("platforms accepts only the two supported sets and requires image publicati
 test("rejects a multi-platform release that drops native builds, provenance, or index verification", () => {
   const scenario = fixture("container-release-arm64.json");
   const cases = [
-    [REUSABLE_RELEASE.replace("- name: Attest platform image", "- name: Omit platform attestation"), "platform-registry-attestation"],
+    [REUSABLE_RELEASE.replace("- name: Attest linux/arm64 image manifest", "- name: Omit platform attestation"), "platform-registry-attestation"],
+    [
+      REUSABLE_RELEASE.replace(
+        "subject-digest: ${{ steps.index.outputs.linux-amd64-digest }}",
+        "subject-digest: ${{ steps.index.outputs.digest }}",
+      ),
+      "platform-registry-attestation",
+    ],
     [REUSABLE_RELEASE.replace("- name: Attest published image index", "- name: Omit index attestation"), "image-registry-attestation"],
     [
       REUSABLE_RELEASE.replace("linux/arm64) expected_architecture=ARM64", "linux/arm64) expected_architecture=X64"),
@@ -2347,16 +2417,12 @@ test("rejects a multi-platform release that drops native builds, provenance, or 
     ],
     [REUSABLE_RELEASE.replace('command + ["--dry-run", *sources]', "command + sources"), "multi-platform-index"],
     [
-      REUSABLE_RELEASE.replace('verify(json.loads(published), platforms, "published")', "pass"),
+      REUSABLE_RELEASE.replace('published_images = verify(json.loads(published), platforms, "published")', "published_images = planned_images"),
       "multi-platform-index",
     ],
+    [REUSABLE_RELEASE.replace("if published_images != planned_images:", "if False:"), "multi-platform-index"],
+    [replaceInJob(REUSABLE_RELEASE, "image", "provenance: mode=max", "provenance: false"), "image-sbom-provenance"],
   ];
-  const platformBuild = REUSABLE_RELEASE.indexOf("- name: Build and push platform image by digest");
-  cases.push([
-    REUSABLE_RELEASE.slice(0, platformBuild)
-      + REUSABLE_RELEASE.slice(platformBuild).replace("provenance: mode=max", "provenance: false"),
-    "image-sbom-provenance",
-  ]);
   for (const [source, evidence] of cases) {
     assert.notEqual(source, REUSABLE_RELEASE, evidence);
     assert.ok(renderReleaseContract(source, scenario).issues.includes(`missing release evidence: ${evidence}`), evidence);
@@ -2370,11 +2436,22 @@ test("rejects a multi-platform release that drops native builds, provenance, or 
     "a multi-platform release must not also publish the single-platform image",
   ));
   assert.ok(workflowContractIssues(".github/workflows/reusable-release.yml", doublePublish).some(
-    (issue) => issue.includes("release image steps must be gated"),
+    (issue) => issue.includes("build image steps must be gated"),
+  ));
+  const publishLeak = REUSABLE_RELEASE.replace(
+    "    needs: [identity, publish]\n    if: inputs.publish-image && inputs.platforms == 'linux/amd64'\n",
+    "    needs: [identity, publish]\n    if: inputs.publish-image\n",
+  );
+  assert.notEqual(publishLeak, REUSABLE_RELEASE);
+  assert.ok(renderReleaseContract(publishLeak, scenario).issues.includes(
+    "a multi-platform release must not also publish the single-platform image",
+  ));
+  assert.ok(workflowContractIssues(".github/workflows/reusable-release.yml", publishLeak).some(
+    (issue) => issue.includes("publish-image must run with exactly"),
   ));
   const singleLeak = REUSABLE_RELEASE.replace(
-    "  image-index:\n    name: Multi-platform image index\n    needs: [release, image]\n    if: inputs.publish-image && inputs.platforms != 'linux/amd64'\n",
-    "  image-index:\n    name: Multi-platform image index\n    needs: [release, image]\n    if: inputs.publish-image\n",
+    "  image-index:\n    name: Multi-platform image index\n    needs: [identity, publish, image]\n    if: inputs.publish-image && inputs.platforms != 'linux/amd64'\n",
+    "  image-index:\n    name: Multi-platform image index\n    needs: [identity, publish, image]\n    if: inputs.publish-image\n",
   );
   assert.notEqual(singleLeak, REUSABLE_RELEASE);
   assert.ok(renderReleaseContract(singleLeak, fixture("container-release.json")).issues.includes(
@@ -2402,7 +2479,10 @@ test("rejects emulated, unmatrixed, or drifting multi-platform image wiring", ()
       ),
       "inputs.arm64-runner || inputs.runner }}",
     ],
-    [REUSABLE_RELEASE.replace("merge-multiple: true", "merge-multiple: false"), "merge-multiple: true"],
+    [
+      REUSABLE_RELEASE.replace("path: ${{ runner.temp }}/image-layouts/linux-arm64\n", "path: ${{ runner.temp }}/image-layouts\n"),
+      "path: ${{ runner.temp }}/image-layouts/linux-arm64",
+    ],
     [
       REUSABLE_RELEASE.replace(
         'runner_slug = re.sub(r"[^a-z0-9]+", "-", os.environ["BUILDKIT_CACHE_RUNNER"].lower()).strip("-")\n          key_prefix',
@@ -2420,32 +2500,67 @@ test("rejects emulated, unmatrixed, or drifting multi-platform image wiring", ()
   }
 });
 
-test("the platform digest resolver selects the attested platform manifest and fails closed", () => {
-  const environment = {
-    IMAGE: "ghcr.io/groovemap-music/fixture-container",
-    BUILD_DIGEST: `sha256:${"7".repeat(64)}`,
-    PLATFORM: "linux/arm64",
-  };
+test("the image layout check selects the attested image manifest from the handed-off layout and fails closed", () => {
+  const build = `sha256:${"7".repeat(64)}`;
+  const environment = { LAYOUT_DIRECTORY: "{layouts}/linux-arm64", PLATFORM: "linux/arm64" };
   const arm64 = syntheticImageIndex(["linux/arm64"]);
-  const resolved = runReleaseImageRuntime("Resolve platform manifest digest", environment, { inspect: arm64 });
+  const layouts = { "linux-arm64": layoutIndex(build) };
+  const resolved = runReleaseImageRuntime("Verify image layout", environment, { inspect: arm64, layouts });
   assert.equal(resolved.status, 0, resolved.stdout + resolved.stderr);
-  assert.match(resolved.output, new RegExp(`^digest=sha256:${"1".repeat(64)}$`, "m"));
-  assert.deepEqual(resolved.calls, [
-    `buildx imagetools inspect --raw ghcr.io/groovemap-music/fixture-container@sha256:${"7".repeat(64)}`,
-  ]);
+  const source = `oci-layout://${resolved.layoutRoot}/linux-arm64@${build}`;
+  assert.equal(resolved.output, `build-digest=${build}\ndigest=sha256:${"1".repeat(64)}\nsource=${source}\n`);
+  assert.deepEqual(resolved.calls, [`buildx imagetools inspect --raw ${source}`]);
+
+  // The single-platform build names no platform and accepts its one image manifest.
+  const single = runReleaseImageRuntime("Verify image layout", { ...environment, PLATFORM: "" }, { inspect: arm64, layouts });
+  assert.equal(single.status, 0, single.stdout + single.stderr);
+  assert.match(single.output, new RegExp(`^digest=sha256:${"1".repeat(64)}$`, "m"));
 
   const failures = [
-    [{ ...environment, BUILD_DIGEST: "" }, arm64, "immutable sha256 digest"],
-    [{ ...environment, PLATFORM: "linux/amd64" }, arm64, "exactly one linux/amd64 image manifest"],
-    [environment, syntheticImageIndex(["linux/arm64"], { attested: [] }), "no BuildKit provenance attestation"],
-    [environment, syntheticImageIndex(MULTI_PLATFORM), "exactly one linux/arm64 image manifest"],
-    [environment, { schemaVersion: 2, mediaType: OCI_MANIFEST }, "index carrying its BuildKit provenance"],
+    [environment, { "linux-arm64": null }, arm64, "has no readable index.json", 0],
+    [environment, { "linux-arm64": "not json" }, arm64, "has no readable index.json", 0],
+    [environment, { "linux-arm64": { ...layoutIndex(build), manifests: [...layoutIndex(build).manifests, ...layoutIndex(build).manifests] } }, arm64, "must hold exactly one image", 0],
+    [environment, { "linux-arm64": layoutIndex("sha256:latest") }, arm64, "does not name an immutable sha256 digest", 0],
+    [{ ...environment, PLATFORM: "linux/amd64" }, layouts, arm64, "exactly one linux/amd64 image manifest", 1],
+    [environment, layouts, syntheticImageIndex(["linux/arm64"], { attested: [] }), "no BuildKit provenance attestation", 1],
+    [environment, layouts, syntheticImageIndex(MULTI_PLATFORM), "exactly one linux/arm64 image manifest", 1],
+    [{ ...environment, PLATFORM: "" }, layouts, syntheticImageIndex(MULTI_PLATFORM), "exactly one image manifest", 1],
+    [environment, layouts, { schemaVersion: 2, mediaType: OCI_MANIFEST }, "index carrying its BuildKit provenance", 1],
   ];
-  for (const [env, inspect, expected] of failures) {
-    const runtime = runReleaseImageRuntime("Resolve platform manifest digest", env, { inspect });
+  for (const [env, layoutFiles, inspect, expected, calls] of failures) {
+    const runtime = runReleaseImageRuntime("Verify image layout", env, { inspect, layouts: layoutFiles });
     assert.notEqual(runtime.status, 0, expected);
     assert.match(runtime.stdout, new RegExp(expected), expected);
     assert.equal(runtime.output, "", expected);
+    assert.equal(runtime.calls.length, calls, expected);
+  }
+});
+
+test("the image publisher pushes exactly the verified layout under the version tag", () => {
+  const image = "ghcr.io/groovemap-music/fixture-container-worker";
+  const build = `sha256:${"7".repeat(64)}`;
+  const source = `oci-layout:///runner/temp/image-layout@${build}`;
+  const environment = { IMAGE: image, IMAGE_TAGS: `${image}:v1.2.3\n`, SOURCE: source, BUILD_DIGEST: build };
+  const published = runReleaseImageRuntime("Publish and verify versioned image", environment, { indexDigest: build });
+  assert.equal(published.status, 0, published.stdout + published.stderr);
+  assert.equal(published.output, `digest=${build}\n`);
+  assert.equal(published.calls.length, 1);
+  assert.match(published.calls[0], new RegExp(`^buildx imagetools create --tag ${image}:v1\\.2\\.3 --metadata-file \\S+ ${source.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}$`));
+
+  const failures = [
+    [environment, { indexDigest: `sha256:${"8".repeat(64)}` }, "differs from the image the build job verified", 1],
+    [environment, { metadata: { "image.name": image } }, "differs from the image the build job verified", 1],
+    [{ ...environment, BUILD_DIGEST: "" }, {}, "did not report an immutable sha256 digest", 0],
+    [{ ...environment, SOURCE: `oci-layout:///runner/temp/image-layout@sha256:${"8".repeat(64)}` }, {}, "did not report an immutable sha256 digest", 0],
+    [{ ...environment, IMAGE_TAGS: `${image}:latest-other\nghcr.io/other/image:v1.2.3` }, {}, "tagged only with its version tag", 0],
+    [{ ...environment, IMAGE_TAGS: "" }, {}, "tagged only with its version tag", 0],
+  ];
+  for (const [env, options, expected, calls] of failures) {
+    const runtime = runReleaseImageRuntime("Publish and verify versioned image", env, { indexDigest: build, ...options });
+    assert.notEqual(runtime.status, 0, expected);
+    assert.match(runtime.stdout, new RegExp(expected), expected);
+    assert.equal(runtime.output, "", expected);
+    assert.equal(runtime.calls.length, calls, expected);
   }
 });
 
@@ -2460,18 +2575,26 @@ test("the index publisher verifies the planned and published index before attest
     IMAGE_SOURCE: "https://github.com/groovemap-music/fixture-container",
     IMAGE_REVISION: "0123456789abcdef0123456789abcdef01234567",
     IMAGE_VERSION: "v1.2.3",
+    LAYOUT_DIRECTORY: "{layouts}",
   };
-  const digests = { "linux-amd64": amd64Build, "linux-arm64": arm64Build };
+  const layouts = { "linux-amd64": layoutIndex(amd64Build), "linux-arm64": layoutIndex(arm64Build) };
   const configs = { [amd64Build]: imageConfig(IMAGE_LABELS), [arm64Build]: imageConfig(IMAGE_LABELS) };
   const complete = syntheticImageIndex(MULTI_PLATFORM);
   const published = runReleaseImageRuntime("Create and verify multi-platform image index", environment, {
     inspect: complete,
     planned: complete,
-    digests,
+    layouts,
     configs,
   });
   assert.equal(published.status, 0, published.stdout + published.stderr);
-  assert.match(published.output, new RegExp(`^digest=sha256:${"9".repeat(64)}$`, "m"));
+  assert.equal(published.output, [
+    `digest=sha256:${"9".repeat(64)}`,
+    `linux-amd64-digest=sha256:${"1".repeat(64)}`,
+    `linux-arm64-digest=sha256:${"2".repeat(64)}`,
+    "",
+  ].join("\n"));
+  const amd64Source = `oci-layout://${published.layoutRoot}/linux-amd64@${amd64Build}`;
+  const arm64Source = `oci-layout://${published.layoutRoot}/linux-arm64@${arm64Build}`;
   const annotations = [
     "--annotation index:org.opencontainers.image.description=Fixture container image description.",
     "--annotation index:org.opencontainers.image.source=https://github.com/groovemap-music/fixture-container",
@@ -2480,24 +2603,28 @@ test("the index publisher verifies the planned and published index before attest
     "--annotation index:org.opencontainers.image.licenses=Apache-2.0",
   ].join(" ");
   const create = `buildx imagetools create ${annotations} --tag ${image}:v1.2.3`;
-  const sources = `${image}@${amd64Build} ${image}@${arm64Build}`;
+  const sources = `${amd64Source} ${arm64Source}`;
   assert.equal(published.calls.length, 5);
-  assert.equal(published.calls[0], `buildx imagetools inspect --format {{json .Image}} ${image}@${amd64Build}`);
-  assert.equal(published.calls[1], `buildx imagetools inspect --format {{json .Image}} ${image}@${arm64Build}`);
+  assert.equal(published.calls[0], `buildx imagetools inspect --format {{json .Image}} ${amd64Source}`);
+  assert.equal(published.calls[1], `buildx imagetools inspect --format {{json .Image}} ${arm64Source}`);
   assert.equal(published.calls[2], `${create} --dry-run ${sources}`);
   assert.match(published.calls[3], new RegExp(`^${create.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")} --metadata-file \\S+ ${sources.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}$`));
   assert.equal(published.calls[4], `buildx imagetools inspect --raw ${image}@sha256:${"9".repeat(64)}`);
 
   const amd64Only = syntheticImageIndex(["linux/amd64"]);
   const unattested = syntheticImageIndex(MULTI_PLATFORM, { attested: ["linux/amd64"] });
+  // The same platforms and attestations, but a different arm64 image than the one that was planned.
+  const swapped = JSON.parse(JSON.stringify(complete).replaceAll("2".repeat(64), "3".repeat(64)));
   const failures = [
-    [environment, { planned: amd64Only, inspect: complete, digests }, "planned index must contain exactly", 3],
-    [environment, { planned: unattested, inspect: complete, digests }, "no BuildKit provenance attestation for linux/arm64", 3],
-    [environment, { planned: complete, inspect: amd64Only, digests }, "published index must contain exactly", 5],
-    [environment, { planned: complete, inspect: complete, digests, indexDigest: "" }, "immutable sha256 digest", 4],
-    [environment, { planned: complete, inspect: complete, digests: { "linux-amd64": amd64Build } }, "expected platform build digests", 0],
-    [environment, { planned: complete, inspect: complete, digests: { ...digests, "linux-arm64": "latest" } }, "linux/arm64 build digest", 0],
-    [{ ...environment, IMAGE_TAGS: `${image}:latest-other\nghcr.io/other/image:v1.2.3` }, { planned: complete, inspect: complete, digests }, "only with the image's version tag", 0],
+    [environment, { planned: amd64Only, inspect: complete, layouts }, "planned index must contain exactly", 3],
+    [environment, { planned: unattested, inspect: complete, layouts }, "no BuildKit provenance attestation for linux/arm64", 3],
+    [environment, { planned: complete, inspect: amd64Only, layouts }, "published index must contain exactly", 5],
+    [environment, { planned: complete, inspect: swapped, layouts }, "references different platform images than the planned one", 5],
+    [environment, { planned: complete, inspect: complete, layouts, indexDigest: "" }, "immutable sha256 digest", 4],
+    [environment, { planned: complete, inspect: complete, layouts: { "linux-amd64": layouts["linux-amd64"] } }, "expected platform image layouts", 0],
+    [environment, { planned: complete, inspect: complete, layouts: { ...layouts, "linux-arm64": layoutIndex("latest") } }, "linux/arm64 image layout does not name an immutable sha256 digest", 0],
+    [environment, { planned: complete, inspect: complete, layouts: { ...layouts, "linux-arm64": null } }, "linux/arm64 image layout does not name an immutable sha256 digest", 0],
+    [{ ...environment, IMAGE_TAGS: `${image}:latest-other\nghcr.io/other/image:v1.2.3` }, { planned: complete, inspect: complete, layouts }, "only with the image's version tag", 0],
   ];
   for (const [env, options, expected, calls] of failures) {
     const runtime = runReleaseImageRuntime("Create and verify multi-platform image index", env, { configs, ...options });
@@ -2519,14 +2646,15 @@ test("the index publisher annotates the index from the platform image labels and
     IMAGE_SOURCE: "https://github.com/groovemap-music/fixture-container",
     IMAGE_REVISION: "0123456789abcdef0123456789abcdef01234567",
     IMAGE_VERSION: "v1.2.3",
+    LAYOUT_DIRECTORY: "{layouts}",
   };
-  const digests = { "linux-amd64": amd64Build, "linux-arm64": arm64Build };
+  const layouts = { "linux-amd64": layoutIndex(amd64Build), "linux-arm64": layoutIndex(arm64Build) };
   const complete = syntheticImageIndex(MULTI_PLATFORM);
   const DESCRIPTION = "org.opencontainers.image.description";
   const run = (amd64, arm64) => runReleaseImageRuntime("Create and verify multi-platform image index", environment, {
     inspect: complete,
     planned: complete,
-    digests,
+    layouts,
     configs: { [amd64Build]: amd64, [arm64Build]: arm64 },
   });
   const without = (labels, key) => Object.fromEntries(Object.entries(labels).filter(([name]) => name !== key));
@@ -2575,13 +2703,14 @@ test("the index publisher reads the index digest from the buildx v0.39.1 metadat
     IMAGE_SOURCE: "https://github.com/groovemap-music/fixture-container",
     IMAGE_REVISION: "0123456789abcdef0123456789abcdef01234567",
     IMAGE_VERSION: "v1.2.3",
+    LAYOUT_DIRECTORY: "{layouts}",
   };
-  const digests = { "linux-amd64": amd64Build, "linux-arm64": arm64Build };
+  const layouts = { "linux-amd64": layoutIndex(amd64Build), "linux-arm64": layoutIndex(arm64Build) };
   const complete = syntheticImageIndex(MULTI_PLATFORM);
   const run = (options) => runReleaseImageRuntime("Create and verify multi-platform image index", environment, {
     inspect: complete,
     planned: complete,
-    digests,
+    layouts,
     configs: { [amd64Build]: imageConfig(IMAGE_LABELS), [arm64Build]: imageConfig(IMAGE_LABELS) },
     ...options,
   });
@@ -2589,14 +2718,14 @@ test("the index publisher reads the index digest from the buildx v0.39.1 metadat
   // The shape buildx v0.39.1 writes: the digest is only under containerimage.descriptor.
   const real = run({ metadata: buildxMetadata(image, indexDigest) });
   assert.equal(real.status, 0, real.stdout + real.stderr);
-  assert.equal(real.output, `digest=${indexDigest}\n`);
+  assert.match(real.output, new RegExp(`^digest=${indexDigest}$`, "m"));
   assert.equal(real.calls.length, 5);
   assert.equal(real.calls[4], `buildx imagetools inspect --raw ${image}@${indexDigest}`);
 
   // Older buildx releases report containerimage.digest, which is still accepted.
   const legacy = run({ metadata: { "containerimage.digest": indexDigest } });
   assert.equal(legacy.status, 0, legacy.stdout + legacy.stderr);
-  assert.equal(legacy.output, `digest=${indexDigest}\n`);
+  assert.match(legacy.output, new RegExp(`^digest=${indexDigest}$`, "m"));
 
   const failures = [
     [{ "image.name": image }, "did not report an immutable sha256 digest"],
@@ -2884,7 +3013,7 @@ test("both workflows' private-library guards exit non-zero on missing credential
   const releaseGuard = "Validate private-library inputs and fail closed";
   const runGuards = (environment) => [
     ["reusable-ci validate", runInterface({ ...PRIVATE_LIBRARY, ...environment })],
-    ...["release", "image"].map((job) => [
+    ...["build", "image"].map((job) => [
       `reusable-release ${job}`,
       runWorkflowStep(REUSABLE_RELEASE, job, releaseGuard, { ...PRIVATE_LIBRARY, ...environment }),
     ]),
@@ -2917,7 +3046,7 @@ const VALID_IDENTITY = {
   PLATFORMS: "linux/amd64",
 };
 const runIdentity = (environment, workflow = REUSABLE_RELEASE) =>
-  runWorkflowStep(workflow, "release", IDENTITY_STEP, { ...VALID_IDENTITY, ...environment });
+  runWorkflowStep(workflow, "identity", IDENTITY_STEP, { ...VALID_IDENTITY, ...environment });
 
 test("the release identity step exits non-zero for anything but a pushed version tag of this repository", () => {
   const accepted = runIdentity({});
@@ -2952,7 +3081,7 @@ test("the release identity step accepts semver tags including a prerelease", () 
 });
 
 test("the release refuses a tag whose commit is not on the default branch", () => {
-  const step = workflowStep(REUSABLE_RELEASE, "release", "Require the tagged commit to be on the default branch").run;
+  const step = workflowStep(REUSABLE_RELEASE, "build", "Require the tagged commit to be on the default branch").run;
   const directory = mkdtempSync(resolve(tmpdir(), "groovemap-release-ancestry-"));
   try {
     const git = (...args) => {
@@ -3012,12 +3141,16 @@ const VALID_CHECKSUM_ENVIRONMENT = {
   SBOM_PATH: "dist/sbom.json",
   ARTIFACT_PATH: "dist/fixture-container.tar.gz",
 };
-const runChecksums = (files, environment = {}, workflow = REUSABLE_RELEASE) =>
-  runWorkflowStep(workflow, "release", CHECKSUM_STEP, { ...VALID_CHECKSUM_ENVIRONMENT, ...environment }, { files });
+const runChecksums = (files, environment = {}, workflow = REUSABLE_RELEASE, job = "build") =>
+  runWorkflowStep(workflow, job, CHECKSUM_STEP, { ...VALID_CHECKSUM_ENVIRONMENT, ...environment }, { files });
 
 test("the release checksum step exits non-zero on a tampered artifact or missing evidence", () => {
-  const accepted = runChecksums(RELEASE_FILES);
-  assert.equal(accepted.status, 0, accepted.stdout + accepted.stderr);
+  for (const job of ["build", "publish"]) {
+    const accepted = runChecksums(RELEASE_FILES, {}, REUSABLE_RELEASE, job);
+    assert.equal(accepted.status, 0, job + accepted.stdout + accepted.stderr);
+    const tampered = runChecksums({ ...RELEASE_FILES, "dist/fixture-container.tar.gz": "replaced\n" }, {}, REUSABLE_RELEASE, job);
+    assert.notEqual(tampered.status, 0, job);
+  }
   const without = (path) => Object.fromEntries(Object.entries(RELEASE_FILES).filter(([name]) => name !== path));
   for (const [label, files, environment] of [
     ["tampered artifact", { ...RELEASE_FILES, "dist/fixture-container.tar.gz": "replaced\n" }, {}],
@@ -3132,7 +3265,7 @@ const MUTATIONS = [
   ["M7 tag guard || became &&", RELEASE_PATH, (s) => replaceOnce(s,
     '"${EVENT_NAME}" != "push" || ! "${REF}"', '"${EVENT_NAME}" != "push" && ! "${REF}"'),
     { runtime: (workflow) => runIdentity({ REF: "refs/heads/main", TAG_NAME: "main" }, workflow) }],
-  ["M8 checksum check || true", RELEASE_PATH, (s) => replaceOnce(s,
+  ["M8 checksum check || true", RELEASE_PATH, (s) => replaceInJob(s, "build",
     'sha256sum --check "${checksum_file}")\n', 'sha256sum --check "${checksum_file}" || true)\n'),
     { static: true, runtime: (workflow) => runChecksums({ ...RELEASE_FILES, "dist/fixture-container.tar.gz": "replaced\n" }, {}, workflow) }],
   ["M9 secret scan if: false", CI_PATH, (s) => replaceOnce(s,
@@ -3176,5 +3309,201 @@ test("each edit that switched a shipped gate off is now rejected", () => {
       assert.notEqual(guarded.status, 0, `${label}: the live guard must reject the bad input`);
       assert.equal(disabled.status, 0, `${label}: the edit must let the bad input through, or this case proves nothing`);
     }
+  }
+});
+
+// --- Caller code never runs with signing or publishing rights (2026-12-14 ship-readiness finding F5) ---
+// One release job used to install dependencies, run the caller's checks and release command, then
+// attest and push, all holding attestations, id-token, and packages write. A compromised dependency
+// could push to GHCR or attest bytes it chose. The build jobs now hold contents: read and hand off
+// files and OCI layouts; only jobs that run no caller code hold the publishing scopes.
+
+const PUBLISHING_SCOPES = "    permissions:\n      attestations: write\n      contents: read\n      id-token: write\n      packages: write\n";
+const READ_ONLY = "    permissions:\n      contents: read\n";
+
+// The workflow as it stood before the split: one top-level grant that every job inherited.
+function inheritedGrant(workflow) {
+  const stripped = workflow.replace(/^    permissions:(?: \{\})?\n(?:      [a-z-]+: [a-z]+\n)*/gm, "");
+  return stripped.replace(
+    "permissions: {}\n\njobs:",
+    "permissions:\n  attestations: write\n  contents: read\n  id-token: write\n  packages: write\n\njobs:",
+  );
+}
+
+test("no release job that runs caller commands holds a signing or publishing scope", () => {
+  const live = parseWorkflowDefinition(REUSABLE_RELEASE);
+  assert.deepEqual(live.permissions, {});
+  const permissions = Object.fromEntries(live.jobs.map((job) => [job.id, job.permissions]));
+  assert.deepEqual(permissions, {
+    identity: {},
+    build: { contents: "read" },
+    publish: { attestations: "write", contents: "read", "id-token": "write" },
+    "publish-image": { attestations: "write", contents: "read", "id-token": "write", packages: "write" },
+    image: { contents: "read" },
+    "image-index": { attestations: "write", contents: "read", "id-token": "write", packages: "write" },
+  });
+  for (const job of live.jobs) {
+    const runsCallerCode = job.steps.some((step) => /inputs\.[a-z0-9-]+-command/.test(step.run ?? ""));
+    const writes = Object.values(job.permissions).includes("write");
+    assert.ok(!(runsCallerCode && writes), `${job.id} must not both run caller commands and hold write access`);
+  }
+  assert.deepEqual(privilegeIssues(RELEASE_PATH, REUSABLE_RELEASE, { requireJobPermissions: true }), []);
+  assert.deepEqual(privilegeIssues(CI_PATH, REUSABLE_CI), []);
+
+  // The finding's shape: every job inherits the publishing scopes, so the caller's code runs with them.
+  const inherited = inheritedGrant(REUSABLE_RELEASE);
+  assert.notEqual(inherited, REUSABLE_RELEASE);
+  const issues = workflowContractIssues(RELEASE_PATH, inherited);
+  for (const expected of [
+    "the workflow must default to permissions: {} so every job states its own",
+    "job build must declare its own permissions",
+    "job build runs caller commands, so it must not hold write access: attestations, id-token, packages",
+    "job image runs caller commands, so it must not hold write access: attestations, id-token, packages",
+  ]) {
+    assert.ok(issues.includes(`${RELEASE_PATH}: ${expected}`), `${expected}\n${issues.join("\n")}`);
+  }
+
+  const cases = [
+    // The build job regains the publishing scopes.
+    [replaceInJob(REUSABLE_RELEASE, "build", READ_ONLY, PUBLISHING_SCOPES), "job build runs caller commands, so it must not hold write access"],
+    [replaceInJob(REUSABLE_RELEASE, "image", READ_ONLY, "    permissions: write-all\n"), "job image runs caller commands, so it must not hold write access: write-all"],
+    // A publishing job runs a caller command, installs the caller's tools, or builds the caller's image.
+    [
+      replaceInJob(REUSABLE_RELEASE, "publish", "      - name: Attest release artifacts\n",
+        "      - name: Regenerate release artifacts\n        shell: bash\n        run: ${{ inputs.release-command }}\n\n      - name: Attest release artifacts\n"),
+      "job publish runs caller commands, so it must not hold write access",
+    ],
+    [
+      replaceInJob(REUSABLE_RELEASE, "publish-image", "      - name: Log in to GHCR\n",
+        "      - name: Set up pinned repository tools\n        uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0\n\n      - name: Log in to GHCR\n"),
+      "job publish-image holds write access, so it must not run jdx/mise-action",
+    ],
+    [
+      replaceInJob(REUSABLE_RELEASE, "image-index", "      - name: Log in to GHCR\n",
+        "      - name: Check out tagged source\n        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n        with:\n          persist-credentials: false\n\n      - name: Log in to GHCR\n"),
+      "job image-index holds write access, so it must not run actions/checkout",
+    ],
+    // A publishing job trusts a name or digest that a job running caller code computed.
+    [
+      replaceInJob(REUSABLE_RELEASE, "publish-image", "${{ needs.identity.outputs.image-name }}\n          tags:", "${{ needs.build.outputs.image-name }}\n          tags:"),
+      "job publish-image holds write access, so it must not trust outputs of build, which runs caller commands",
+    ],
+    // A job without its own block falls back to the workflow default.
+    [replaceInJob(REUSABLE_RELEASE, "publish", "    permissions:\n      attestations: write\n", "    perms:\n      attestations: write\n"), "job publish must declare its own permissions"],
+  ];
+  for (const [source, expected] of cases) {
+    assert.notEqual(source, REUSABLE_RELEASE, expected);
+    const found = workflowContractIssues(RELEASE_PATH, source);
+    assert.ok(found.some((issue) => issue.includes(expected)), `${expected}\n${found.join("\n")}`);
+  }
+
+  // Reusable CI inherits contents: read; granting it a write scope is caught the same way.
+  const ciWrite = REUSABLE_CI.replace("permissions:\n  contents: read\n", "permissions:\n  contents: read\n  id-token: write\n");
+  assert.notEqual(ciWrite, REUSABLE_CI);
+  assert.ok(privilegeIssues(CI_PATH, ciWrite).includes(`${CI_PATH}: job validate runs caller commands, so it must not hold write access: id-token`));
+});
+
+test("every checkout keeps the job token off disk", () => {
+  const ci = readFileSync(resolve(ROOT, ".github/workflows/ci.yml"), "utf8");
+  for (const [path, workflow] of [[CI_PATH, REUSABLE_CI], [RELEASE_PATH, REUSABLE_RELEASE], [".github/workflows/ci.yml", ci]]) {
+    assert.deepEqual(checkoutCredentialIssues(path, workflow), [], path);
+    const persisted = workflow.replace("          persist-credentials: false\n", "");
+    assert.notEqual(persisted, workflow, path);
+    assert.equal(checkoutCredentialIssues(path, persisted).length, 1, path);
+    assert.match(checkoutCredentialIssues(path, persisted)[0], /must set persist-credentials: false$/);
+    const enabled = workflow.replace("          persist-credentials: false\n", "          persist-credentials: true\n");
+    assert.equal(checkoutCredentialIssues(path, enabled).length, 1, path);
+  }
+  const unnamed = REUSABLE_RELEASE.replace(
+    "      - name: Check out tagged source\n        uses: actions/checkout@",
+    "      - uses: actions/checkout@",
+  );
+  assert.notEqual(unnamed, REUSABLE_RELEASE);
+  assert.ok(checkoutCredentialIssues(RELEASE_PATH, unnamed).includes(`${RELEASE_PATH}: every actions/checkout step must be a named step`));
+});
+
+test("the publishing jobs verify the handoff with the build jobs' programs and push only what was verified", () => {
+  assert.deepEqual(releaseHandoffIssues(RELEASE_PATH, REUSABLE_RELEASE), []);
+  const cases = [
+    [replaceInJob(REUSABLE_RELEASE, "publish", 'test -s "${SBOM_PATH}"\n', ""), "must verify release files with the same program"],
+    [replaceInJob(REUSABLE_RELEASE, "build", "            groovemap-release-handoff.txt\n", ""), "must hand off its release files under the groovemap-release-handoff.txt root"],
+    [replaceInJob(REUSABLE_RELEASE, "build", "          retention-days: 1\n", "          retention-days: 30\n"), "must hand off its release files under the groovemap-release-handoff.txt root"],
+    [replaceInJob(REUSABLE_RELEASE, "build", "            ${{ inputs.notices-path }}\n", ""), "must hand off every file in inputs.notices-path"],
+    [replaceInJob(REUSABLE_RELEASE, "publish", "          path: ${{ github.workspace }}\n", "          path: ${{ runner.temp }}/release\n"), "must restore the handed-off release files into the workspace"],
+    [replaceInJob(REUSABLE_RELEASE, "publish", '!= "${expected}"', '== "${expected}"'), "must check the release handoff marker before attesting"],
+    [
+      replaceInJob(REUSABLE_RELEASE, "image-index", "              fail(f\"the {subject} image manifest has no BuildKit provenance attestation\")\n", "              pass\n"),
+      "every image layout check must run the same program",
+    ],
+    [REUSABLE_RELEASE.replace("      - name: Verify linux/arm64 image layout\n", "      - name: Inspect linux/arm64 image layout\n"), "image-index is missing the image layout check: Verify linux/arm64 image layout"],
+    [replaceInJob(REUSABLE_RELEASE, "publish-image", "          path: ${{ runner.temp }}/image-layout\n", "          path: ${{ runner.temp }}/other\n"), "must download the image layout the build job handed off"],
+    [replaceInJob(REUSABLE_RELEASE, "publish-image", "if digest != build_digest:", "if not digest:"), "must push exactly the verified image layout"],
+  ];
+  for (const [source, expected] of cases) {
+    assert.notEqual(source, REUSABLE_RELEASE, expected);
+    const issues = workflowContractIssues(RELEASE_PATH, source);
+    assert.ok(issues.some((issue) => issue.includes(expected)), `${expected}\n${issues.join("\n")}`);
+  }
+});
+
+test("the release refuses release paths that the handoff could not restore inside the workspace", () => {
+  const step = "Require workspace-relative release paths";
+  const valid = {
+    ARTIFACT_PATH: "dist/*.whl\ndist/SHA256SUMS\n  dist/fixture.tar.gz  \n",
+    CHECKSUMS_PATH: "dist/SHA256SUMS",
+    NOTICES_PATH: "dist/THIRD_PARTY_NOTICES.json",
+    SBOM_PATH: "dist/sbom.json",
+  };
+  const accepted = runWorkflowStep(REUSABLE_RELEASE, "identity", step, valid);
+  assert.equal(accepted.status, 0, accepted.stdout + accepted.stderr);
+  for (const [environment, message] of [
+    [{ ARTIFACT_PATH: "/home/runner/dist/app.whl" }, /relative to the workspace/],
+    [{ ARTIFACT_PATH: "dist/app.whl\n../outside/app.whl" }, /relative to the workspace/],
+    [{ ARTIFACT_PATH: "dist/../../escape" }, /relative to the workspace/],
+    [{ ARTIFACT_PATH: "~/dist/app.whl" }, /relative to the workspace/],
+    [{ ARTIFACT_PATH: "dist\\app.whl" }, /relative to the workspace/],
+    [{ CHECKSUMS_PATH: "/tmp/SHA256SUMS" }, /relative to the workspace/],
+    [{ SBOM_PATH: "dist/../../sbom.json" }, /relative to the workspace/],
+    [{ ARTIFACT_PATH: " \n\t" }, /artifact-path must name at least one release file/],
+    [{ NOTICES_PATH: " " }, /must not be blank/],
+  ]) {
+    const rejected = runWorkflowStep(REUSABLE_RELEASE, "identity", step, { ...valid, ...environment });
+    assert.notEqual(rejected.status, 0, JSON.stringify(environment));
+    assert.match(rejected.stdout, message, JSON.stringify(environment));
+  }
+});
+
+test("the publish job attests only the handoff this release's build job wrote", () => {
+  const mark = workflowStep(REUSABLE_RELEASE, "build", "Mark the release handoff root").run;
+  const verify = workflowStep(REUSABLE_RELEASE, "publish", "Verify the release handoff").run;
+  const identity = { ARTIFACT_NAME: "fixture-container-v1.2.3", REVISION: SHA };
+  const directory = mkdtempSync(resolve(tmpdir(), "groovemap-release-handoff-"));
+  const run = (program, environment) => spawnSync("bash", [...GITHUB_BASH, program], {
+    cwd: directory,
+    encoding: "utf8",
+    env: { ...process.env, ...identity, ...environment },
+  });
+  const marker = resolve(directory, "groovemap-release-handoff.txt");
+  try {
+    assert.equal(run(mark, {}).status, 0);
+    assert.equal(readFileSync(marker, "utf8"), `artifact-name=fixture-container-v1.2.3\nrevision=${SHA}\n`);
+    const again = run(mark, {});
+    assert.notEqual(again.status, 0, "a caller file at the marker path must not be overwritten");
+    assert.match(again.stdout, /already exists in the workspace/);
+
+    for (const environment of [{ REVISION: "f".repeat(40) }, { ARTIFACT_NAME: "fixture-container-v1.2.4" }]) {
+      const rejected = run(verify, environment);
+      assert.notEqual(rejected.status, 0, JSON.stringify(environment));
+      assert.match(rejected.stdout, /not this release's build output/);
+      assert.ok(existsSync(marker));
+    }
+    const accepted = run(verify, {});
+    assert.equal(accepted.status, 0, accepted.stdout + accepted.stderr);
+    assert.ok(!existsSync(marker), "the marker must not reach the retained artifact");
+    const missing = run(verify, {});
+    assert.notEqual(missing.status, 0);
+    assert.match(missing.stdout, /not this release's build output/);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
   }
 });

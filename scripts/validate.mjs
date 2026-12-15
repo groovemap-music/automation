@@ -312,6 +312,7 @@ const UNCONDITIONAL_STEPS = {
     release: [
       "Enforce version-tag trigger and repository identity",
       "Check out tagged source",
+      "Require the tagged commit to be on the default branch",
       "Set up pinned repository tools",
       "Verify checksums, notices, SBOM, and artifact set",
       "Attest release artifacts",
@@ -786,7 +787,8 @@ export function workflowContractIssues(path, content) {
       "id-token: write",
       "packages: write",
       "github.event_name",
-      "^refs/tags/v[0-9]",
+      "^refs/tags/v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.]+)?$",
+      "git merge-base --is-ancestor",
       "github.event.repository.name",
       "SHA256SUMS",
       "THIRD_PARTY_NOTICES.json",

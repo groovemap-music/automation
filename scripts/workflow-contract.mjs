@@ -785,7 +785,7 @@ export function renderReleaseContract(content, scenario) {
     }
   }
 
-  if (scenario.eventName !== "push" || !/^refs\/tags\/v[0-9]/.test(scenario.ref ?? "")) {
+  if (scenario.eventName !== "push" || !/^refs\/tags\/v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$/.test(scenario.ref ?? "")) {
     issues.push("release publication requires a pushed version tag");
   }
   if (repositoryName !== scenario.actualRepositoryName) issues.push("repository name drift detected");

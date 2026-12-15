@@ -474,12 +474,52 @@ const BROWSER_E2E_STEPS = [
   ["Run E2E post-processing and teardown", "always() && inputs.e2e-post-command != ''"],
   ["Stage workspace-relative coverage evidence", "always() && steps.project-evidence.outcome == 'success'"],
   ["Retain browser project evidence", "always() && steps.stage-coverage.outcome == 'success'"],
+  [
+    "Require declared coverage reports",
+    "always() && steps.e2e-tests.outcome == 'success' && steps.e2e-post.outcome == 'success'",
+  ],
 ];
 const BROWSER_CODECOV_DOWNLOADS = [
   ["Download retained coverage evidence", "success() && !inputs.e2e-matrix"],
   ["Download browser project evidence", "success() && inputs.e2e-matrix"],
 ];
 const STAGE_COVERAGE_STEP = "Stage workspace-relative coverage evidence";
+const REQUIRE_REPORTS_STEP = "Require declared coverage reports";
+// The report check reads these outcomes. A renamed or dropped id reads as never successful, which
+// would skip the check without failing anything.
+const REPORT_PRODUCER_IDS = [
+  ["validate", "Generate coverage evidence", "coverage"],
+  ["validate", "Run browser end-to-end tests", "e2e-tests"],
+  ["validate", "Run E2E post-processing and teardown", "e2e-post"],
+  ["browser-e2e", "Run browser end-to-end tests", "e2e-tests"],
+  ["browser-e2e", "Run E2E post-processing and teardown", "e2e-post"],
+];
+
+function coverageReportContractIssues(path, content) {
+  const errors = [];
+  const jobs = parseWorkflowDefinition(content).jobs;
+  const job = (jobId) => jobs.find((candidate) => candidate.id === jobId);
+  for (const [jobId, stepName, id] of REPORT_PRODUCER_IDS) {
+    if (job(jobId)?.steps.find((candidate) => candidate.name === stepName)?.id !== id) {
+      errors.push(`${path}: ${jobId} ${stepName} must keep id: ${id}`);
+    }
+  }
+  requireStepCondition(errors, path, content, REQUIRE_REPORTS_STEP, "always() && steps.coverage.outcome == 'success'");
+  const validate = stepBlock(jobBlock(content, "validate"), REQUIRE_REPORTS_STEP);
+  const matrix = stepBlock(jobBlock(content, "browser-e2e"), REQUIRE_REPORTS_STEP);
+  requireMarkers(errors, `${path} validate ${REQUIRE_REPORTS_STEP}`, validate, [
+    "REQUIRED_REPORTS: ${{ steps.interface.outputs.codecov-files }}",
+    "BROWSER_REPORTS_DUE: ${{ steps.e2e-tests.outcome == 'success' && steps.e2e-post.outcome == 'success' }}",
+    "BROWSER_COVERAGE_MAPPING: ${{ inputs.browser-coverage-mapping }}",
+  ]);
+  requireMarkers(errors, `${path} browser-e2e ${REQUIRE_REPORTS_STEP}`, matrix, [
+    "REQUIRED_REPORTS: ${{ matrix.browser.lcov }}",
+  ]);
+  if (!inlineProgram(validate) || inlineProgram(validate) !== inlineProgram(matrix)) {
+    errors.push(`${path}: browser-e2e must require reports with the same program as validate`);
+  }
+  return errors;
+}
 
 function requireExactStepConditions(errors, path, block, steps) {
   for (const [name, condition] of steps) {
@@ -696,6 +736,7 @@ export function workflowContractIssues(path, content) {
       "always() && inputs.e2e-post-command != '' && !inputs.e2e-matrix",
     );
     errors.push(...e2eMatrixContractIssues(path, content));
+    errors.push(...coverageReportContractIssues(path, content));
     requireStepCondition(
       errors,
       path,

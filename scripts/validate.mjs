@@ -7,6 +7,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   renderCiContract,
   renderReleaseContract,
+  validateDependabotActionDirectories,
   validateDependabotLabels,
   validateWorkflowSource,
 } from "./workflow-contract.mjs";
@@ -747,6 +748,7 @@ function checkAutomationPolicy(errors, files) {
     if (!dependabot.includes(`package-ecosystem: ${ecosystem}`)) errors.push(`.github/dependabot.yml: missing ${ecosystem} ecosystem`);
   }
   errors.push(...validateDependabotLabels(dependabot, ["dependencies", "github-actions"]).map((issue) => `.github/dependabot.yml: ${issue}`));
+  errors.push(...validateDependabotActionDirectories(dependabot).map((issue) => `.github/dependabot.yml: ${issue}`));
 }
 
 function checkContractFixtures(errors) {

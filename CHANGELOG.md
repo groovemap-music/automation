@@ -4,6 +4,18 @@
 
 ### Release notes
 
+#### Optional pre-publish image test
+
+`reusable-release.yml` accepts an optional `image-test-command` input (empty by default). When set
+with `publish-image: true`, it runs once per platform image, on that platform's native runner,
+after the image is built and checked and before it is handed off for publication, with
+`IMAGE_REFERENCE`, `IMAGE_DIGEST`, and `IMAGE_PLATFORM` set. The image is loaded from an archive
+made from the verified layout, with every blob's digest checked and the loaded layers compared with
+the config, so it loads on the Docker 28 classic image store of `ubuntu-24.04` and
+`ubuntu-24.04-arm`. A failing command stops the release before the image or index is pushed, and a
+passing one publishes the same digests it tested. No caller action: a release without the input is
+unchanged.
+
 #### `setup-tools` is removed (breaking)
 
 `.github/actions/setup-tools` is gone. No workflow in this repository used it: the reusable

@@ -203,6 +203,18 @@ function parseJobs(content) {
   return jobs;
 }
 
+// The program one `run:` step hands to bash, as the runner sees it: a `run: |` block without its
+// ten-space indent, or a one-line `run:` as written. Tests replay workflow steps through it, so a
+// test always runs the workflow's own step text. `run` must be the step's last key.
+export function stepRunProgram(content, jobId, stepName) {
+  const job = parseWorkflowDefinition(content).jobs.find((candidate) => candidate.id === jobId);
+  const step = job?.steps.find((candidate) => candidate.name === stepName);
+  if (!step) throw new Error(`job ${jobId} has no step named ${stepName}`);
+  const run = step.raw.match(/^        run: (?:\|\n([\s\S]*)|(.*?)\n*)$/m);
+  if (!run) throw new Error(`step ${stepName} of job ${jobId} has no trailing run: program`);
+  return run[1] === undefined ? run[2] : run[1].replace(/\n+$/, "\n").split("\n").map((line) => line.slice(10)).join("\n");
+}
+
 export function parseWorkflowDefinition(content) {
   const lines = content.split("\n");
   const inputs = parseCallEntries(lines, "inputs");
@@ -881,6 +893,20 @@ export function renderReleaseContract(content, scenario) {
     }
     if (publishImage && (!rendersJob("publish-image") || !buildSteps.includes("Build versioned image as an OCI layout"))) {
       issues.push("a single-platform image release must build in the build job and publish in the publish-image job");
+    }
+  }
+
+  // A caller's image test gates publication: it must run on the job that builds each platform image,
+  // after the layout is verified and before that job hands the layout off to be pushed.
+  const imageTest = `${call.inputs["image-test-command"] ?? ""}`.trim() !== "";
+  if (imageTest && !publishImage) issues.push("image-test-command requires publish-image");
+  if (imageTest && publishImage) {
+    const builder = jobs.find((job) => job.id === (platforms.multiPlatform ? "image" : "build"));
+    const handoff = platforms.multiPlatform ? "Hand off the unpublished platform image" : "Hand off the unpublished image";
+    const order = ["Verify image layout", "Load image for testing", "Test image before publication", handoff];
+    const positions = order.map((name) => builder?.steps.indexOf(name) ?? -1);
+    if (positions.some((position) => position < 0) || positions.some((position, i) => i > 0 && position <= positions[i - 1])) {
+      issues.push(`image-test-command must run its image test between the layout check and the hand-off in the ${builder?.id} job`);
     }
   }
 

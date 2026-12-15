@@ -90,6 +90,16 @@ recipe leaves out any `scripts/*.test.*` file. CI therefore runs exactly the gat
 before 2026-12-14 it ran a hand-copied subset that skipped both shared-validator tests. A behavior
 test proves that each shared validator, made a no-op, fails its own test and so fails `just check`.
 
+A second `ci.yml` job, `image-load`, runs `just image-load-test` on `ubuntu-24.04`. Its Docker 28
+uses the classic image store, as callers' release runners do. `scripts/image-load.daemon-test.mjs`
+replays `reusable-release.yml`'s own layout check, image-test load and image-test steps against
+that daemon. It builds a `FROM scratch` image the way the release does (`type=oci`, `tar=false`,
+provenance `mode=max`; SBOM is left out because BuildKit would pull its scanner image) and prints
+the Docker version and storage driver. The test is not part of `just check`, which must not need
+a daemon. Locally it reports a skip when no daemon is reachable; with `CI` set, a missing daemon
+fails it. Validation rejects a `ci.yml` that drops this step, makes it conditional, or moves it
+off `ubuntu-24.04`.
+
 Synthetic fixtures live in `fixtures/contracts`. Validation parses the real reusable workflow
 declarations, applies fixture inputs and defaults, renders active jobs and steps, and derives
 release evidence from those steps. Negative tests mutate the contracts in memory, so failure paths

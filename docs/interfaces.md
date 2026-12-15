@@ -290,6 +290,7 @@ declared inputs disagree.
 | `dockerfile` | string | no | `Dockerfile` | Dockerfile path relative to the build context |
 | `buildkit-cache-mounts` | string | no | empty | JSON object of BuildKit cache-mount ids and container paths |
 | `prepare-image-command` | string | no | empty | stage locked build inputs in the Docker context |
+| `image-test-command` | string | no | empty | test each built platform image before it is published; needs `publish-image` |
 | `requires-private-library` | boolean | no | `false` | check out the private `python-libraries` repository |
 | `private-library-client-id` | string | no | empty | GitHub App client ID for the private library |
 | `private-library-revision` | string | no | empty | full commit SHA of the private library |
@@ -1082,7 +1083,8 @@ false`) instead of restoring a tool cache that another ref wrote.
 
 ### Job graph and permissions
 
-`setup-command`, `check-command`, `release-command`, and `prepare-image-command` run the caller's
+`setup-command`, `check-command`, `release-command`, `prepare-image-command`, and
+`image-test-command` run the caller's
 code and every dependency it installs. The workflow therefore splits each release into jobs that
 build and jobs that publish, and declares `permissions: {}` at the top so each job states its own:
 
@@ -1130,6 +1132,40 @@ must equal the `--mount=type=cache,target=` path in the caller's Dockerfile, and
 exclude `.buildkit-cache/` from their Docker build context. The input is empty by default, in which
 case the release performs no cache or injection step and keeps the `type=gha` layer cache it already
 used.
+
+### Testing the image before it is published
+
+`image-test-command` is an optional command that tests each built platform image before anything is
+pushed. It needs `publish-image: true` and is empty by default, in which case the release is
+unchanged. When set, it runs in the job that builds the image (`build` for `linux/amd64`, and one
+`image` run per platform for the multi-platform value, so each platform is tested on its native
+runner) after the layout check and before the layout is handed off. The job does not rebuild the
+image and does not change the layout it hands off. Docker 28 on `ubuntu-24.04` and
+`ubuntu-24.04-arm` keeps the classic image store, which cannot load an OCI layout, so the job writes
+a separate `docker save`-style archive from the verified layout. The archive holds the config and
+layer blobs of the platform manifest that `IMAGE_DIGEST` names, in order, and a `manifest.json` that
+tags them with `IMAGE_REFERENCE`. It leaves out `index.json`, `oci-layout`, the image index and the
+attestation manifests, so the classic and the containerd image stores read it the same way. Every
+blob's sha256 and size are checked against its descriptor while the archive is written. After
+`docker load`, the job compares the loaded image's rootfs diff ids and platform with the config's,
+not its image id, which differs between the two stores. A mismatch at any point fails the job.
+It then runs the command with:
+
+| Variable | Value |
+| --- | --- |
+| `IMAGE_REFERENCE` | A local tag for the loaded image, usable with `docker run`. |
+| `IMAGE_DIGEST` | The `sha256:` manifest digest of that platform image, the one that will be published. |
+| `IMAGE_PLATFORM` | `linux/amd64` or `linux/arm64`. |
+
+The command runs under `bash -eo pipefail` with `contents: read` like the other caller commands, and
+nothing is pushed in that job. A nonzero exit fails the job, so no layout is handed off and neither
+`publish-image` nor `image-index` runs: the version tag's image or index is never pushed. With the
+default `platforms`, the test runs in `build`, which `publish` and the opt-in `github-release` also
+wait for, so a failing test holds back the release files and the GitHub Release too. With the
+multi-platform value, the tests run in the `image` jobs, which only `image-index` waits for: a
+failing test stops the index, but the release files are still attested and, when opted in, attached
+to the GitHub Release, as they are when an `image` build fails. The tested layout is the artifact
+the publishing job pushes, so a passing test publishes the same digests it tested.
 
 ### GitHub Release
 

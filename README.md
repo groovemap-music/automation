@@ -21,7 +21,8 @@ just check
 
 `just check` uses only Node.js and Python standard-library APIs. It validates syntax, runs behavior
 tests, checks Markdown links, verifies legal and governance files, enforces immutable action
-references, checks Dependabot coverage, and scans the current tree for common private-material
+references, checks that Dependabot covers every workflow and composite action and that each action
+is pinned at one revision everywhere, and scans the current tree for common private-material
 patterns. It does not access organization secrets, call GitHub APIs, publish artifacts, or change
 external state.
 

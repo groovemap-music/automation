@@ -233,6 +233,75 @@ export function validateActionAllowlistLine(line, snapshot) {
   return parsed ? validateActionAllowlist(parsed.reference, snapshot) : null;
 }
 
+// Dependabot moves every use of one action repository to one revision in one pull request, so a
+// repository pinned at two revisions means some file is outside Dependabot's reach (as composite
+// actions were while it only scanned `directory: /`) or a pin was hand-edited. Sub-path actions of
+// one repository (`github/codeql-action/init`, `.../analyze`) share its revision. `sources` is an
+// iterable of `[displayPath, content]`.
+export function actionPinDriftIssues(sources) {
+  const pins = new Map();
+  for (const [path, content] of sources) {
+    for (const [index, line] of content.split("\n").entries()) {
+      const parsed = parseActionUses(line);
+      if (!parsed || parsed.reference.startsWith("./") || parsed.reference.startsWith("docker://")) continue;
+      const { name, ref } = splitActionReference(parsed.reference);
+      const repository = name.split("/").slice(0, 2).join("/");
+      const version = parsed.remainder.match(/#\s*(\S+)/)?.[1];
+      const location = `${path}:${index + 1}`;
+      if (!pins.has(repository)) pins.set(repository, new Map());
+      const revisions = pins.get(repository);
+      if (!revisions.has(ref)) revisions.set(ref, { version, locations: [] });
+      revisions.get(ref).locations.push(location);
+    }
+  }
+  const issues = [];
+  for (const [repository, revisions] of [...pins].sort(([a], [b]) => a.localeCompare(b))) {
+    if (revisions.size < 2) continue;
+    const listed = [...revisions].map(([ref, { version, locations }]) => `${ref}${version ? ` (${version})` : ""} at ${locations.join(", ")}`);
+    issues.push(`${repository} is pinned at ${revisions.size} revisions; pin every use to one: ${listed.join("; ")}`);
+  }
+  return issues;
+}
+
+function dependabotDirectoryMatches(pattern, directory) {
+  const normalize = (value) => (value.length > 1 ? value.replace(/\/+$/, "") : value);
+  const source = normalize(pattern)
+    .split(/(\*\*|\*)/)
+    .map((part) => (part === "**" ? ".*" : part === "*" ? "[^/]*" : part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")))
+    .join("");
+  return new RegExp(`^${source}$`).test(normalize(directory));
+}
+
+// The directories each `github-actions` update entry scans: a `directory:` value, an inline
+// `directories: [...]` list, or a block `directories:` list.
+export function dependabotActionsDirectories(content) {
+  const unquote = (value) => value.trim().replace(/^['"]|['"]$/g, "");
+  const starts = [...content.matchAll(/^  - package-ecosystem:\s*([^\s#]+)/gm)];
+  const directories = [];
+  for (const [index, start] of starts.entries()) {
+    if (unquote(start[1]) !== "github-actions") continue;
+    const block = content.slice(start.index, starts[index + 1]?.index ?? content.length);
+    for (const match of block.matchAll(/^    directory:\s*([^\s#]+)/gm)) directories.push(unquote(match[1]));
+    for (const match of block.matchAll(/^    directories:\s*\[([^\]]*)\]/gm)) {
+      directories.push(...match[1].split(",").map(unquote).filter(Boolean));
+    }
+    for (const match of block.matchAll(/^    directories:\s*(?:#.*)?\n((?:      - [^\n]*\n?)+)/gm)) {
+      directories.push(...[...match[1].matchAll(/^      - ([^\s#]+)/gm)].map((item) => unquote(item[1])));
+    }
+  }
+  return directories;
+}
+
+// Dependabot's `directory: /` reads `.github/workflows` and a root `action.yml` only, so every
+// composite action directory must be listed (or globbed) under a `github-actions` entry, or its
+// pins never get an update pull request.
+export function dependabotActionCoverageIssues(content, actionDirectories) {
+  const covered = dependabotActionsDirectories(content);
+  return ["/", ...actionDirectories]
+    .filter((directory) => !covered.some((pattern) => dependabotDirectoryMatches(pattern, directory)))
+    .map((directory) => `Dependabot github-actions updates do not cover ${directory}; list it (or /.github/actions/*) under directories`);
+}
+
 export function readActionsAllowlist(root = ROOT) {
   return JSON.parse(readFileSync(resolve(root, ACTIONS_ALLOWLIST_PATH), "utf8"));
 }
@@ -1309,6 +1378,9 @@ function checkAutomationPolicy(errors, files) {
     if (!dependabot.includes(`package-ecosystem: ${ecosystem}`)) errors.push(`.github/dependabot.yml: missing ${ecosystem} ecosystem`);
   }
   errors.push(...validateDependabotLabels(dependabot, ["dependencies", "github-actions"]).map((issue) => `.github/dependabot.yml: ${issue}`));
+  const actionDirectories = actionPaths.map((path) => `/${relative(ROOT, dirname(path))}`).sort();
+  errors.push(...dependabotActionCoverageIssues(dependabot, actionDirectories).map((issue) => `.github/dependabot.yml: ${issue}`));
+  errors.push(...actionPinDriftIssues([...sources].map(([path, content]) => [relative(ROOT, path), content])));
 }
 
 function checkContractFixtures(errors) {

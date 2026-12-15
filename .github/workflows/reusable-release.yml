@@ -341,6 +341,57 @@ jobs:
           checksum_directory="$(dirname "${CHECKSUMS_PATH}")"
           checksum_file="$(basename "${CHECKSUMS_PATH}")"
           (cd "${checksum_directory}" && sha256sum --check "${checksum_file}")
+          # The checksum check only proves that the files the manifest lists match. It says nothing
+          # about files the manifest leaves out, or about notice and SBOM content, so check those here.
+          python3 - <<'PY'
+          import glob, json, os, sys
+
+          def fail(message):
+              print("::error::" + message)
+              sys.exit(1)
+
+          checksums = os.environ["CHECKSUMS_PATH"]
+          notices = os.environ["NOTICES_PATH"]
+          sbom = os.environ["SBOM_PATH"]
+          evidence = {os.path.realpath(path) for path in (checksums, notices, sbom)}
+
+          covered = set()
+          with open(checksums, encoding="utf-8") as manifest:
+              for line in manifest:
+                  line = line.rstrip("\n")
+                  if not line.strip():
+                      continue
+                  parts = line.split(None, 1)
+                  if len(parts) != 2:
+                      fail("malformed line in " + checksums)
+                  name = parts[1][1:] if parts[1][:1] == "*" else parts[1].lstrip()
+                  covered.add(os.path.realpath(os.path.join(os.path.dirname(checksums), name)))
+
+          artifacts = set()
+          for pattern in os.environ["ARTIFACT_PATH"].splitlines():
+              pattern = pattern.strip()
+              if not pattern:
+                  continue
+              matches = [m for m in glob.glob(pattern, recursive=True) if os.path.isfile(m)]
+              if not matches:
+                  fail("artifact-path matches no release file: " + pattern)
+              artifacts.update(os.path.realpath(m) for m in matches)
+          for artifact in sorted(artifacts - evidence):
+              if artifact not in covered:
+                  fail("release artifact is not covered by " + checksums + ": " + os.path.relpath(artifact))
+
+          def load(path, label):
+              try:
+                  with open(path, encoding="utf-8") as handle:
+                      return json.load(handle)
+              except (OSError, ValueError) as error:
+                  fail(label + " is not valid JSON: " + path + " (" + str(error) + ")")
+
+          document = load(sbom, "SBOM")
+          if not isinstance(document, dict) or document.get("bomFormat") != "CycloneDX":
+              fail("SBOM must be a CycloneDX JSON document (bomFormat == CycloneDX): " + sbom)
+          load(notices, "notice file")
+          PY
 
       - name: Mark the release handoff root
         shell: bash
@@ -638,6 +689,57 @@ jobs:
           checksum_directory="$(dirname "${CHECKSUMS_PATH}")"
           checksum_file="$(basename "${CHECKSUMS_PATH}")"
           (cd "${checksum_directory}" && sha256sum --check "${checksum_file}")
+          # The checksum check only proves that the files the manifest lists match. It says nothing
+          # about files the manifest leaves out, or about notice and SBOM content, so check those here.
+          python3 - <<'PY'
+          import glob, json, os, sys
+
+          def fail(message):
+              print("::error::" + message)
+              sys.exit(1)
+
+          checksums = os.environ["CHECKSUMS_PATH"]
+          notices = os.environ["NOTICES_PATH"]
+          sbom = os.environ["SBOM_PATH"]
+          evidence = {os.path.realpath(path) for path in (checksums, notices, sbom)}
+
+          covered = set()
+          with open(checksums, encoding="utf-8") as manifest:
+              for line in manifest:
+                  line = line.rstrip("\n")
+                  if not line.strip():
+                      continue
+                  parts = line.split(None, 1)
+                  if len(parts) != 2:
+                      fail("malformed line in " + checksums)
+                  name = parts[1][1:] if parts[1][:1] == "*" else parts[1].lstrip()
+                  covered.add(os.path.realpath(os.path.join(os.path.dirname(checksums), name)))
+
+          artifacts = set()
+          for pattern in os.environ["ARTIFACT_PATH"].splitlines():
+              pattern = pattern.strip()
+              if not pattern:
+                  continue
+              matches = [m for m in glob.glob(pattern, recursive=True) if os.path.isfile(m)]
+              if not matches:
+                  fail("artifact-path matches no release file: " + pattern)
+              artifacts.update(os.path.realpath(m) for m in matches)
+          for artifact in sorted(artifacts - evidence):
+              if artifact not in covered:
+                  fail("release artifact is not covered by " + checksums + ": " + os.path.relpath(artifact))
+
+          def load(path, label):
+              try:
+                  with open(path, encoding="utf-8") as handle:
+                      return json.load(handle)
+              except (OSError, ValueError) as error:
+                  fail(label + " is not valid JSON: " + path + " (" + str(error) + ")")
+
+          document = load(sbom, "SBOM")
+          if not isinstance(document, dict) or document.get("bomFormat") != "CycloneDX":
+              fail("SBOM must be a CycloneDX JSON document (bomFormat == CycloneDX): " + sbom)
+          load(notices, "notice file")
+          PY
 
       - name: Attest release artifacts
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2

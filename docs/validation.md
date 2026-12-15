@@ -17,7 +17,8 @@ It performs five deterministic groups of checks:
    publisher run against a stub `docker`.
 3. Repository validation covering required files, Markdown/local links, MIT and notice metadata,
    Mermaid diagrams, CI permissions, the repository CI gate, Dependabot ecosystems/labels,
-   immutable action references, organization Actions allowlist membership, reusable interface
+   Dependabot `github-actions` coverage of `/` and every composite action directory, one revision
+   per action repository across all workflows and composite actions, immutable action references, organization Actions allowlist membership, reusable interface
    contracts, tag-only publication, and private-material patterns.
 4. `just lint`: `actionlint` with `shellcheck`, then `zizmor --offline`, over every workflow,
    composite action, and the Dependabot configuration. All three are pinned in `.mise.toml`; the
@@ -138,7 +139,9 @@ corresponding live labels is a separate infrastructure gate.
 ## Extending validation
 
 When a new dependency manifest or action ecosystem is introduced, add its Dependabot entry and a
-regression fixture in the same change. When a new action is adopted, widen the organization
+regression fixture in the same change. A new composite action under `.github/actions/` is covered by
+the `/.github/actions/*` Dependabot directory; one placed anywhere else needs its own entry under
+`directories`, or the check fails. When a new action is adopted, widen the organization
 selected-actions policy first, then record the same pattern in `policy/actions-allowlist.json` in
 the adopting change; the allowlist check reads only that snapshot and never calls GitHub. When a
 reusable interface is introduced, add its required files, documentation links, and behavior checks

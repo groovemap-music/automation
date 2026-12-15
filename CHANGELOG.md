@@ -12,6 +12,17 @@ whether your pin already contains a version.
 
 ## Unreleased
 
+### `setup-tools` runs the same mise action as the workflows
+
+`.github/actions/setup-tools` pinned `jdx/mise-action` v4.3.0 while the reusable workflows had moved
+to v5.5.0, because Dependabot's `directory: /` never reads `.github/actions/`. The action now pins
+v5.5.0, the same revision as the workflows, and Dependabot scans `/.github/actions/*` too, so the
+pins move together. `just check` now fails when an action repository is pinned at two revisions, or
+when a composite action directory is outside Dependabot's `github-actions` directories.
+
+With v5, mise-action installs the newest mise release that is at least a day old unless the step
+sets `version`; tools pinned in `.mise.toml` are unaffected. No caller action.
+
 ### Version tags and this changelog
 
 Reviewed revisions of `main` are tagged `vMAJOR.MINOR.PATCH`, and each tag's message is that

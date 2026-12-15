@@ -18,8 +18,11 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 import {
+  actionPinDriftIssues,
   allowlistSnapshotIssues,
   checkoutCredentialIssues,
+  dependabotActionCoverageIssues,
+  dependabotActionsDirectories,
   detectEcosystems,
   extractLinks,
   failureSwallowingIssues,
@@ -1492,6 +1495,75 @@ test("rejects missing and extra Dependabot labels", () => {
     const unsafe = DEPENDABOT.replace("[dependencies, github-actions]", labels);
     assert.ok(validateDependabotLabels(unsafe, ["dependencies", "github-actions"]).length > 0);
   }
+});
+
+const COMPOSITE_ACTION_DIRECTORIES = readdirSync(resolve(ROOT, ".github/actions"))
+  .filter((name) => existsSync(resolve(ROOT, ".github/actions", name, "action.yml")))
+  .sort()
+  .map((name) => `/.github/actions/${name}`);
+
+test("Dependabot github-actions updates cover every composite action directory", () => {
+  assert.ok(COMPOSITE_ACTION_DIRECTORIES.includes("/.github/actions/setup-tools"));
+  assert.deepEqual(dependabotActionCoverageIssues(DEPENDABOT, COMPOSITE_ACTION_DIRECTORIES), []);
+
+  // The configuration that left setup-tools on mise-action v4.3.0 while every workflow moved to v5.
+  const rootOnly = DEPENDABOT.replace(/^    directories:.*$/m, "    directory: /");
+  assert.notEqual(rootOnly, DEPENDABOT);
+  const issues = dependabotActionCoverageIssues(rootOnly, COMPOSITE_ACTION_DIRECTORIES);
+  assert.equal(issues.length, COMPOSITE_ACTION_DIRECTORIES.length);
+  assert.ok(issues.some((issue) => issue.includes("/.github/actions/setup-tools")));
+
+  const withoutRoot = DEPENDABOT.replace(/^    directories:.*$/m, '    directories: ["/.github/actions/*"]');
+  assert.deepEqual(dependabotActionCoverageIssues(withoutRoot, COMPOSITE_ACTION_DIRECTORIES).map((issue) => issue.match(/cover (\S+);/)[1]), ["/"]);
+});
+
+test("reads Dependabot directories from directory, inline lists, block lists and globs", () => {
+  const config = (body) => `version: 2\nupdates:\n  - package-ecosystem: npm\n    directory: /web\n  - package-ecosystem: github-actions\n${body}    schedule:\n      interval: weekly\n`;
+  assert.deepEqual(dependabotActionsDirectories(config("    directory: /\n")), ["/"]);
+  assert.deepEqual(dependabotActionsDirectories(config("    directories: ['/', \"/.github/actions/*\"]\n")), ["/", "/.github/actions/*"]);
+  assert.deepEqual(dependabotActionsDirectories(config("    directories:\n      - /\n      - /.github/actions/setup-tools # one\n")), ["/", "/.github/actions/setup-tools"]);
+
+  const directories = ["/.github/actions/setup-tools", "/.github/actions/validate-python-policy"];
+  assert.deepEqual(dependabotActionCoverageIssues(config("    directories: [/, /.github/actions/**]\n"), directories), []);
+  assert.deepEqual(dependabotActionCoverageIssues(config("    directories: [/, /.github/actions/*/]\n"), directories), []);
+  const one = dependabotActionCoverageIssues(config("    directories:\n      - /\n      - /.github/actions/setup-tools\n"), directories);
+  assert.deepEqual(one.map((issue) => issue.match(/cover (\S+);/)[1]), ["/.github/actions/validate-python-policy"]);
+  // `*` does not cross a directory boundary, and another ecosystem's directories do not count.
+  assert.equal(dependabotActionCoverageIssues(config("    directories: [/, /.github/*]\n"), directories).length, 2);
+  assert.equal(dependabotActionCoverageIssues(config("    directory: /\n").replace("/web", "/.github/actions/*"), directories).length, 2);
+});
+
+test("rejects one action repository pinned at two revisions across workflows and composite actions", () => {
+  const sources = [
+    ".github/workflows/ci.yml",
+    ".github/workflows/reusable-ci.yml",
+    ".github/workflows/reusable-release.yml",
+    ...COMPOSITE_ACTION_DIRECTORIES.map((directory) => `${directory.slice(1)}/action.yml`),
+  ].map((path) => [path, readFileSync(resolve(ROOT, path), "utf8")]);
+  assert.deepEqual(actionPinDriftIssues(sources), []);
+
+  // The shipped setup-tools pin the 2026-12-14 review found one major version behind.
+  const stale = sources.map(([path, content]) => [
+    path,
+    path.endsWith("setup-tools/action.yml")
+      ? content.replace(/jdx\/mise-action@[a-f0-9]{40} # \S+/, "jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0")
+      : content,
+  ]);
+  const [issue, ...rest] = actionPinDriftIssues(stale);
+  assert.deepEqual(rest, []);
+  assert.match(issue, /^jdx\/mise-action is pinned at 2 revisions/);
+  assert.match(issue, /c2a87611a18de5b3828c5652fe268e992400cb5c \(v4\.3\.0\) at \.github\/actions\/setup-tools\/action\.yml:\d+/);
+  assert.match(issue, /\(v5\.\d+\.\d+\) at \.github\/workflows\/ci\.yml:\d+/);
+
+  const a = "a".repeat(40);
+  const b = "b".repeat(40);
+  const one = (lines) => [["x.yml", lines.join("\n")]];
+  // Sub-path actions of one repository share its revision.
+  assert.equal(actionPinDriftIssues(one([`uses: github/codeql-action/init@${a} # v4.1.0`, `uses: github/codeql-action/analyze@${b} # v4.2.0`])).length, 1);
+  assert.deepEqual(actionPinDriftIssues(one([`uses: github/codeql-action/init@${a} # v4.1.0`, `- uses: github/codeql-action/analyze@${a} # v4.1.0`])), []);
+  // Local actions and container digests are not repository pins.
+  assert.deepEqual(actionPinDriftIssues(one(["uses: ./.github/actions/setup-tools", "uses: ./.github/actions/validate-python-policy"])), []);
+  assert.deepEqual(actionPinDriftIssues(one([`uses: docker://ghcr.io/x/y@sha256:${"c".repeat(64)}`, `uses: docker://ghcr.io/x/y@sha256:${"d".repeat(64)}`])), []);
 });
 
 test("rejects unscoped secret inheritance and undeclared workflow inputs", () => {

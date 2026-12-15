@@ -712,7 +712,8 @@ lock by relaxing the check.
 ## Composite actions
 
 `.github/actions/setup-tools` has no inputs or outputs; it installs the caller's `.mise.toml`
-toolchain using the pinned mise action and its cache. `.github/actions/validate-python-policy` also
+toolchain using the pinned mise action and its cache. Dependabot updates its pin together with the
+workflows' pin of the same action, and `just check` fails if the two ever differ. `.github/actions/validate-python-policy` also
 has no inputs or outputs and applies GrooveMap's shared Python configuration policy with Python
 standard-library code.
 

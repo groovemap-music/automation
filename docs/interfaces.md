@@ -186,15 +186,31 @@ binaries for that. The check fails on:
 - `bytecode`: a tracked `.pyc` or `.pyo` file, or any tracked path inside `__pycache__/`;
 - `home-path-macos`, `home-path-linux`, `home-path-windows`: any tracked blob, text or binary,
   that contains an absolute user-home path, that is a `Users` or `home` directory at the root of
-  the filesystem or of a drive letter, followed by a user name and a separator. Placeholders such as
-  `/home/<name>/` or `$HOME`, and relative paths such as `docs/home/guide/`, do not match in text
-  files; a binary matches anywhere because compiled formats embed paths after a length byte.
+  the filesystem or of a drive letter, followed by a user name. The name may end at a separator or
+  at the end of the token, so `HOME=/home/<name>` with nothing after the name fails like
+  `/home/<name>/project` does. JSON's escaped slash (`\/`) counts as a separator.
+  In a text file a POSIX home path matches wherever it starts: after a space, quote or `=`, after a
+  compiler or linker flag such as `-I` or `-L`, or glued to a word in a log line. A path that
+  merely contains a `home` or `Users` directory and a name after it, such as
+  `docs/home/<page>` with a real page name, therefore fails too; allowlist such a file after review.
+  These do not match in text: placeholders such as `/home/<name>/` or `$HOME`,
+  explicitly relative paths that start with `./`, `../` or `~/`, and the path of an `http` or
+  `https` URL, such as `https://<host>/home/<page>`. Every other scheme, such as `file:`, `ssh:`,
+  `sftp:`, `smb:` or an editor link, names a file on some machine and still fails, and so does a
+  home path in a URL's query string. A drive letter must not end a longer word, so the `e:` of a
+  `file:` URL does not start a Windows path, but the `C:` of a `-IC:` compiler flag does.
+  A text file that starts with a UTF-16 or UTF-32 byte order mark is also scanned decoded; the mark
+  never stops the raw bytes from being scanned.
+  A binary matches anywhere, because compiled formats embed paths after a length byte, and it is
+  also scanned as UTF-16 in both byte orders at both alignments, because BOM-less UTF-16 text and
+  Windows binaries store paths as two-byte characters.
   Generic and placeholder accounts that identify no one are exempt from all three classes in text
   and binary blobs alike: `runner`, `Shared`, `user`, `username`, `you`, `yourname`, `name`, `me`
   and `example`. The list is closed, and a name is exempt only as the whole path segment and only
-  with exactly this case, so `username2`, `users`, `Runner` and `example.com` still fail. This is
-  a rule about the account name, not about a file, so a real leak added next to a placeholder
-  is still caught.
+  with exactly this case, so `username2`, `users`, `Runner` and `example.com` still fail. A
+  caller adds its own service accounts, such as the user a container image runs as, by declaring
+  them in its allowlist (below). This is a rule about the account name, not about a file, so a
+  real leak added next to a placeholder or a declared account is still caught.
 
 It scans every tracked file in the checked-out worktree, and every blob that each commit in the
 validated range adds or changes (against the commit's first parent; a root commit adds everything).
@@ -232,11 +248,21 @@ python3 scripts/publication-hygiene.py --repo <path> --history
 
 Exit status is 0 when clean, 1 for findings and 2 when the check could not run.
 
-A caller may keep a reviewed allowlist at `.publication-hygiene-allowlist` in its repository root:
-one exact repository-relative path per line, `#` comment lines allowed, no globs, no absolute or
-parent-traversing paths. A listed path is skipped in the worktree and in every scanned commit. The
-file is empty by default. Put it under `CODEOWNERS` review, because a pull request that edits it
-also changes what its own check accepts.
+A caller may keep a reviewed allowlist at `.publication-hygiene-allowlist` in its repository root.
+Blank lines and `#` comment lines are ignored, and every other line is one of two kinds:
+
+- one exact repository-relative path: no globs, no absolute or parent-traversing paths. A listed
+  path is skipped in the worktree and in every scanned commit, for every class.
+- `account: <name>`: a service account that is not a person, such as the user a container image
+  runs as (`ENV HOME=/home/<service>`). The name is exempt from the three home-path classes
+  exactly like the generic accounts: as the whole path segment, with exactly the declared case,
+  in every file. In a Windows path the declared name must end where a profile name ends, so
+  `<name> Smith` still fails. A person's home path in the same file still fails. The name may not contain
+  whitespace, a separator or a placeholder character, and may not be only dots.
+
+Prefer `account:` to a path entry when the finding is a service account, because a path entry
+stops checking the whole file. The file is empty by default. Put it under `CODEOWNERS` review,
+because a pull request that edits it also changes what its own check accepts.
 
 The only copy of the logic is `scripts/publication-hygiene.py`. The step fetches that file from
 this public repository at `job.workflow_sha`, the commit of the reusable workflow the caller pinned,

@@ -2,7 +2,9 @@
 
 Caller repositories own build semantics. This repository owns orchestration, immutable action
 selection, permission boundaries, retained evidence, and failure behavior. Every caller must pin
-the selected workflow or action to a reviewed forty-character commit SHA.
+the selected workflow or action to a reviewed forty-character commit SHA. Reviewed revisions are
+tagged `vMAJOR.MINOR.PATCH`, and the [changelog](../CHANGELOG.md) lists, per version, each change
+that makes an unchanged caller fail and what the caller must do before moving its pin.
 
 ## Pull-request CI
 
@@ -545,8 +547,8 @@ Two jobs then run:
    images' own config labels (`org.opencontainers.image.description`, `.source`, `.licenses`, set by
    the caller's Dockerfile), never from the repository About text, so GHCR shows the image's own
    description. The job fails before publishing if any platform image lacks the description label
-   or the platform images disagree on the description, source, or licenses. Callers pick this up
-   with their next pin move.
+   or the platform images disagree on the description, source, or licenses. This requirement
+   arrived in v0.5.0; its caller action is in the [changelog](../CHANGELOG.md#v050-2026-12-06).
 
 The version tag is therefore written once, after every platform has built: if any platform fails,
 nothing is pushed at all. Each platform keeps its own
@@ -684,7 +686,8 @@ tracked `uv.lock` has the fleet revision. It has no inputs or opt-out. Callers w
 ### Adopting or moving the version
 
 Callers receive the requirement when they move their reusable CI pin to a revision that contains
-it. In that same change:
+it: v0.4.0 or later, as the [changelog](../CHANGELOG.md#v040-2026-12-01) records. In that same
+change:
 
 1. set the `.mise.toml` pin and any Dockerfile uv install to the fleet version, and run
    `mise install`;

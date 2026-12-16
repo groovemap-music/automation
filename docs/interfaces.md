@@ -2,7 +2,56 @@
 
 Caller repositories own build semantics. This repository owns orchestration, immutable action
 selection, permission boundaries, retained evidence, and failure behavior. Every caller must pin
-the selected workflow or action to a reviewed forty-character commit SHA.
+the selected workflow or action to a reviewed forty-character commit SHA, followed by a
+`# vX.Y.Z` comment naming the release that SHA is.
+
+## Versions and caller pins
+
+This repository publishes annotated `vX.Y.Z` tags (tag message `vX.Y.Z`), prepared by Commitizen from
+conventional commits, with the generated entries in `CHANGELOG.md`. A tag is a version label for a
+reviewed commit; callers still pin the commit, so the tag name is never resolved at run time:
+
+```yaml
+uses: groovemap-music/automation/.github/workflows/reusable-ci.yml@<40-character-sha> # vX.Y.Z
+```
+
+`<40-character-sha>` is the commit that `vX.Y.Z` points to (`git rev-parse vX.Y.Z^{commit}`). Keep
+the comment on every automation `uses:` line, and pin every automation workflow and action in one
+caller to the same release. Dependabot `github-actions` updates read the comment, find the newer
+tag, and open a pull request that moves both the SHA and the comment. The review of that pull request
+is the review that the SHA rule asks for: read the `CHANGELOG.md` entries between the two versions.
+Callers must pin a tag's commit and keep the comment, so that Dependabot moves them release by
+release.
+
+What a bump means for callers, while the version is below 1.0 (`major_version_zero`):
+
+| bump | meaning | what a reviewer of the pin pull request does |
+|---|---|---|
+| patch (`0.1.0` to `0.1.1`) | fixes only; inputs, outputs, secrets, permissions and failure behavior are as documented | confirm CI passes |
+| minor (`0.1.x` to `0.2.0`) | new optional inputs or behavior, **or a breaking interface change**: a removed or renamed input, output or secret, a new required input, wider permissions, or a changed failure mode | read the changelog, the `BREAKING CHANGE` entries and this document, and adapt the caller in the same pull request |
+| major | not used before 1.0 | |
+
+From 1.0, a breaking change is a major bump, a minor bump is backward compatible, and a patch bump
+is fixes only. A commit that breaks an interface carries a `!` or a `BREAKING CHANGE:` footer, so
+the changelog lists it first.
+
+### Release procedure
+
+Cutting a release is an operator-approved action. A developer or agent prepares it; none of them
+tags or pushes without the operator's approval.
+
+1. On a clean, up-to-date `main`, run `just bump-preview` to see the next version and its changelog.
+2. Add hand-written notes under `## Unreleased` / `### Release notes` in `CHANGELOG.md` if callers
+   need them (see [the Justfile contract](justfile-contract.md)).
+3. Run `just bump` to write the new version into `.cz.toml` and the entry into `CHANGELOG.md`. It
+   does not commit, tag, or push. Commit the result as `chore(release): prepare vX.Y.Z` in a pull
+   request, and run `just check`.
+4. After the pull request merges and the operator approves, create the annotated tag on the merge
+   commit (`git tag -a vX.Y.Z -m vX.Y.Z <commit>`) and push it. The tag is never moved or reused.
+5. Open the caller pin pull requests, or let Dependabot open them.
+
+`just setup` installs Commitizen through mise (`pipx:commitizen`, run by uv); this repository has no
+Python project.
 
 ## Pull-request CI
 
@@ -339,7 +388,7 @@ on:
 
 jobs:
   required:
-    uses: groovemap-music/automation/.github/workflows/reusable-ci.yml@0123456789abcdef0123456789abcdef01234567
+    uses: groovemap-music/automation/.github/workflows/reusable-ci.yml@0123456789abcdef0123456789abcdef01234567 # vX.Y.Z
     with:
       language: mixed
       setup-command: just setup

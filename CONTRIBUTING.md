@@ -13,7 +13,10 @@ repository-neutral, explicit, and testable.
 
 Every external `uses:` reference must use a full 40-character commit revision. Reusable inputs,
 outputs, permissions, required secrets, and failure behavior must be documented alongside their
-implementation. Do not weaken validation for dependency-update pull requests.
+implementation. Callers pin automation as `@<sha> # vX.Y.Z`; mark an interface-breaking commit with
+`!` or a `BREAKING CHANGE:` footer, and see [Versions and caller
+pins](docs/interfaces.md#versions-and-caller-pins) for the release procedure. Tagging and pushing a
+release need the operator's approval. Do not weaken validation for dependency-update pull requests.
 
 ## Public-safe contributions
 

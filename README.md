@@ -4,7 +4,8 @@
 actions for GrooveMap repositories. It provides a complete pull-request gate for Python, Rust,
 Node, mixed, container, coverage, security, package, and install checks, plus an attested
 tag-release path. Callers select their repository-owned commands and consume these interfaces at
-immutable full commit revisions.
+immutable full commit revisions, written `@<sha> # vX.Y.Z` so Dependabot can move them to the next
+release; see [Versions and caller pins](docs/interfaces.md#versions-and-caller-pins).
 
 The maintained contract and its local evidence are summarized in [contract status](docs/readiness.md).
 Repository visibility is an operator-controlled concern; validation and release-contract tests do

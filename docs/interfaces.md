@@ -361,8 +361,10 @@ Private Python-library access requires all three explicit inputs: `requires-priv
 `PRIVATE_LIBRARY_PRIVATE_KEY` secret. Missing credentials or an invalid revision fails before
 setup. The checkout is `${GITHUB_WORKSPACE}/python-libraries`, matching the root path excluded by
 consumer `.gitignore` and `.dockerignore` files. There is no source-only or dependency-update
-fallback. The GitHub App token is minted with `permission-contents: read` only, and is removed from
-the global Git configuration when the job ends.
+fallback. The GitHub App token is minted with `permission-contents: read` only, for the `python-libraries` repository only. Its Git rewrite
+covers `https://github.com/groovemap-music/python-libraries` and no other github.com URL, and the
+rewrite is removed from the global Git configuration when the job ends; a cleanup failure fails the
+job. The operator must install the GitHub App on `python-libraries` alone with read-only Contents.
 
 No checkout in either reusable workflow persists its token in `.git/config`
 (`persist-credentials: false`). A caller command that needs authenticated Git against its own

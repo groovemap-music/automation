@@ -433,7 +433,7 @@ jobs:
         env:
           APP_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
-          git config --global url."https://x-access-token:${APP_TOKEN}@github.com/".insteadOf "https://github.com/"
+          git config --global url."https://x-access-token:${APP_TOKEN}@github.com/groovemap-music/python-libraries".insteadOf "https://github.com/groovemap-music/python-libraries"
           echo "GROOVEMAP_RUNTIME_REPO=${GITHUB_WORKSPACE}/python-libraries" >> "${GITHUB_ENV}"
           echo "GROOVEMAP_LIBRARIES_REPO=${GITHUB_WORKSPACE}/python-libraries" >> "${GITHUB_ENV}"
 
@@ -874,7 +874,7 @@ jobs:
         shell: bash
         env:
           APP_TOKEN: ${{ steps.app-token.outputs.token }}
-        run: git config --global --remove-section "url.https://x-access-token:${APP_TOKEN}@github.com/" || true
+        run: if git config --global --get-regexp insteadof >/dev/null; then git config --global --remove-section "url.https://x-access-token:${APP_TOKEN}@github.com/groovemap-music/python-libraries"; fi
 
       - name: Report Rust compiler cache statistics
         if: always() && ((inputs.language == 'rust' && inputs.rust-compiler-cache != 'off') || (inputs.language == 'mixed' && inputs.rust-compiler-cache == 'on'))
@@ -999,7 +999,7 @@ jobs:
         env:
           APP_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
-          git config --global url."https://x-access-token:${APP_TOKEN}@github.com/".insteadOf "https://github.com/"
+          git config --global url."https://x-access-token:${APP_TOKEN}@github.com/groovemap-music/python-libraries".insteadOf "https://github.com/groovemap-music/python-libraries"
           echo "GROOVEMAP_RUNTIME_REPO=${GITHUB_WORKSPACE}/python-libraries" >> "${GITHUB_ENV}"
           echo "GROOVEMAP_LIBRARIES_REPO=${GITHUB_WORKSPACE}/python-libraries" >> "${GITHUB_ENV}"
 
@@ -1178,7 +1178,7 @@ jobs:
         shell: bash
         env:
           APP_TOKEN: ${{ steps.app-token.outputs.token }}
-        run: git config --global --remove-section "url.https://x-access-token:${APP_TOKEN}@github.com/" || true
+        run: if git config --global --get-regexp insteadof >/dev/null; then git config --global --remove-section "url.https://x-access-token:${APP_TOKEN}@github.com/groovemap-music/python-libraries"; fi
 
   browser-codecov:
     name: Browser coverage (${{ matrix.upload.project }})

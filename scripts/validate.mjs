@@ -455,7 +455,7 @@ const CODECOV_UPLOAD_STEPS = [["validate", "Upload coverage to Codecov"], ["brow
 // The one command allowed to swallow its failure: best-effort credential cleanup, which runs after
 // the gates have already reported and has nothing to remove when the token was never minted.
 const CLEANUP_STEP = "Remove private Git credentials";
-const CLEANUP_RUN = 'git config --global --remove-section "url.https://x-access-token:${APP_TOKEN}@github.com/" || true';
+const CLEANUP_RUN = 'if git config --global --get-regexp insteadof >/dev/null; then git config --global --remove-section "url.https://x-access-token:${APP_TOKEN}@github.com/groovemap-music/python-libraries"; fi';
 const SWALLOWED_FAILURE = /\|\|\s*(?:true|:|exit\s+0)(?=[\s;)]|$)|\bset\s+\+e\b/;
 // zizmor findings this repository accepts by design, each as a comment line directly above the
 // line it covers. Any other suppression is drift.

@@ -23,6 +23,14 @@ when a composite action directory is outside Dependabot's `github-actions` direc
 With v5, mise-action installs the newest mise release that is at least a day old unless the step
 sets `version`; tools pinned in `.mise.toml` are unaffected. No caller action.
 
+### The private-library token reaches only `python-libraries`
+
+The GitHub App token is still minted with `permission-contents: read`, and the Git rewrite that
+carries it now matches only `https://github.com/groovemap-music/python-libraries`, not every
+github.com fetch. The `Remove private Git credentials` cleanup no longer ends in `|| true`, so a
+failed removal fails the job. The operator should install the App on `python-libraries` alone with
+read-only Contents. No caller action.
+
 ### Version tags and this changelog
 
 Reviewed revisions of `main` are tagged `vMAJOR.MINOR.PATCH`, and each tag's message is that

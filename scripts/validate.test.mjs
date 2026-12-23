@@ -3291,14 +3291,15 @@ test("every caller-configured gate runs its input verbatim, unconditionally, und
 });
 
 test("only the declared credential cleanup may swallow a failure, and only declared zizmor findings are suppressed", () => {
-  const cleanup = '        run: git config --global --remove-section "url.https://x-access-token:${APP_TOKEN}@github.com/" || true';
+  const cleanup = '        run: if git config --global --get-regexp insteadof >/dev/null; then git config --global --remove-section "url.https://x-access-token:${APP_TOKEN}@github.com/groovemap-music/python-libraries"; fi';
   assert.ok(REUSABLE_CI.includes(cleanup));
-  const moved = REUSABLE_CI.replace(cleanup, cleanup.replace(" || true", "")).replace(
+  assert.ok(!cleanup.includes("||"));
+  const moved = REUSABLE_CI.replace(cleanup, `${cleanup} || true`).replace(
     "run: ${{ inputs.license-command }}",
     "run: |\n          ${{ inputs.license-command }} || :",
   );
   assert.ok(failureSwallowingIssues(CI_PATH, moved).some((issue) => issue.endsWith("must not swallow a failure: ${{ inputs.license-command }} || :")));
-  const renamed = REUSABLE_CI.replace(
+  const renamed = REUSABLE_CI.replaceAll(cleanup, `${cleanup} || true`).replace(
     "      - name: Remove private Git credentials\n        if: always() && inputs.requires-private-library\n",
     "      - name: Tidy up\n        if: always() && inputs.requires-private-library\n",
   );
@@ -3318,6 +3319,17 @@ test("only the declared credential cleanup may swallow a failure, and only decla
   ]) {
     assert.notEqual(source, REUSABLE_CI);
     assert.ok(failureSwallowingIssues(CI_PATH, source).some((issue) => issue.includes("undeclared zizmor suppression")));
+  }
+});
+
+test("the private-library token is read-only, rewrites only python-libraries, and its cleanup cannot fail silently", () => {
+  const rewrite = 'url."https://x-access-token:${APP_TOKEN}@github.com/groovemap-music/python-libraries".insteadOf "https://github.com/groovemap-music/python-libraries"';
+  for (const [name, source, count] of [["ci", REUSABLE_CI, 2], ["release", readFileSync(resolve(ROOT, ".github/workflows/reusable-release.yml"), "utf8"), 2]]) {
+    assert.equal(source.split("create-github-app-token@").length - 1, count, name);
+    assert.equal(source.split("          permission-contents: read\n").length - 1, count, `${name} mints contents:read only`);
+    assert.equal(source.split(rewrite).length - 1, count, `${name} rewrites only python-libraries`);
+    assert.ok(!source.includes('insteadOf "https://github.com/"'), `${name} must not rewrite all of github.com`);
+    assert.ok(!/remove-section[^\n]*\|\|/.test(source), `${name} cleanup must not swallow failure`);
   }
 });
 

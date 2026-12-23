@@ -23,12 +23,6 @@ It performs five deterministic groups of checks:
 4. `just lint`: `actionlint` with `shellcheck`, then `zizmor --offline`, over every workflow,
    composite action, and the Dependabot configuration. All three are pinned in `.mise.toml`; the
    recipe fails when one is missing, because actionlint otherwise skips its shell checks silently.
-5. `scripts/changelog.py check`, against the full local history and tags: `CHANGELOG.md` starts
-   with `## Unreleased`; every version section names a commit that `HEAD` contains and that
-   descends from the version below it; every `(breaking)` entry, and no other, has a
-   **Caller action required** paragraph; every commit marked breaking adds one; and every local
-   `v*` tag is annotated, on its section's revision, with that section as its message. A shallow
-   clone exits `2` rather than passing on partial history.
 
 ## Gates that cannot be switched off
 
@@ -44,7 +38,7 @@ Validation now reads the parsed steps instead. Every caller-configured gate must
 `${{ inputs.<name> }}` under `shell: bash`, with no condition; the guard and evidence steps must run
 without a condition; and every job keeps its exact condition and dependencies. `continue-on-error`,
 `|| true`, `|| :`, `|| exit 0`, and `set +e` are rejected file-wide, apart from the best-effort
-`Remove private Git credentials` cleanup, whose step name, condition, and command are pinned. Both
+`Remove private Git credentials` cleanup (a guarded `if`, with no `|| true`), whose step name, condition, and command are pinned. Both
 Codecov uploads must keep `fail_ci_if_error: true`. Behavior tests run the interface,
 private-library, release-identity, and checksum programs from the workflows, under GitHub's own
 `bash --noprofile --norc -eo pipefail`, with bad input and require a non-zero exit. A replay test

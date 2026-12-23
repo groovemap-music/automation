@@ -1,0 +1,11 @@
+[tool.commitizen]
+name = "cz_conventional_commits"
+version_provider = "commitizen"
+version = "0.1.0"
+version_scheme = "semver"
+major_version_zero = true
+tag_format = "v$version"
+annotated_tag = true
+bump_message = "chore(release): prepare v$new_version"
+update_changelog_on_bump = true
+changelog_file = "CHANGELOG.md"

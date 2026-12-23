@@ -29,7 +29,7 @@ repository.
 
 ## Change discipline
 
-Reusable interfaces are versioned by immutable source revision. A change that alters permissions,
+Reusable interfaces are versioned by annotated `vX.Y.Z` tags on immutable source revisions; callers pin the revision and name the tag in a comment. A change that alters permissions,
 inputs, outputs, required secrets, job identity, or failure behavior must update documentation and
 contract tests. A change that makes an unchanged caller fail is marked breaking in its commit (`!`
 or a `BREAKING CHANGE:` footer) and adds a `(breaking)` entry with a **Caller action required**

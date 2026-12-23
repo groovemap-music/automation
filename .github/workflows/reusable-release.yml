@@ -257,7 +257,7 @@ jobs:
           fi
 
       - name: Set up pinned repository tools
-        uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           install: true
           # A release installs its pinned tools fresh rather than restoring a cache another ref wrote.
@@ -307,7 +307,7 @@ jobs:
         env:
           APP_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
-          git config --global url."https://x-access-token:${APP_TOKEN}@github.com/".insteadOf "https://github.com/"
+          git config --global url."https://x-access-token:${APP_TOKEN}@github.com/groovemap-music/python-libraries".insteadOf "https://github.com/groovemap-music/python-libraries"
           echo "GROOVEMAP_RUNTIME_REPO=${GITHUB_WORKSPACE}/python-libraries" >> "${GITHUB_ENV}"
           echo "GROOVEMAP_LIBRARIES_REPO=${GITHUB_WORKSPACE}/python-libraries" >> "${GITHUB_ENV}"
 
@@ -642,7 +642,7 @@ jobs:
         shell: bash
         env:
           APP_TOKEN: ${{ steps.app-token.outputs.token }}
-        run: git config --global --remove-section "url.https://x-access-token:${APP_TOKEN}@github.com/" || true
+        run: if git config --global --get-regexp insteadof >/dev/null; then git config --global --remove-section "url.https://x-access-token:${APP_TOKEN}@github.com/groovemap-music/python-libraries"; fi
 
   publish:
     name: Publish release evidence
@@ -990,7 +990,7 @@ jobs:
           ref: ${{ github.ref }}
 
       - name: Set up pinned repository tools
-        uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           install: true
           # A release installs its pinned tools fresh rather than restoring a cache another ref wrote.
@@ -1040,7 +1040,7 @@ jobs:
         env:
           APP_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
-          git config --global url."https://x-access-token:${APP_TOKEN}@github.com/".insteadOf "https://github.com/"
+          git config --global url."https://x-access-token:${APP_TOKEN}@github.com/groovemap-music/python-libraries".insteadOf "https://github.com/groovemap-music/python-libraries"
           echo "GROOVEMAP_RUNTIME_REPO=${GITHUB_WORKSPACE}/python-libraries" >> "${GITHUB_ENV}"
           echo "GROOVEMAP_LIBRARIES_REPO=${GITHUB_WORKSPACE}/python-libraries" >> "${GITHUB_ENV}"
 
@@ -1264,7 +1264,7 @@ jobs:
         shell: bash
         env:
           APP_TOKEN: ${{ steps.app-token.outputs.token }}
-        run: git config --global --remove-section "url.https://x-access-token:${APP_TOKEN}@github.com/" || true
+        run: if git config --global --get-regexp insteadof >/dev/null; then git config --global --remove-section "url.https://x-access-token:${APP_TOKEN}@github.com/groovemap-music/python-libraries"; fi
 
   image-index:
     name: Multi-platform image index

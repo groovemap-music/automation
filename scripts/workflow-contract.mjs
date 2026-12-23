@@ -900,6 +900,21 @@ export function renderReleaseContract(content, scenario) {
   };
 }
 
+// The github-actions entry must scan the root and every composite action directory. A bare
+// `directory: /` only reaches .github/workflows and a root action.yml, so the composite actions go unchecked.
+export function validateDependabotActionDirectories(content) {
+  const start = content.match(/^  - package-ecosystem:\s*github-actions\s*$/m);
+  if (!start) return ["Dependabot github-actions entry is missing"];
+  const rest = content.slice(start.index + start[0].length);
+  const block = rest.slice(0, rest.search(/^  - package-ecosystem:/m) === -1 ? rest.length : rest.search(/^  - package-ecosystem:/m));
+  if (/^    directory:/m.test(block)) return ["Dependabot github-actions must use directories, not directory"];
+  const listed = block.match(/^    directories:\s*\n((?:      - .*\n?)*)/m);
+  if (!listed) return ["Dependabot github-actions must declare directories"];
+  const entries = listed[1].split("\n").map((line) => line.replace(/^      - /, "").trim().replace(/^['"]|['"]$/g, "")).filter(Boolean);
+  const missing = ["/", "/.github/actions/*"].filter((directory) => !entries.includes(directory));
+  return missing.map((directory) => `Dependabot github-actions directories must include ${directory}`);
+}
+
 export function validateDependabotLabels(content, expectedLabels) {
   const issues = [];
   const starts = [...content.matchAll(/^  - package-ecosystem:\s*([^\s#]+)/gm)];

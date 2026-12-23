@@ -2,7 +2,9 @@ version: 2
 updates:
   - package-ecosystem: github-actions
     # `directory: /` alone reads .github/workflows and a root action.yml, never the composite actions.
-    directories: ["/", "/.github/actions/*"]
+    directories:
+      - /
+      - /.github/actions/*
     schedule:
       interval: weekly
       day: monday

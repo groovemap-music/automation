@@ -13,6 +13,13 @@ import {
   validateDependabotLabels,
   validateWorkflowSource,
 } from "./workflow-contract.mjs";
+import {
+  docsIndexIssues,
+  documentedCallerIssues,
+  documentedPinIssues,
+  interfaceTableIssues,
+  minimalCallerIssues,
+} from "./interface-docs.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const MIT_SHA256 = "38b811191c91cc9577669a398064070bfed40c462bd084b789de409144f1b129";
@@ -48,6 +55,7 @@ const REQUIRED_FILES = [
   "docs/interfaces.md",
   "docs/justfile-contract.md",
   "docs/readiness.md",
+  "docs/signed-codecov-cli.md",
   "docs/validation.md",
   "fixtures/contracts/container-ci.json",
   "fixtures/contracts/container-release.json",
@@ -63,6 +71,7 @@ const REQUIRED_FILES = [
   "scripts/publication-hygiene.py",
   "scripts/bump-keeping-release-notes.test.py",
   "scripts/bump_keeping_release_notes.py",
+  "scripts/interface-docs.mjs",
   "scripts/publication-hygiene.test.py",
   "scripts/validate-database-fixtures.test.py",
   "scripts/validate-python-policy.test.py",
@@ -1204,6 +1213,29 @@ function checkMarkdown(errors) {
 
   const architecture = readFileSync(resolve(ROOT, "docs/architecture.md"), "utf8");
   if (!architecture.includes("```mermaid")) errors.push("docs/architecture.md: Mermaid architecture diagram is required");
+  checkInterfaceDocumentation(errors);
+}
+
+// The interface guide's tables, minimal callers and pins, and the documentation index, against the code.
+function checkInterfaceDocumentation(errors) {
+  const read = (path) => readFileSync(resolve(ROOT, path), "utf8");
+  const interfaces = read("docs/interfaces.md");
+  const workflowSources = Object.fromEntries(["reusable-ci.yml", "reusable-release.yml"]
+    .map((workflow) => [workflow, read(`.github/workflows/${workflow}`)]));
+  for (const [workflow, source] of Object.entries(workflowSources)) {
+    for (const issue of interfaceTableIssues(interfaces, workflow, source)) errors.push(`docs/interfaces.md: ${issue}`);
+  }
+  for (const issue of minimalCallerIssues(interfaces, workflowSources["reusable-ci.yml"], read("CHANGELOG.md")).issues) {
+    errors.push(`docs/interfaces.md: ${issue}`);
+  }
+  for (const path of enumerateFiles(ROOT).filter((file) => file.endsWith(".md"))) {
+    const display = relative(ROOT, path);
+    const content = readFileSync(path, "utf8");
+    errors.push(...documentedPinIssues(display, content));
+    errors.push(...documentedCallerIssues(display, content, workflowSources));
+  }
+  const docNames = readdirSync(resolve(ROOT, "docs")).filter((name) => name.endsWith(".md")).sort();
+  errors.push(...docsIndexIssues(read("docs/README.md"), docNames, extractLinks));
 }
 
 function checkLegalBoundary(errors) {

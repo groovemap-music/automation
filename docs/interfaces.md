@@ -5,6 +5,173 @@ selection, permission boundaries, retained evidence, and failure behavior. Every
 the selected workflow or action to a reviewed forty-character commit SHA, followed by a
 `# vX.Y.Z` comment naming the release that SHA is.
 
+## Quick start
+
+Save one of these as `.github/workflows/ci.yml`. Its `Required result` job is the one status check
+for branch protection to require. Each caller passes only the required inputs and runs the recipes of the
+[Justfile capability contract](justfile-contract.md), so the repository must define them. The SHA is
+the commit that `v0.1.0` points to; Dependabot moves the SHA and the comment together (see
+[Versions and caller pins](#versions-and-caller-pins)). Validation checks each caller against the
+current workflow.
+
+Python, with a Cobertura `coverage.xml`:
+
+<!-- minimal-caller: python -->
+```yaml
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+jobs:
+  ci:
+    uses: groovemap-music/automation/.github/workflows/reusable-ci.yml@8e00573c94eac5e4f9a5cad6b989b51f6572fde5 # v0.1.0
+    with:
+      language: python
+      setup-command: just setup
+      check-command: just check
+      coverage-command: just coverage
+      audit-command: just audit
+      license-command: just license-check
+      secret-scan-command: just secret-scan
+      package-command: just build
+      install-command: just install-check
+      coverage-files: coverage.xml
+```
+
+Rust, with an LCOV report (`language: rust` also turns on the `sccache` compiler cache):
+
+<!-- minimal-caller: rust -->
+```yaml
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+jobs:
+  ci:
+    uses: groovemap-music/automation/.github/workflows/reusable-ci.yml@8e00573c94eac5e4f9a5cad6b989b51f6572fde5 # v0.1.0
+    with:
+      language: rust
+      setup-command: just setup
+      check-command: just check
+      coverage-command: just coverage
+      audit-command: just audit
+      license-command: just license-check
+      secret-scan-command: just secret-scan
+      package-command: just build
+      install-command: just install-check
+      coverage-files: target/lcov.info
+```
+
+Node, with an LCOV report:
+
+<!-- minimal-caller: node -->
+```yaml
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+jobs:
+  ci:
+    uses: groovemap-music/automation/.github/workflows/reusable-ci.yml@8e00573c94eac5e4f9a5cad6b989b51f6572fde5 # v0.1.0
+    with:
+      language: node
+      setup-command: just setup
+      check-command: just check
+      coverage-command: just coverage
+      audit-command: just audit
+      license-command: just license-check
+      secret-scan-command: just secret-scan
+      package-command: just build
+      install-command: just install-check
+      coverage-files: coverage/lcov.info
+```
+
+Add optional inputs from the tables below as the repository grows: `image-command` for a
+container, `integration-command` for service-backed tests, the `e2e-*` commands and
+`browser-coverage-mapping` for browser tests, and `upload-codecov: true` with the `CODECOV_TOKEN`
+secret for Codecov. [Pull-request CI](#pull-request-ci) ends with a caller that uses most of them,
+and [Tag release](#tag-release) shows the release caller.
+
+### Reusable CI inputs
+
+`.github/workflows/reusable-ci.yml`. Validation fails when this table and the workflow's declared
+inputs disagree.
+
+<!-- inputs: reusable-ci.yml -->
+| input | type | required | default | purpose |
+| --- | --- | --- | --- | --- |
+| `language` | string | yes | — | `python`, `rust`, `node`, or `mixed` |
+| `setup-command` | string | yes | — | install locked dependencies only |
+| `check-command` | string | yes | — | format, lint, type, test, and contract checks |
+| `coverage-command` | string | yes | — | write the reports named in `coverage-files` |
+| `audit-command` | string | yes | — | audit locked dependencies for known vulnerabilities |
+| `license-command` | string | yes | — | check locked dependency licenses |
+| `secret-scan-command` | string | yes | — | scan source and history for secrets |
+| `package-command` | string | yes | — | build the distributable package or application |
+| `install-command` | string | yes | — | install and smoke-test the built artifact |
+| `coverage-files` | string | yes | — | newline-separated explicit report paths; each must exist after `coverage-command` |
+| `runner` | string | no | `ubuntu-24.04` | runner label for every job |
+| `rust-compiler-cache` | string | no | `auto` | `auto`, `on`, or `off`; see [Pull-request CI](#pull-request-ci) |
+| `sccache-gha-version` | string | no | empty | `SCCACHE_GHA_VERSION` cache namespace |
+| `image-command` | string | no | empty | build and inspect a local container image |
+| `integration-command` | string | no | empty | service-backed integration tests |
+| `e2e-setup-command` | string | no | empty | install browser dependencies |
+| `e2e-instrument-command` | string | no | empty | instrument JavaScript for browser coverage |
+| `e2e-command` | string | no | empty | run browser end-to-end tests |
+| `e2e-post-command` | string | no | empty | always-run report generation and teardown; required with `e2e-command` |
+| `e2e-matrix` | boolean | no | `false` | run each browser project in its own job |
+| `artifact-paths` | string | no | empty | extra files or directories to retain for 14 days |
+| `coverage-flags` | string | no | `unit` | Codecov flags for the generic upload |
+| `browser-coverage-mapping` | string | no | empty | JSON array of browser projects, their LCOV, and failure evidence |
+| `upload-codecov` | boolean | no | `false` | also upload coverage to Codecov |
+| `requires-private-library` | boolean | no | `false` | check out the private `python-libraries` repository |
+| `private-library-client-id` | string | no | empty | GitHub App client ID for the private library |
+| `private-library-revision` | string | no | empty | full commit SHA of the private library |
+
+<!-- secrets: reusable-ci.yml -->
+| secret | required | purpose |
+| --- | --- | --- |
+| `PRIVATE_LIBRARY_PRIVATE_KEY` | no | GitHub App private key, with `requires-private-library` |
+| `CODECOV_TOKEN` | no | Codecov upload token, with `upload-codecov` |
+
+### Tag release inputs
+
+`.github/workflows/reusable-release.yml`. Validation fails when this table and the workflow's
+declared inputs disagree.
+
+<!-- inputs: reusable-release.yml -->
+| input | type | required | default | purpose |
+| --- | --- | --- | --- | --- |
+| `repository-name` | string | yes | — | the caller's exact repository name, used for artifacts and images |
+| `setup-command` | string | yes | — | install locked dependencies only |
+| `check-command` | string | yes | — | complete source validation |
+| `release-command` | string | yes | — | build artifacts, `SHA256SUMS`, notices, and SBOM without publishing |
+| `artifact-path` | string | yes | — | newline-separated release files covered by checksums and provenance |
+| `runner` | string | no | `ubuntu-24.04` | runner label for the build jobs |
+| `artifact-variant` | string | no | empty | slug that tells apart several release jobs for one tag |
+| `checksums-path` | string | no | `dist/SHA256SUMS` | checksum manifest |
+| `notices-path` | string | no | `dist/THIRD_PARTY_NOTICES.json` | locked dependency notice |
+| `sbom-path` | string | no | `dist/sbom.json` | CycloneDX SBOM |
+| `publish-image` | boolean | no | `false` | publish a GHCR image under the version tag |
+| `platforms` | string | no | `linux/amd64` | `linux/amd64` or `linux/amd64,linux/arm64` |
+| `arm64-runner` | string | no | `ubuntu-24.04-arm` | native arm64 runner label |
+| `image-variant` | string | no | empty | image name suffix |
+| `build-context` | string | no | `.` | Docker build context |
+| `dockerfile` | string | no | `Dockerfile` | Dockerfile path relative to the build context |
+| `buildkit-cache-mounts` | string | no | empty | JSON object of BuildKit cache-mount ids and container paths |
+| `prepare-image-command` | string | no | empty | stage locked build inputs in the Docker context |
+| `requires-private-library` | boolean | no | `false` | check out the private `python-libraries` repository |
+| `private-library-client-id` | string | no | empty | GitHub App client ID for the private library |
+| `private-library-revision` | string | no | empty | full commit SHA of the private library |
+
+<!-- secrets: reusable-release.yml -->
+| secret | required | purpose |
+| --- | --- | --- |
+| `PRIVATE_LIBRARY_PRIVATE_KEY` | no | GitHub App private key, with `requires-private-library` |
+
 ## Versions and caller pins
 
 This repository publishes annotated `vX.Y.Z` tags (tag message `vX.Y.Z`), prepared by Commitizen from
@@ -63,15 +230,9 @@ lint, type, test, coverage, contract, dependency-audit, license, secret-scan, pu
 package, install, integration, and container commands as an ordinary pull request. Optional integration and image
 steps are repository capabilities, not actor-specific fallbacks.
 
-The manifest's complete optional input set is `runner` (`ubuntu-24.04`),
-`rust-compiler-cache` (`auto`), `sccache-gha-version` (empty), `image-command` (empty),
-`integration-command` (empty), all four `e2e-*` commands (empty), `e2e-matrix` (`false`),
-`coverage-flags` (`unit`),
-`artifact-paths` (empty), `browser-coverage-mapping` (empty), `upload-codecov` (`false`),
-`requires-private-library` (`false`), `private-library-client-id` (empty), and
-`private-library-revision` (empty). Values in parentheses are defaults. The two optional secrets are
-`PRIVATE_LIBRARY_PRIVATE_KEY` and `CODECOV_TOKEN`. The workflow requests only `contents: read` and
-has no caller-visible outputs; `browser-mapping-valid` is an internal job output used by the
+Every input, its type and its default are in the [reusable CI inputs](#reusable-ci-inputs) table.
+The two optional secrets are `PRIVATE_LIBRARY_PRIVATE_KEY` and `CODECOV_TOKEN`. The workflow requests
+only `contents: read` and has no caller-visible outputs; `browser-mapping-valid` is an internal job output used by the
 browser-upload job.
 
 The caller must provide these nonblank inputs:
@@ -228,7 +389,10 @@ steps: the project jobs are skipped, and Required result requires them to be ski
 ### Publication hygiene
 
 The `Reject committed bytecode and local home paths` step runs in `validate` for every caller,
-immediately after the secret scan, with no input, no condition and no network access. It exists
+immediately after the secret scan, with no input and no condition. Its one network access is an
+unauthenticated fetch of the scanning script from this public repository, at the commit of the
+workflow the caller pinned (see the end of this section); the scan itself reads only the
+checked-out repository. It exists
 because CPython bytecode embeds the absolute path of the source file it was compiled from, which is
 usually a developer's home directory, and neither a secret scanner nor a linter reads compiled
 binaries for that. The check fails on:
@@ -497,15 +661,8 @@ can push a tag can still trigger it, so infrastructure must also keep a tag rule
 caller repository that restricts who may create `v*` tags. The workflow treats that ruleset as a
 second, required layer and does not replace it.
 
-Its required inputs are `repository-name`, `setup-command`, `check-command`, `release-command`, and
-`artifact-path`. Optional inputs and defaults are `runner` (`ubuntu-24.04`), `artifact-variant`
-(empty), `checksums-path` (`dist/SHA256SUMS`), `notices-path`
-(`dist/THIRD_PARTY_NOTICES.json`), `sbom-path` (`dist/sbom.json`), `publish-image` (`false`),
-`platforms` (`linux/amd64`), `arm64-runner` (`ubuntu-24.04-arm`), `image-variant` (empty),
-`build-context` (`.`), `dockerfile` (`Dockerfile`),
-`buildkit-cache-mounts` (empty), `prepare-image-command` (empty),
-`requires-private-library` (`false`), `private-library-client-id` (empty), and
-`private-library-revision` (empty). `PRIVATE_LIBRARY_PRIVATE_KEY` is the only declared secret. The
+Every input, its type and its default are in the [tag release inputs](#tag-release-inputs) table.
+`PRIVATE_LIBRARY_PRIVATE_KEY` is the only declared secret. The
 workflow has no caller-visible outputs (its `identity` job outputs only feed its own jobs). The
 caller grants `contents: read`, `attestations: write`, `id-token: write`, and `packages: write`, as
 in the example below, but no job that runs caller code receives the three write scopes. Its
@@ -672,7 +829,7 @@ on:
 
 jobs:
   release:
-    uses: groovemap-music/automation/.github/workflows/reusable-release.yml@0123456789abcdef0123456789abcdef01234567
+    uses: groovemap-music/automation/.github/workflows/reusable-release.yml@0123456789abcdef0123456789abcdef01234567 # vX.Y.Z
     with:
       repository-name: catalog-api
       setup-command: just setup
@@ -821,7 +978,7 @@ Do not exempt a file or fixture. Prefer `create_autospec(Interface, instance=Tru
 before its authoritative `just check` step:
 
 ```yaml
-- uses: groovemap-music/automation/.github/actions/validate-database-fixtures@<full-commit-sha>
+- uses: groovemap-music/automation/.github/actions/validate-database-fixtures@<40-character-sha> # vX.Y.Z
   with:
     paths: tests
 - run: just check

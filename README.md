@@ -37,10 +37,11 @@ unspecced Neo4j and PostgreSQL pytest fixtures before running their repository-o
 ## Using it from a caller repository
 
 Add a workflow that calls a reusable workflow at a full commit revision, and pass your own
-`just` recipes as inputs. Copy a complete, working caller from the
-[interface guide](docs/interfaces.md): [pull-request CI](docs/interfaces.md#pull-request-ci) and
-[tag release](docs/interfaces.md#tag-release). Your repository must expose the recipes named in the
-[Justfile capability contract](docs/justfile-contract.md).
+`just` recipes as inputs. The [quick start](docs/interfaces.md#quick-start) opens the interface
+guide with a minimal Python, Rust and Node caller pinned to `v0.1.0`, followed by a table of every
+input of [pull-request CI](docs/interfaces.md#reusable-ci-inputs) and
+[tag release](docs/interfaces.md#tag-release-inputs). Your repository must expose the recipes named
+in the [Justfile capability contract](docs/justfile-contract.md).
 
 ### Moving your pin
 

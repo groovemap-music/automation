@@ -52,6 +52,7 @@ import {
   validateBrowserCoverageMapping,
   validateBuildkitCacheMounts,
   validateCoverageFiles,
+  validateDependabotActionDirectories,
   validateDependabotLabels,
   validateWorkflowCall,
   validateWorkflowSource,
@@ -1495,6 +1496,14 @@ test("rejects missing and extra Dependabot labels", () => {
     const unsafe = DEPENDABOT.replace("[dependencies, github-actions]", labels);
     assert.ok(validateDependabotLabels(unsafe, ["dependencies", "github-actions"]).length > 0);
   }
+});
+
+test("requires Dependabot github-actions to scan the root and every composite action directory", () => {
+  assert.deepEqual(validateDependabotActionDirectories(DEPENDABOT), []);
+  const single = DEPENDABOT.replace("    directories:\n      - /\n      - /.github/actions/*\n", "    directory: /\n");
+  assert.deepEqual(validateDependabotActionDirectories(single), ["Dependabot github-actions must use directories, not directory"]);
+  const rootOnly = DEPENDABOT.replace("      - /.github/actions/*\n", "");
+  assert.match(validateDependabotActionDirectories(rootOnly).join("\n"), /must include \/\.github\/actions\/\*/);
 });
 
 const COMPOSITE_ACTION_DIRECTORIES = readdirSync(resolve(ROOT, ".github/actions"))

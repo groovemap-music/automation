@@ -25,12 +25,14 @@ test:
     PYTHONPYCACHEPREFIX=.build/pycache python3 scripts/publication-hygiene.test.py
 
 # Preview the next version from conventional commits; changes nothing.
+# Commitizen comes from mise (.mise.toml), so the recipe runs it through `mise exec` and needs no mise activation.
 bump-preview:
-    cz bump --dry-run --yes --changelog
+    mise exec -- cz bump --dry-run --yes --changelog
 
 # Prepare the next version: version metadata and CHANGELOG.md only. Does not commit, tag, or push.
+# Runs through `mise exec` so the wrapper's `cz` call finds Commitizen without mise activation.
 bump:
-    python3 scripts/bump_keeping_release_notes.py
+    mise exec -- python3 scripts/bump_keeping_release_notes.py
 
 # Reject tracked bytecode and absolute user-home paths in the worktree and in every commit.
 hygiene *args:

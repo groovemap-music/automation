@@ -51,7 +51,8 @@ tags or pushes without the operator's approval.
 5. Open the caller pin pull requests, or let Dependabot open them.
 
 `just setup` installs Commitizen through mise (`pipx:commitizen`, run by uv); this repository has no
-Python project.
+Python project. `just bump-preview` and `just bump` call Commitizen through `mise exec --`, so both
+run from a plain shell after `just setup`, without mise activated.
 
 ## Pull-request CI
 

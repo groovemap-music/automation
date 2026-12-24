@@ -661,6 +661,8 @@ jobs:
       attestations: write
       contents: read
       id-token: write
+    outputs:
+      fileset-digest: ${{ steps.fileset.outputs.digest }}
     steps:
       - name: Download unattested release files
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -746,6 +748,35 @@ jobs:
           if not isinstance(document, dict) or document.get("bomFormat") != "CycloneDX":
               fail("SBOM must be a CycloneDX JSON document (bomFormat == CycloneDX): " + sbom)
           load(notices, "notice file")
+          PY
+
+      - name: Record the attested file set digest
+        id: fileset
+        shell: bash
+        env:
+          CHECKSUMS_PATH: ${{ inputs.checksums-path }}
+          NOTICES_PATH: ${{ inputs.notices-path }}
+          SBOM_PATH: ${{ inputs.sbom-path }}
+          ARTIFACT_PATH: ${{ inputs.artifact-path }}
+        run: |
+          # github-release recomputes this over its own download and refuses to upload on a mismatch.
+          python3 -I - <<'PY'
+          import glob, hashlib, os, sys
+
+          files = set()
+          for pattern in os.environ["ARTIFACT_PATH"].splitlines():
+              pattern = pattern.strip()
+              if pattern:
+                  files.update(m for m in glob.glob(pattern, recursive=True) if os.path.isfile(m))
+          for key in ("CHECKSUMS_PATH", "NOTICES_PATH", "SBOM_PATH"):
+              files.add(os.environ[key])
+          lines = []
+          for path in sorted(os.path.normpath(f) for f in files):
+              with open(path, "rb") as handle:
+                  lines.append(hashlib.sha256(handle.read()).hexdigest() + "  " + path + "\n")
+          digest = hashlib.sha256("".join(lines).encode()).hexdigest()
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write("digest=" + digest + "\n")
           PY
 
       - name: Attest release artifacts
@@ -863,6 +894,35 @@ jobs:
           if not isinstance(document, dict) or document.get("bomFormat") != "CycloneDX":
               fail("SBOM must be a CycloneDX JSON document (bomFormat == CycloneDX): " + sbom)
           load(notices, "notice file")
+          PY
+
+      - name: Bind the files to what publish attested
+        shell: bash
+        env:
+          ATTESTED_DIGEST: ${{ needs.publish.outputs.fileset-digest }}
+          CHECKSUMS_PATH: ${{ inputs.checksums-path }}
+          NOTICES_PATH: ${{ inputs.notices-path }}
+          SBOM_PATH: ${{ inputs.sbom-path }}
+          ARTIFACT_PATH: ${{ inputs.artifact-path }}
+        run: |
+          python3 -I - <<'PY'
+          import glob, hashlib, os, sys
+
+          files = set()
+          for pattern in os.environ["ARTIFACT_PATH"].splitlines():
+              pattern = pattern.strip()
+              if pattern:
+                  files.update(m for m in glob.glob(pattern, recursive=True) if os.path.isfile(m))
+          for key in ("CHECKSUMS_PATH", "NOTICES_PATH", "SBOM_PATH"):
+              files.add(os.environ[key])
+          lines = []
+          for path in sorted(os.path.normpath(f) for f in files):
+              with open(path, "rb") as handle:
+                  lines.append(hashlib.sha256(handle.read()).hexdigest() + "  " + path + "\n")
+          digest = hashlib.sha256("".join(lines).encode()).hexdigest()
+          if not os.environ["ATTESTED_DIGEST"] or digest != os.environ["ATTESTED_DIGEST"]:
+              print("::error::the downloaded release files differ from the files publish attested")
+              sys.exit(1)
           PY
 
       - name: Collect the verified release files

@@ -2397,6 +2397,7 @@ test("the default platforms value builds the amd64 image unprivileged and publis
     "Download unattested release files",
     "Verify the release handoff",
     "Verify checksums, notices, SBOM, and artifact set",
+    "Record the attested file set digest",
     "Attest release artifacts",
     "Retain repository-named release artifact",
   ]);
@@ -2438,6 +2439,7 @@ test("the GitHub Release job is opt-in, tag-gated, and the only job with content
     "Download unattested release files",
     "Verify the release handoff",
     "Re-verify checksums, notices, SBOM, and artifact set",
+    "Bind the files to what publish attested",
     "Collect the verified release files",
     "Create the GitHub Release if missing and upload the verified files",
   ]);

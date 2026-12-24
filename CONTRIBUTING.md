@@ -15,6 +15,11 @@ repository-neutral, explicit, and testable.
    `(breaking)`, give it a paragraph starting **Caller action required.**, and mark the commit
    breaking with `!` before its colon or a `BREAKING CHANGE:` footer.
 
+Pull requests from a fork run with no secrets. The gate that needs the private library fails with a
+message for the maintainer, and Codecov receives a tokenless upload under `owner:branch`; see [Fork
+pull requests](docs/interfaces.md#fork-pull-requests) for exactly what runs, what is skipped and what
+fails.
+
 Every external `uses:` reference must use a full 40-character commit revision. Reusable inputs,
 outputs, permissions, required secrets, and failure behavior must be documented alongside their
 implementation. Callers pin automation as `@<sha> # vX.Y.Z`; mark an interface-breaking commit with

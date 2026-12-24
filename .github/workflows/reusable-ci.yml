@@ -168,6 +168,7 @@ jobs:
     timeout-minutes: ${{ inputs.timeout-minutes >= 1 && inputs.timeout-minutes <= 120 && inputs.timeout-minutes || 45 }}
     outputs:
       browser-mapping-valid: ${{ steps.interface.outputs.browser-mapping-valid }}
+      fork-pull-request: ${{ steps.interface.outputs.fork-pull-request }}
       codecov-sha: ${{ steps.signed-codecov.outputs.sha }}
       codecov-branch: ${{ steps.signed-codecov.outputs.branch }}
       codecov-slug: ${{ steps.signed-codecov.outputs.slug }}
@@ -202,6 +203,7 @@ jobs:
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name || '' }}
           LANGUAGE: ${{ inputs.language }}
           RUST_COMPILER_CACHE: ${{ inputs.rust-compiler-cache }}
           SETUP_COMMAND: ${{ inputs.setup-command }}
@@ -231,6 +233,21 @@ jobs:
               exit 1
               ;;
           esac
+
+          # A pull request from a fork runs without secrets and with a read-only token. Say so in the job
+          # summary, so no green check can be mistaken for a check that ran with credentials.
+          fork_pull_request=false
+          if [[ "${EVENT_NAME}" == "pull_request" && -n "${PR_HEAD_REPO}" && "${PR_HEAD_REPO}" != "${GITHUB_REPOSITORY}" ]]; then
+            fork_pull_request=true
+            {
+              echo "### Fork pull request"
+              echo "This pull request comes from a fork, so GitHub withheld every secret. Steps that need one cannot run."
+              echo "Coverage, if enabled, is uploaded without a token under the fork-qualified branch name."
+              echo "See docs/interfaces.md, section Fork pull requests."
+            } >> "${GITHUB_STEP_SUMMARY}"
+          fi
+          echo "fork-pull-request=${fork_pull_request}" >> "${GITHUB_OUTPUT}"
+
           case "${LANGUAGE}" in
             python) test -f pyproject.toml ;;
             rust) test -f Cargo.toml ;;
@@ -380,6 +397,10 @@ jobs:
             exit 1
           fi
 
+          if [[ "${REQUIRES_PRIVATE_LIBRARY}" == "true" && "${fork_pull_request}" == "true" ]]; then
+            echo "::error::this fork pull request cannot run the full gate: it needs the private library and GitHub withholds secrets from forks. A maintainer must review the change and push it to a branch of this repository so the gate runs there; no reduced gate is substituted"
+            exit 1
+          fi
           if [[ "${REQUIRES_PRIVATE_LIBRARY}" == "true" ]]; then
             if [[ ! "${PRIVATE_LIBRARY_REVISION}" =~ ^[0-9a-f]{40}$ ]]; then
               echo "::error::private-library-revision must be a full lowercase commit SHA"
@@ -835,19 +856,20 @@ jobs:
         env:
           CODECOV_EVENT_PR: ${{ github.event.pull_request.number || '' }}
           CODECOV_EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}
+          CODECOV_EVENT_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name || '' }}
         shell: bash
         run: |
           set -euo pipefail
           root="$(mktemp -d "${RUNNER_TEMP}/signed-codecov.XXXXXXXX")"
           echo "cleanup-root=${root}" >> "${GITHUB_OUTPUT}"
           mkdir "${root}/assets" "${root}/environment"
-          curl --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --max-time 60 --retry 2 "https://raw.githubusercontent.com/groovemap-music/automation/d43b64008452f5b6ba15fffeeebdb73c2a00c044/scripts/signed-codecov/prepare.py" -o "${root}/assets/prepare.py"
+          curl --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --max-time 60 --retry 2 "https://raw.githubusercontent.com/groovemap-music/automation/cc2c3c780ca635326c07fca4bdb694ee6cdd45bc/scripts/signed-codecov/prepare.py" -o "${root}/assets/prepare.py"
           printf "%s  %s\n" "7a5d659e483721c1a8d0de1c250e5cffc46ec4dcf4a557791f109d7eda0a59be" "${root}/assets/prepare.py" | sha256sum --check --status
-          curl --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --max-time 60 --retry 2 "https://raw.githubusercontent.com/groovemap-music/automation/d43b64008452f5b6ba15fffeeebdb73c2a00c044/scripts/signed-codecov/metadata.py" -o "${root}/assets/metadata.py"
-          printf "%s  %s\n" "72112e76ea0fe65545a8be559660dd106ff47a4dcc530cbaab3c6ecc78a3436e" "${root}/assets/metadata.py" | sha256sum --check --status
-          curl --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --max-time 60 --retry 2 "https://raw.githubusercontent.com/groovemap-music/automation/d43b64008452f5b6ba15fffeeebdb73c2a00c044/scripts/signed-codecov/verifier.lock" -o "${root}/assets/verifier.lock"
+          curl --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --max-time 60 --retry 2 "https://raw.githubusercontent.com/groovemap-music/automation/cc2c3c780ca635326c07fca4bdb694ee6cdd45bc/scripts/signed-codecov/metadata.py" -o "${root}/assets/metadata.py"
+          printf "%s  %s\n" "c874d59e5cd8f22c1f59463556b6a1a7ceca7dc591c9bb865d362d78c34449bb" "${root}/assets/metadata.py" | sha256sum --check --status
+          curl --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --max-time 60 --retry 2 "https://raw.githubusercontent.com/groovemap-music/automation/cc2c3c780ca635326c07fca4bdb694ee6cdd45bc/scripts/signed-codecov/verifier.lock" -o "${root}/assets/verifier.lock"
           printf "%s  %s\n" "b514656736e6e2dd0773c47dca6e8d3433f0b2c0e7243df7e332f32851d4f425" "${root}/assets/verifier.lock" | sha256sum --check --status
-          curl --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --max-time 60 --retry 2 "https://raw.githubusercontent.com/groovemap-music/automation/d43b64008452f5b6ba15fffeeebdb73c2a00c044/scripts/signed-codecov/cli-dependencies.lock" -o "${root}/assets/cli-dependencies.lock"
+          curl --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --max-time 60 --retry 2 "https://raw.githubusercontent.com/groovemap-music/automation/cc2c3c780ca635326c07fca4bdb694ee6cdd45bc/scripts/signed-codecov/cli-dependencies.lock" -o "${root}/assets/cli-dependencies.lock"
           printf "%s  %s\n" "aa579662aea91f6c905ceee3c62c1ef1c87a8b955f116a4392a6b86367df1a3a" "${root}/assets/cli-dependencies.lock" | sha256sum --check --status
           /usr/bin/python3.12 "${root}/assets/prepare.py" prepare "${root}/environment" "${root}/assets" > "${root}/preparation.log" 2>&1 || { cat "${root}/preparation.log"; exit 1; }
           binary="$(tail -n 1 "${root}/preparation.log")"
@@ -864,7 +886,7 @@ jobs:
           files: ${{ steps.interface.outputs.codecov-files }}
           flags: ${{ inputs.coverage-flags }}
           disable_search: true
-          fail_ci_if_error: true
+          fail_ci_if_error: ${{ steps.interface.outputs.fork-pull-request != 'true' }}
           binary: ${{ steps.signed-codecov.outputs.binary }}
           override_commit: ${{ steps.signed-codecov.outputs.sha }}
           override_branch: ${{ steps.signed-codecov.outputs.branch }}
@@ -1322,13 +1344,13 @@ jobs:
           root="$(mktemp -d "${RUNNER_TEMP}/signed-codecov.XXXXXXXX")"
           echo "cleanup-root=${root}" >> "${GITHUB_OUTPUT}"
           mkdir "${root}/assets" "${root}/environment"
-          curl --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --max-time 60 --retry 2 "https://raw.githubusercontent.com/groovemap-music/automation/d43b64008452f5b6ba15fffeeebdb73c2a00c044/scripts/signed-codecov/prepare.py" -o "${root}/assets/prepare.py"
+          curl --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --max-time 60 --retry 2 "https://raw.githubusercontent.com/groovemap-music/automation/cc2c3c780ca635326c07fca4bdb694ee6cdd45bc/scripts/signed-codecov/prepare.py" -o "${root}/assets/prepare.py"
           printf "%s  %s\n" "7a5d659e483721c1a8d0de1c250e5cffc46ec4dcf4a557791f109d7eda0a59be" "${root}/assets/prepare.py" | sha256sum --check --status
-          curl --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --max-time 60 --retry 2 "https://raw.githubusercontent.com/groovemap-music/automation/d43b64008452f5b6ba15fffeeebdb73c2a00c044/scripts/signed-codecov/metadata.py" -o "${root}/assets/metadata.py"
-          printf "%s  %s\n" "72112e76ea0fe65545a8be559660dd106ff47a4dcc530cbaab3c6ecc78a3436e" "${root}/assets/metadata.py" | sha256sum --check --status
-          curl --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --max-time 60 --retry 2 "https://raw.githubusercontent.com/groovemap-music/automation/d43b64008452f5b6ba15fffeeebdb73c2a00c044/scripts/signed-codecov/verifier.lock" -o "${root}/assets/verifier.lock"
+          curl --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --max-time 60 --retry 2 "https://raw.githubusercontent.com/groovemap-music/automation/cc2c3c780ca635326c07fca4bdb694ee6cdd45bc/scripts/signed-codecov/metadata.py" -o "${root}/assets/metadata.py"
+          printf "%s  %s\n" "c874d59e5cd8f22c1f59463556b6a1a7ceca7dc591c9bb865d362d78c34449bb" "${root}/assets/metadata.py" | sha256sum --check --status
+          curl --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --max-time 60 --retry 2 "https://raw.githubusercontent.com/groovemap-music/automation/cc2c3c780ca635326c07fca4bdb694ee6cdd45bc/scripts/signed-codecov/verifier.lock" -o "${root}/assets/verifier.lock"
           printf "%s  %s\n" "b514656736e6e2dd0773c47dca6e8d3433f0b2c0e7243df7e332f32851d4f425" "${root}/assets/verifier.lock" | sha256sum --check --status
-          curl --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --max-time 60 --retry 2 "https://raw.githubusercontent.com/groovemap-music/automation/d43b64008452f5b6ba15fffeeebdb73c2a00c044/scripts/signed-codecov/cli-dependencies.lock" -o "${root}/assets/cli-dependencies.lock"
+          curl --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --max-time 60 --retry 2 "https://raw.githubusercontent.com/groovemap-music/automation/cc2c3c780ca635326c07fca4bdb694ee6cdd45bc/scripts/signed-codecov/cli-dependencies.lock" -o "${root}/assets/cli-dependencies.lock"
           printf "%s  %s\n" "aa579662aea91f6c905ceee3c62c1ef1c87a8b955f116a4392a6b86367df1a3a" "${root}/assets/cli-dependencies.lock" | sha256sum --check --status
           /usr/bin/python3.12 "${root}/assets/prepare.py" prepare "${root}/environment" "${root}/assets" > "${root}/preparation.log" 2>&1 || { cat "${root}/preparation.log"; exit 1; }
           binary="$(tail -n 1 "${root}/preparation.log")"
@@ -1344,7 +1366,7 @@ jobs:
           files: ${{ matrix.upload.lcov }}
           flags: e2e-${{ matrix.upload.project }}
           disable_search: true
-          fail_ci_if_error: true
+          fail_ci_if_error: ${{ needs.validate.outputs.fork-pull-request != 'true' }}
           binary: ${{ steps.signed-codecov.outputs.binary }}
           override_commit: ${{ needs.validate.outputs.codecov-sha }}
           override_branch: ${{ needs.validate.outputs.codecov-branch }}

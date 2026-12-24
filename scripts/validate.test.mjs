@@ -3175,6 +3175,35 @@ test("the CI interface step exits non-zero on a blank required input", () => {
   }
 });
 
+test("a fork pull request stops at the private library with a maintainer message and says so in the summary", () => {
+  const directory = mkdtempSync(resolve(tmpdir(), "groovemap-fork-"));
+  try {
+    const summary = resolve(directory, "summary.md");
+    const fork = { GITHUB_REPOSITORY: "example/public", GITHUB_STEP_SUMMARY: summary, PR_HEAD_REPO: "contributor/public" };
+    const rejected = runInterface({ ...PRIVATE_LIBRARY, PRIVATE_LIBRARY_PRIVATE_KEY: "", ...fork });
+    assert.notEqual(rejected.status, 0);
+    assert.match(rejected.stdout, /fork pull request cannot run the full gate.*maintainer must/);
+    assert.match(readFileSync(summary, "utf8"), /Fork pull request/);
+    // Without the private library the gate has nothing credentialed to skip: it runs, flagged in the summary.
+    const accepted = runInterface(fork);
+    assert.equal(accepted.status, 0, accepted.stdout + accepted.stderr);
+    // Same-repository pull requests, pushes and an absent head repository are never forks.
+    for (const environment of [{ ...fork, PR_HEAD_REPO: "example/public" }, { ...fork, PR_HEAD_REPO: "" }, { ...fork, EVENT_NAME: "push" }]) {
+      const ordinary = runInterface({ ...PRIVATE_LIBRARY, ...environment });
+      assert.equal(ordinary.status, 0, ordinary.stdout + ordinary.stderr);
+      assert.match(ordinary.stdout, /^(?![\s\S]*fork pull request)/);
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("the workflows never use pull_request_target and the fork flag reaches both Codecov uploads", () => {
+  assert.doesNotMatch(REUSABLE_CI, /pull_request_target/);
+  assert.match(REUSABLE_CI, /PR_HEAD_REPO: \$\{\{ github\.event\.pull_request\.head\.repo\.full_name \|\| '' \}\}/);
+  assert.equal(REUSABLE_CI.split("fork-pull-request != 'true' }}").length, 3);
+});
+
 test("both workflows' private-library guards exit non-zero on missing credentials or a mutable revision", () => {
   const accepted = runInterface(PRIVATE_LIBRARY);
   assert.equal(accepted.status, 0, accepted.stdout + accepted.stderr);
@@ -3481,8 +3510,9 @@ const MUTATIONS = [
     "      - name: Scan repository and history for secrets\n",
     "      - name: Scan repository and history for secrets\n        if: false\n"), { static: true }],
   ["M10 fail_ci_if_error: false on both uploads", CI_PATH, (s) => {
-    assert.equal(s.split("fail_ci_if_error: true").length, 3);
-    return s.replaceAll("fail_ci_if_error: true", "fail_ci_if_error: false");
+    const failCi = /fail_ci_if_error: \$\{\{ [^\n]*fork-pull-request != 'true' \}\}/g;
+    assert.equal(s.match(failCi).length, 2);
+    return s.replace(failCi, "fail_ci_if_error: false");
   }, { static: true }],
   ["M11 missing private-library credentials no longer exit 1", CI_PATH, (s) => replaceOnce(s,
     "no reduced gate is available\"\n              exit 1\n", "no reduced gate is available\"\n"),

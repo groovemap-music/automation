@@ -45,7 +45,7 @@ Validation now reads the parsed steps instead. Every caller-configured gate must
 without a condition; and every job keeps its exact condition and dependencies. `continue-on-error`,
 `|| true`, `|| :`, `|| exit 0`, and `set +e` are rejected file-wide, apart from the best-effort
 `Remove private Git credentials` cleanup (a guarded `if`, with no `|| true`), whose step name, condition, and command are pinned. Both
-Codecov uploads must keep `fail_ci_if_error: true`. Behavior tests run the interface,
+Codecov uploads must keep `fail_ci_if_error: true`, or the one exact expression that turns it off for fork pull requests only. Behavior tests run the interface,
 private-library, release-identity, and checksum programs from the workflows, under GitHub's own
 `bash --noprofile --norc -eo pipefail`, with bad input and require a non-zero exit. A replay test
 applies each of the 14 edits to the live workflow and requires the validator to report it, or the

@@ -257,12 +257,14 @@ class WorkflowBootstrapTests(unittest.TestCase):
                 self.assertEqual((repo / "scripts/signed-codecov" / name).read_bytes(), blob)
             self.assertLess(prep.index("sha256sum --check"), prep.index('prepare.py" prepare'))
             upload = upload.split("      - name: Remove isolated", 1)[0]
-            for required in ("steps.signed-codecov.outcome == 'success'", "binary: ${{ steps.signed-codecov.outputs.binary }}", "disable_search: true", "fail_ci_if_error: true", "override_commit:", "override_branch:", "slug:", "git_service:", "override_build:", "override_build_url:", "override_pr:"):
+            for required in ("steps.signed-codecov.outcome == 'success'", "binary: ${{ steps.signed-codecov.outputs.binary }}", "disable_search: true", "fail_ci_if_error: ${{ ", "fork-pull-request != 'true' }}", "override_commit:", "override_branch:", "slug:", "git_service:", "override_build:", "override_build_url:", "override_pr:"):
                 self.assertIn(required, upload)
             self.assertNotIn("skip_validation:", upload)
             self.assertNotIn("use_pypi:", upload)
         self.assertIn("needs.validate.outputs.codecov-sha", sites[1])
         self.assertIn("git", (repo / "scripts/signed-codecov/metadata.py").read_text())
+        self.assertEqual(workflow.count("CODECOV_EVENT_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name || '' }}"), 1)
+        self.assertNotIn("pull_request_target", workflow)
 
     def test_shallow_clone_is_reported_as_needing_full_history(self):
         with tempfile.TemporaryDirectory() as tmp:

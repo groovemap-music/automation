@@ -714,6 +714,28 @@ Repositories that require the private library map the client ID, revision, and s
 Infrastructure owns creating those values and making them available to dependency-update runs; if
 that rollout is incomplete, those runs fail visibly with the full graph intact.
 
+### Fork pull requests
+
+A pull request whose head repository differs from the repository it targets is a fork pull
+request. GitHub withholds every secret from it and gives it a read-only token, so
+`PRIVATE_LIBRARY_PRIVATE_KEY` and `CODECOV_TOKEN` are both empty. The workflow runs on the
+`pull_request` event only: it never uses `pull_request_target`, and it exposes no secret to the code
+of a fork. The `validate` job detects a fork from `github.event.pull_request.head.repo.full_name`
+(passed through an environment variable) and prints a "Fork pull request" note in the job summary.
+
+| Part of the gate | On a fork pull request |
+| --- | --- |
+| Format, lint, type, test, coverage, audit, license, secret-scan, hygiene, package, install and container commands | Run as usual |
+| Retained coverage and test artifacts | Retained as usual |
+| `requires-private-library: true` | **Fails** at the interface step with `::error::this fork pull request cannot run the full gate`. No reduced gate is substituted, so the check is never green for work that did not run. A maintainer reviews the change, then pushes it to a branch of the target repository so the full gate runs with secrets |
+| `upload-codecov: true` | Uploads without a token. Codecov accepts a tokenless upload for a public repository's fork pull request when the branch is `owner:branch`, so the branch sent is the fork owner and the branch name, for example `contributor:feature/x`. A failed upload does not fail the check, because the missing token is expected; for every other run the upload still fails the check |
+| Browser E2E and browser Codecov uploads | Run as usual; the browser uploads follow the same tokenless rule |
+
+The commit, pull request number, repository and run reported to Codecov are the same as for any pull
+request. The `owner:branch` name keeps a fork's branch from being reported as a branch of the target
+repository that happens to share its name. Reusable workflow callers need no input to get this
+behavior.
+
 ## Tag release
 
 `.github/workflows/reusable-release.yml` refuses every event except a pushed semantic-version tag

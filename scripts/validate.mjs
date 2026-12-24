@@ -463,6 +463,12 @@ const JOB_SHAPES = {
 };
 
 const CODECOV_UPLOAD_STEPS = [["validate", "Upload coverage to Codecov"], ["browser-codecov", "Upload browser coverage to Codecov"]];
+// A fork pull request has no CODECOV_TOKEN, so an upload there may not fail the check; every other run
+// must. Only these exact expressions are accepted, so the opt-out cannot widen past forks.
+const CODECOV_FAIL_CI = {
+  validate: "${{ steps.interface.outputs.fork-pull-request != 'true' }}",
+  "browser-codecov": "${{ needs.validate.outputs.fork-pull-request != 'true' }}",
+};
 
 // The one command allowed to swallow its failure: best-effort credential cleanup, which runs after
 // the gates have already reported and has nothing to remove when the token was never minted.
@@ -557,8 +563,9 @@ export function gateStructureIssues(path, content) {
   }
   if (name === "reusable-ci.yml") {
     for (const [jobId, stepName] of CODECOV_UPLOAD_STEPS) {
-      if (step(jobId, stepName)?.with.fail_ci_if_error !== true) {
-        issues.push(`${path}: ${jobId} ${stepName} must set fail_ci_if_error: true`);
+      const failCi = step(jobId, stepName)?.with.fail_ci_if_error;
+      if (failCi !== true && failCi !== CODECOV_FAIL_CI[jobId]) {
+        issues.push(`${path}: ${jobId} ${stepName} must set fail_ci_if_error: true (or, for forks only, ${CODECOV_FAIL_CI[jobId]})`);
       }
     }
   }

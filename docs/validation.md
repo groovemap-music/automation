@@ -111,7 +111,8 @@ failing project, or drops an explicit timeout.
 The database-fixture action has separate positive and negative examples under
 `fixtures/database-fixtures`. Its behavior test proves that autospecced and explicitly specced
 database doubles pass, an unrelated HTTP double is ignored, a line-scoped exemption requires a
-reason, and permissive Neo4j/PostgreSQL fixtures fail with repository-local paths. The checker
+reason, and permissive Neo4j/PostgreSQL fixtures fail with repository-local paths. Probe cases cover module-level aliases, same-file helpers, `db`-named fixtures,
+and unspecced versus autospecced `patch(...)` of a driver; the guard is a heuristic. The checker
 parses Python source only; it does not import database drivers or open a connection.
 
 The release-note-preserving bump has its own behavior test,

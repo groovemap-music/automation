@@ -13,7 +13,7 @@ not change it.
 
 ## Development
 
-Install the pinned tools, then run the complete credential-free gate:
+Use a full clone (not `--depth`; in a shallow one run `git fetch --unshallow`). Install the pinned tools, which include Python 3.14.7, then run the complete credential-free gate:
 
 ```bash
 mise install

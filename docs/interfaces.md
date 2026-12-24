@@ -221,6 +221,54 @@ tags or pushes without the operator's approval.
 Python project. `just bump-preview` and `just bump` call Commitizen through `mise exec --`, so both
 run from a plain shell after `just setup`, without mise activated.
 
+### Verifying that a pin is the release it names
+
+Nothing in GitHub ties the `# vX.Y.Z` comment to the SHA in front of it. A pull request can pin a
+commit that no tag names and still give it a plausible version label. It can also pin an impostor
+commit, because GitHub resolves a `uses:` SHA across the whole fork network: a commit pushed to any
+fork of this repository runs as `groovemap-music/automation/...@<sha>`. The check compares the pin
+with the tag, using only this repository's own refs:
+
+```bash
+git ls-remote https://github.com/groovemap-music/automation.git \
+  'refs/tags/vX.Y.Z' 'refs/tags/vX.Y.Z^{}'
+```
+
+For an annotated tag, which is what this repository publishes, the `refs/tags/vX.Y.Z^{}` line is the
+commit, and the other line is the tag object. For a lightweight tag the only line is the commit. The
+pin is valid only when its SHA equals that commit. No output means the tag does not exist, and the
+pin fails; `git ls-remote` still exits 0 in that case unless it is given `--exit-code`. Never resolve the pinned SHA itself, with `git fetch <sha>`, `git cat-file`, or
+`GET /repos/groovemap-music/automation/commits/<sha>`: those succeed for fork commits too, so they
+prove nothing.
+
+**Why `reusable-ci.yml` and `reusable-release.yml` do not run this check.** They could run it:
+`job.workflow_sha` is the commit that is running, the caller's workflow file is in the checkout,
+and `git ls-remote` needs no credential. The flaw is that the check would run from the pinned
+commit, which is the code being checked. An impostor commit, or a commit that no release names, is
+a different `reusable-ci.yml`. It need not contain the check, it can report success, and it can
+publish the same `Required result` check name that the caller's ruleset requires. A pin to an older
+release's commit runs that release's code too: v0.1.0's commit labeled `# v0.2.0` runs v0.1.0,
+which has no such check. A check in these workflows would therefore catch only an honest mislabel
+of a commit that already carries it. That would look like a control without being one, so neither
+reusable workflow verifies its caller's pin, and no input, step or output claims to.
+
+**Where the control belongs.** The check has to run from code that a pull request cannot swap by
+changing the pin:
+
+1. **A job the caller owns.** This is a plain `runs-on` job in the caller's workflow file, next to
+   the `uses:` job and not inside it. It reads the caller's workflow files and runs the
+   `ls-remote` comparison above for every `groovemap-music/automation` pin. The caller's ruleset
+   requires it as a status check, under its own name. Running the comparison through
+   `check-command` (for example from `just check`) does not count, because the pinned reusable
+   workflow decides whether that command runs at all. A pull request that weakens a caller-owned
+   job changes reviewed caller code, and that change shows in the diff, unlike a swapped SHA. Keep
+   the workflow file and the check under `CODEOWNERS` review. The comparison needs network access,
+   so it runs as a CI step, outside any `just check` that has to stay offline.
+2. **Centrally, through an organization ruleset.** Where the organization's plan offers it, a
+   ruleset can require a workflow from this repository, pinned to a commit the organization admins
+   choose. That takes the choice of code out of the pull request. It is a change to organization
+   settings, for the operator to make, and nothing in this repository makes it.
+
 ## Pull-request CI
 
 `.github/workflows/reusable-ci.yml` exposes one `validate` job, the optional per-browser-project

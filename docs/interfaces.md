@@ -787,8 +787,8 @@ provenance attestation points at files nobody can download, unless an image was 
 
 Set `publish-github-release: true` to have the workflow do it. The `github-release` job runs only for a
 pushed version tag, after `publish` has attested the files. It downloads the same handed-off files,
-checks the handoff marker, re-runs the checksum, notice, SBOM, and artifact-set verification, and
-uploads exactly the files `artifact-path` expands to plus the checksum manifest, notice file, and SBOM.
+checks the handoff marker, re-runs the checksum, notice, SBOM, and artifact-set verification, compares a digest of every file with the one `publish` recorded for the files it attested
+(a mismatch fails the job before any upload), and uploads exactly the files `artifact-path` expands to plus the checksum manifest, notice file, and SBOM.
 Those are the files the attestation covers. It holds `contents: write` and nothing else, checks out no
 source, runs no caller command, and uses the job's own `github.token`, so no token is passed in. A
 re-run is idempotent: it reuses the existing release and re-uploads the same verified bytes over the

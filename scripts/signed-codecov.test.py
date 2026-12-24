@@ -215,6 +215,27 @@ class PreparationTests(unittest.TestCase):
                 with self.subTest(key=key), self.assertRaises(ValueError):
                     meta.metadata({**env, key: bad}, Path("/checkout"))
 
+    def test_fork_pull_request_branch_is_owner_qualified(self):
+        spec = importlib.util.spec_from_file_location("metadata", MODULE.with_name("metadata.py"))
+        meta = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(meta)
+        pr = {"GITHUB_EVENT_NAME": "pull_request", "GITHUB_HEAD_REF": "feature/test", "GITHUB_REF_NAME": "123/merge", "GITHUB_REPOSITORY": "example/public", "GITHUB_RUN_ID": "123", "GITHUB_SERVER_URL": "https://github.com", "CODECOV_EVENT_PR": "12", "CODECOV_EVENT_HEAD_SHA": "b" * 40}
+        def checkout(args, **kwargs):
+            return ("a" * 40 + "\n") if args[-1] == "HEAD" else "b" * 40 + "\n" + "c" * 40 + "\n"
+        with patch.object(meta.subprocess, "check_output", side_effect=checkout), patch.object(meta.subprocess, "run"):
+            def branch(**extra):
+                return meta.metadata({**pr, **extra}, Path("/checkout"))["branch"]
+            self.assertEqual(branch(CODECOV_EVENT_HEAD_REPO="contributor/public"), "contributor:feature/test")
+            # Same-repository, absent and deleted-fork head repositories keep the bare branch name.
+            self.assertEqual(branch(CODECOV_EVENT_HEAD_REPO="example/public"), "feature/test")
+            self.assertEqual(branch(CODECOV_EVENT_HEAD_REPO=""), "feature/test")
+            self.assertEqual(branch(), "feature/test")
+            # Only a pull_request event can be a fork pull request.
+            self.assertEqual(branch(GITHUB_EVENT_NAME="push", GITHUB_HEAD_REF="", GITHUB_REF_NAME="main", CODECOV_EVENT_HEAD_REPO="contributor/public"), "main")
+            for bad in ("contributor", "bad\nowner/repo", "owner/repo/extra", "own er/repo"):
+                with self.subTest(head_repo=bad), self.assertRaises(ValueError):
+                    branch(CODECOV_EVENT_HEAD_REPO=bad)
+
 
 class WorkflowBootstrapTests(unittest.TestCase):
     def test_both_sites_bind_immutable_assets_and_mandatory_metadata(self):

@@ -256,6 +256,9 @@ class WorkflowBootstrapTests(unittest.TestCase):
                 self.assertEqual(hashlib.sha256(blob).hexdigest(), digest)
                 self.assertEqual((repo / "scripts/signed-codecov" / name).read_bytes(), blob)
             self.assertLess(prep.index("sha256sum --check"), prep.index('prepare.py" prepare'))
+            cleanup = upload.split("      - name: Remove isolated Codecov preparation\n", 1)[1].split("\n      - name:", 1)[0]
+            self.assertIn("if: always() && steps.signed-codecov.outputs.cleanup-root != ''", cleanup)
+            self.assertLess(prep.index("/usr/bin/python3.12 ]"), prep.index("mktemp -d"))
             upload = upload.split("      - name: Remove isolated", 1)[0]
             for required in ("steps.signed-codecov.outcome == 'success'", "binary: ${{ steps.signed-codecov.outputs.binary }}", "disable_search: true", "fail_ci_if_error: ${{ ", "fork-pull-request != 'true' }}", "override_commit:", "override_branch:", "slug:", "git_service:", "override_build:", "override_build_url:", "override_pr:"):
                 self.assertIn(required, upload)
@@ -320,6 +323,17 @@ class WorkflowBootstrapTests(unittest.TestCase):
         run = block.split("        run: |\n", 1)[1]
         script = "\n".join(line[10:] for line in run.splitlines())
         subprocess.run(["bash", "-n"], input=script, text=True, check=True)
+        guard = re.search(r"if \[ ! -x /usr/bin/python3\.12 \]; then\n.*?\n\s*fi\n", script, re.S)
+        self.assertIsNotNone(guard)
+        with tempfile.TemporaryDirectory() as tmp:
+            # The host may lack /usr/bin/python3.12, so a missing interpreter is checked on its own below.
+            absent = Path(tmp) / "absent"
+            absent.mkdir()
+            refused = subprocess.run(["bash", "-c", guard.group(0).replace("/usr/bin/python3.12", str(absent / "python3.12"))], env={**os.environ, "RUNNER_NAME": "synthetic"}, capture_output=True, text=True)
+            self.assertEqual(refused.returncode, 1)
+            self.assertIn("::error::Codecov upload needs", refused.stdout)
+            self.assertIn("'synthetic'", refused.stdout)
+        script = script.replace(guard.group(0), "")
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             fakebin = base / "bin"

@@ -58,6 +58,14 @@ import {
   validateWorkflowSource,
   validateJustfileProvider,
 } from "./workflow-contract.mjs";
+import {
+  docsIndexIssues,
+  documentedCallerIssues,
+  documentedPinIssues,
+  interfaceTableIssues,
+  minimalCallerIssues,
+  parseCallerInputs,
+} from "./interface-docs.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const REUSABLE_CI = readFileSync(resolve(ROOT, ".github/workflows/reusable-ci.yml"), "utf8");
@@ -3628,4 +3636,122 @@ test("the publish job attests only the handoff this release's build job wrote", 
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
+});
+
+const INTERFACES = readFileSync(resolve(ROOT, "docs/interfaces.md"), "utf8");
+const CHANGELOG = readFileSync(resolve(ROOT, "CHANGELOG.md"), "utf8");
+const WORKFLOW_SOURCES = { "reusable-ci.yml": REUSABLE_CI, "reusable-release.yml": REUSABLE_RELEASE };
+
+test("the interface guide's input and secret tables match each reusable workflow's declarations", () => {
+  for (const [workflow, source] of Object.entries(WORKFLOW_SOURCES)) {
+    assert.deepEqual(interfaceTableIssues(INTERFACES, workflow, source), [], workflow);
+  }
+  const ci = (documentation, source = REUSABLE_CI) => interfaceTableIssues(documentation, "reusable-ci.yml", source);
+
+  const dropped = replaceOnce(INTERFACES, "| `coverage-flags` | string | no | `unit` | Codecov flags for the generic upload |\n", "");
+  assert.deepEqual(ci(dropped), ["inputs table for reusable-ci.yml: workflow input coverage-flags is missing from the table"]);
+
+  const wrongDefault = replaceOnce(INTERFACES, "| `coverage-flags` | string | no | `unit` |", "| `coverage-flags` | string | no | `e2e` |");
+  assert.match(ci(wrongDefault).join("\n"), /coverage-flags must read string \| no \| `unit`/);
+
+  const wrongRequired = replaceOnce(INTERFACES, "| `upload-codecov` | boolean | no | `false` |", "| `upload-codecov` | boolean | yes | `false` |");
+  assert.match(ci(wrongRequired).join("\n"), /upload-codecov must read boolean \| no \| `false`/);
+
+  const undeclared = replaceOnce(INTERFACES, "| `runner` | string | no | `ubuntu-24.04` | runner label for every job |\n",
+    "| `runner` | string | no | `ubuntu-24.04` | runner label for every job |\n| `retired-input` | string | no | empty | gone |\n");
+  assert.deepEqual(ci(undeclared), ["inputs table for reusable-ci.yml: retired-input is not declared by the workflow"]);
+
+  // A new workflow input fails until the table lists it.
+  const widened = replaceOnce(REUSABLE_CI, "      runner:\n", "      new-input:\n        description: New.\n        required: false\n        default: \"\"\n        type: string\n      runner:\n");
+  assert.deepEqual(ci(INTERFACES, widened), ["inputs table for reusable-ci.yml: workflow input new-input is missing from the table"]);
+
+  const secretDropped = replaceOnce(INTERFACES, "| `CODECOV_TOKEN` | no | Codecov upload token, with `upload-codecov` |\n", "");
+  assert.deepEqual(ci(secretDropped), ["secrets table for reusable-ci.yml: workflow secret CODECOV_TOKEN is missing from the table"]);
+});
+
+test("the interface guide opens with minimal Python, Rust and Node callers pinned to a released commit", () => {
+  const live = minimalCallerIssues(INTERFACES, REUSABLE_CI, CHANGELOG);
+  assert.deepEqual(live.issues, []);
+  assert.equal(live.pins.length, 1);
+  const [sha, version] = live.pins[0].split(" # ");
+  // The tag is present in a full clone, which CI checks out; a shallow local clone cannot confirm it.
+  const tagged = spawnSync("git", ["rev-parse", "--verify", "--quiet", `refs/tags/${version}^{commit}`], { cwd: ROOT, encoding: "utf8" });
+  if (tagged.status === 0) assert.equal(tagged.stdout.trim(), sha, `${version} must point to the documented SHA`);
+
+  const issues = (documentation) => minimalCallerIssues(documentation, REUSABLE_CI, CHANGELOG).issues;
+  const pythonCaller = INTERFACES.slice(INTERFACES.indexOf("<!-- minimal-caller: python -->"), INTERFACES.indexOf("<!-- minimal-caller: rust -->"));
+
+  const placeholder = INTERFACES.replace(pythonCaller, pythonCaller.replace(`@${sha} # ${version}`, "@<40-character-sha> # vX.Y.Z"));
+  assert.match(issues(placeholder).join("\n"), /minimal python caller: pin must be a full lowercase commit SHA/);
+  assert.match(issues(placeholder).join("\n"), /minimal callers must share one pin/);
+
+  const unreleased = INTERFACES.replaceAll(`# ${version}`, "# v9.9.9");
+  assert.ok(issues(unreleased).includes("minimal python caller: v9.9.9 is not a released version in CHANGELOG.md"));
+
+  const optional = INTERFACES.replace(pythonCaller, pythonCaller.replace("      coverage-files: coverage.xml\n", "      coverage-files: coverage.xml\n      upload-codecov: true\n"));
+  assert.deepEqual(issues(optional), ["minimal python caller: supplies optional input upload-codecov; a minimal caller supplies only required inputs"]);
+
+  const missing = INTERFACES.replace(pythonCaller, pythonCaller.replace("      audit-command: just audit\n", ""));
+  assert.ok(issues(missing).includes("minimal python caller: does not supply required input audit-command"));
+
+  const undocumentedRecipe = INTERFACES.replace(pythonCaller, pythonCaller.replace("just secret-scan", "just gitleaks"));
+  assert.deepEqual(issues(undocumentedRecipe), ["minimal python caller: secret-scan-command runs gitleaks, which is not a shared Justfile capability"]);
+
+  const badCoverage = INTERFACES.replace(pythonCaller, pythonCaller.replace("coverage-files: coverage.xml", "coverage-files: ../coverage.xml"));
+  assert.ok(issues(badCoverage).some((issue) => issue.startsWith("minimal python caller: ") && /coverage/.test(issue)));
+
+  // The guide must open with them, not bury them after the prose.
+  const buried = INTERFACES.replace("## Quick start\n", "## Background\n\nProse.\n\n## Quick start\n");
+  assert.ok(issues(buried).includes("the interface guide must open with a ## Quick start section"));
+  assert.ok(issues(buried).includes("minimal python caller: must be in the Quick start section"));
+
+  const removed = INTERFACES.replace("<!-- minimal-caller: node -->", "");
+  assert.ok(issues(removed).includes("minimal node caller: missing <!-- minimal-caller: node --> followed by a yaml block"));
+});
+
+test("every complete caller in the documentation is accepted by the workflow it calls", () => {
+  assert.deepEqual(documentedCallerIssues("docs/interfaces.md", INTERFACES, WORKFLOW_SOURCES), []);
+  const renamed = replaceOnce(INTERFACES, "      coverage-flags: python,javascript,e2e,explorer\n", "      codecov-flags: python,javascript,e2e,explorer\n");
+  assert.match(documentedCallerIssues("docs/interfaces.md", renamed, WORKFLOW_SOURCES).join("\n"), /reusable-ci\.yml caller: undeclared workflow input: codecov-flags/);
+  const release = replaceOnce(INTERFACES, "      repository-name: catalog-api\n", "      repository: catalog-api\n");
+  const releaseIssues = documentedCallerIssues("docs/interfaces.md", release, WORKFLOW_SOURCES).join("\n");
+  assert.match(releaseIssues, /reusable-release\.yml caller: undeclared workflow input: repository/);
+  assert.match(releaseIssues, /required workflow input is missing or blank: repository-name/);
+
+  assert.deepEqual(parseCallerInputs("jobs:\n  ci:\n    with:\n      a: x # note\n      b: true\n      c: |\n        one\n        two\n      d: >-\n        [1,\n        2]\n").inputs,
+    { a: "x", b: true, c: "one\ntwo\n", d: "[1, 2]" });
+});
+
+test("every automation uses: line in the documentation pins @<sha> # vX.Y.Z", () => {
+  assert.deepEqual(documentedPinIssues("docs/interfaces.md", INTERFACES), []);
+  for (const line of [
+    "- uses: groovemap-music/automation/.github/actions/validate-database-fixtures@<full-commit-sha>",
+    "    uses: groovemap-music/automation/.github/workflows/reusable-release.yml@0123456789abcdef0123456789abcdef01234567",
+    "    uses: groovemap-music/automation/.github/workflows/reusable-ci.yml@v0.1.0",
+  ]) {
+    assert.deepEqual(documentedPinIssues("x.md", line), ["x.md:1: automation uses: must pin @<40-character sha> # vX.Y.Z"], line);
+  }
+  assert.deepEqual(documentedPinIssues("x.md", "uses: groovemap-music/automation/.github/workflows/reusable-ci.yml@<40-character-sha> # vX.Y.Z"), []);
+});
+
+test("every docs page is listed in the documentation index", () => {
+  const index = readFileSync(resolve(ROOT, "docs/README.md"), "utf8");
+  const pages = readdirSync(resolve(ROOT, "docs")).filter((name) => name.endsWith(".md")).sort();
+  assert.ok(pages.includes("signed-codecov-cli.md"));
+  assert.deepEqual(docsIndexIssues(index, pages, extractLinks), []);
+  const withoutCodecov = index.split("\n").filter((line) => !line.includes("(signed-codecov-cli.md)")).join("\n");
+  assert.deepEqual(docsIndexIssues(withoutCodecov, pages, extractLinks), [
+    "docs/README.md: docs/signed-codecov-cli.md is missing from the documentation index",
+  ]);
+});
+
+test("the publication-hygiene documentation states the step's one network access", () => {
+  const step = parseWorkflowDefinition(REUSABLE_CI).jobs.find((job) => job.id === "validate")
+    .steps.find((candidate) => candidate.name === "Reject committed bytecode and local home paths");
+  assert.match(step.raw, /fetch --quiet --depth=1 --no-tags \\\n\s*"https:\/\/github\.com\/\$\{HYGIENE_SOURCE_REPOSITORY\}\.git" "\$\{HYGIENE_SOURCE_SHA\}"/);
+  assert.match(step.raw, /HYGIENE_SOURCE_SHA: \$\{\{ job\.workflow_sha \}\}/);
+  const section = INTERFACES.slice(INTERFACES.indexOf("### Publication hygiene"), INTERFACES.indexOf("### Run publication hygiene locally"));
+  assert.doesNotMatch(section, /no network access/);
+  assert.match(section, /Its one network access is an\nunauthenticated fetch of the scanning script/);
+  assert.match(section, /`job\.workflow_sha`/);
 });

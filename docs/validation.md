@@ -19,7 +19,13 @@ It performs five deterministic groups of checks:
    Mermaid diagrams, CI permissions, the repository CI gate, Dependabot ecosystems/labels,
    Dependabot `github-actions` coverage of `/` and every composite action directory, one revision
    per action repository across all workflows and composite actions, immutable action references, organization Actions allowlist membership, reusable interface
-   contracts, tag-only publication, and private-material patterns.
+   contracts, tag-only publication, and private-material patterns. The interface guide is checked
+   against the workflows too: its input and secret tables must list exactly the declared inputs
+   and secrets with their types, required flags and defaults; its minimal Python, Rust and Node
+   callers must open the guide, pin `@<sha> # vX.Y.Z` to a released version, supply only the
+   required inputs and render a valid CI contract; every other complete caller must be accepted by
+   the workflow it calls; every automation `uses:` line in the documentation carries the pin
+   comment; and every `docs/*.md` page is listed in `docs/README.md`.
 4. `just lint`: `actionlint` with `shellcheck`, then `zizmor --offline`, over every workflow,
    composite action, and the Dependabot configuration. All three are pinned in `.mise.toml`; the
    recipe fails when one is missing, because actionlint otherwise skips its shell checks silently.

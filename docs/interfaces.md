@@ -132,11 +132,29 @@ inputs disagree.
 | `private-library-client-id` | string | no | empty | GitHub App client ID for the private library |
 | `private-library-revision` | string | no | empty | full commit SHA of the private library |
 
+The `runner` label has image requirements: see [Supported runner images](#supported-runner-images).
+
 <!-- secrets: reusable-ci.yml -->
 | secret | required | purpose |
 | --- | --- | --- |
 | `PRIVATE_LIBRARY_PRIVATE_KEY` | no | GitHub App private key, with `requires-private-library` |
 | `CODECOV_TOKEN` | no | Codecov upload token, with `upload-codecov` |
+
+### Supported runner images
+
+`runner` is a free label, and the workflow does not validate it, but only the `ubuntu-24.04` image
+is tested. What each step needs from the image:
+
+- Every job needs a Linux runner with `bash`, `git`, `curl` and `sha256sum`.
+- The always-run cleanup `Remove isolated Codecov preparation` runs only when the preparation
+  step started (`steps.signed-codecov.outputs.cleanup-root` is not empty), so a run with
+  `upload-codecov: false` needs nothing from it.
+- With `upload-codecov: true`, the publisher-verified Codecov preparation and its cleanup call
+  `/usr/bin/python3.12` by absolute path. That is deliberate: the verifier runs in isolation and
+  never resolves an interpreter through `PATH` or `setup-python`. An image without it fails the
+  preparation step early, with an error that names the runner, before anything is created.
+  `ubuntu-24.04` provides it. For another image, install Python 3.12 at that path or set
+  `upload-codecov: false`.
 
 ### Tag release inputs
 

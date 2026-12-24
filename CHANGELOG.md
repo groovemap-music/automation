@@ -4,6 +4,15 @@
 
 ### Release notes
 
+#### Codecov is told the pull request's head commit
+
+In a `pull_request` run the checkout is a temporary merge commit that the pull request never shows,
+and `reusable-ci.yml` passed it to Codecov as `override_commit`, so coverage status could attach to
+a commit the PR does not list. On `pull_request` events the signed-codecov metadata step now reports
+`github.event.pull_request.head.sha`, passed through an env var, after checking it is a parent of the
+checked-out merge commit; it fails with an `::error::` if not. Other events still report the
+checked-out `HEAD`. No caller action.
+
 #### Reusable CI refuses events it cannot test safely
 
 `reusable-ci.yml` ran on any trigger. Under `pull_request_target`, `actions/checkout` takes the

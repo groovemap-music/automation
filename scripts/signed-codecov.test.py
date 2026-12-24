@@ -186,6 +186,22 @@ class PreparationTests(unittest.TestCase):
             self.assertEqual(values["branch"], "feature/test")
             self.assertEqual(values["pr"], "12")
             self.assertEqual(values["build-url"], "https://github.com/example/public/actions/runs/123")
+            # Non-pull_request events keep the checked-out HEAD.
+            self.assertEqual(meta.metadata({**env, "GITHUB_EVENT_NAME": "push", "CODECOV_EVENT_HEAD_SHA": "b" * 40}, Path("/checkout"))["sha"], "a" * 40)
+        pr_env = {**env, "GITHUB_EVENT_NAME": "pull_request", "CODECOV_EVENT_HEAD_SHA": "b" * 40}
+        def checkout(parents):
+            return lambda args, **kwargs: ("a" * 40 + "\n") if args[-1] == "HEAD" else parents
+        with patch.object(meta.subprocess, "run"):
+            with patch.object(meta.subprocess, "check_output", side_effect=checkout("b" * 40 + "\n" + "c" * 40 + "\n")):
+                self.assertEqual(meta.metadata(pr_env, Path("/checkout"))["sha"], "b" * 40)
+            with patch.object(meta.subprocess, "check_output", side_effect=checkout("c" * 40 + "\n" + "d" * 40 + "\n")):
+                with self.assertRaisesRegex(ValueError, "::error::.*not a parent"):
+                    meta.metadata(pr_env, Path("/checkout"))
+            with patch.object(meta.subprocess, "check_output", side_effect=checkout("b" * 40 + "\n")):
+                for bad in ("", "not-a-sha", "B" * 40):
+                    with self.assertRaisesRegex(ValueError, "::error::"):
+                        meta.metadata({**pr_env, "CODECOV_EVENT_HEAD_SHA": bad}, Path("/checkout"))
+        with patch.object(meta.subprocess, "check_output", return_value="a" * 40 + "\n"), patch.object(meta.subprocess, "run"):
             for key, bad in [("GITHUB_HEAD_REF", "bad\nbranch"), ("GITHUB_REPOSITORY", "bad\nslug"), ("GITHUB_RUN_ID", "invalid"), ("CODECOV_EVENT_PR", "foreign"), ("GITHUB_SERVER_URL", "http://github.com")]:
                 with self.subTest(key=key), self.assertRaises(ValueError):
                     meta.metadata({**env, key: bad}, Path("/checkout"))

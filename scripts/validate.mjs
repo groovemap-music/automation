@@ -883,6 +883,21 @@ export function workflowContractIssues(path, content) {
       "always() && inputs.upload-codecov && steps.interface.outcome == 'success'"
         + " && steps.signed-codecov.outcome == 'success'",
     );
+    // Codecov must be told the pull request's head commit, not the temporary merge commit. The
+    // head SHA reaches metadata.py only through an env var, never interpolated into the script.
+    const codecovPrepare = stepBlock(content, "Prepare publisher-verified Codecov CLI");
+    for (const marker of [
+      "CODECOV_EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}",
+      "CODECOV_EVENT_PR: ${{ github.event.pull_request.number || '' }}",
+    ]) {
+      if (!codecovPrepare.includes(marker)) {
+        errors.push(`${path}: Prepare publisher-verified Codecov CLI must contain ${marker}`);
+      }
+    }
+    const codecovScript = codecovPrepare.split(/^\s+run: \|$/m)[1] ?? "";
+    if (codecovScript.includes("${{")) {
+      errors.push(`${path}: Prepare publisher-verified Codecov CLI must pass event values through env, not interpolate them into the script`);
+    }
   }
 
   if (path.endsWith("reusable-release.yml")) {

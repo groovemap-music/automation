@@ -80,13 +80,16 @@ reword or annotate entries there; put that text under `### Release notes`. Headi
 must be level 4 or lower.
 
 `cz bump --changelog` regenerates that whole section from commit subjects, so a Python provider must
-not call it directly. Vendor
-[`scripts/bump_keeping_release_notes.py`](../scripts/bump_keeping_release_notes.py), unmodified and
-from a reviewed immutable revision, into the repository's `scripts/` and run it from the recipe:
+not call it directly. Fetch
+[`scripts/bump_keeping_release_notes.py`](../scripts/bump_keeping_release_notes.py) at the revision the
+repository pins `reusable-ci.yml` to, with the
+[`automation-script` recipe](interfaces.md#shared-scripts-one-way-to-consume-them), and run it from the
+recipe. A vendored copy of the script still works but is deprecated; replace it by adding the recipe and
+deleting the copy.
 
 ```just
 bump:
-    uv run python scripts/bump_keeping_release_notes.py
+    uv run python "$(just automation-script --path bump-keeping-release-notes)"
     uv lock
 ```
 

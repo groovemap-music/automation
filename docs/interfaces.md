@@ -650,10 +650,11 @@ check: && (hygiene "--base" "origin/main")
   never fetched the current pin (for example, right after a change to the pin) can run
   `just hygiene --fetch` as a provisioning step before the check. Once that pin is cached, the
   fetch makes no network request. The check itself never fetches.
-- **Remove vendored copies.** A caller with a vendored `scripts/publication-hygiene.py` and its pin
-  file replaces both with this recipe.
+- **Vendored copies are deprecated.** A caller with a vendored `scripts/publication-hygiene.py` and
+  its pin file keeps working, but replaces both with this recipe; see
+  [Shared scripts](#shared-scripts-one-way-to-consume-them).
 
-A fetch recipe was chosen over the alternatives. A vendored copy needs a second pin and a manual
+A fetch recipe was chosen over the alternatives. A vendored copy (deprecated) needs a second pin and a manual
 file update on every move. A shared pre-commit hook has its own `rev` that can drift from the
 workflow pin, runs only where it is installed, and adds a tool most callers do not use. A `just`
 import cannot fetch a remote file. The recipe's own text is the only thing a caller copies, and it
@@ -731,6 +732,116 @@ the retained-path union includes it only once while the generic Codecov upload s
 Repositories that require the private library map the client ID, revision, and secret explicitly.
 Infrastructure owns creating those values and making them available to dependency-update runs; if
 that rollout is incomplete, those runs fail visibly with the full graph intact.
+
+### Shared scripts: one way to consume them
+
+Three scripts in this repository are meant to run in a caller: `scripts/publication-hygiene.py`,
+`.github/actions/validate-database-fixtures/validate.py` (the fixture checker) and
+`scripts/bump_keeping_release_notes.py` (the bump wrapper). There is one supported way to consume
+each: **fetch it at the pinned revision**. Do not copy the file into the caller.
+
+- **Same pin as CI.** The revision is the one the caller's workflows already pin `reusable-ci.yml`
+  to, so there is no second pin to maintain. A pin that is not one full commit SHA, or workflows that
+  pin two revisions, exit `2`.
+- **Integrity.** The fetch asks for that exact commit, so the bytes are the ones the pin names. The
+  recipe records the SHA-256 of the fetched file next to it and refuses to run a cached file whose
+  digest no longer matches. The `uses:` form of the fixture checker below is the same mechanism run
+  by GitHub: the action is resolved at a full commit SHA.
+- **Offline `check`.** Only `--fetch` uses the network. It works in a temporary directory and renames
+  the finished file into place, so a failed fetch leaves nothing behind. The cache is under the
+  clone's common Git directory (`git rev-parse --git-common-dir`), in `automation-scripts/<pin>/`,
+  shared by every worktree of the clone. After a pin change run `just setup`; until then the recipe
+  exits `2` instead of running an older revision.
+
+<!-- automation-script-recipe -->
+```just
+# A shared automation script, fetched at the revision this repository pins reusable-ci.yml to.
+# Names: publication-hygiene, validate-database-fixtures, bump-keeping-release-notes.
+#   just automation-script --fetch            fetch all three (network)
+#   just automation-script <name> [args...]   run one with python3 (offline)
+#   just automation-script --path <name>      print the cached file's path (offline)
+automation-script *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    set -- {{args}}
+    names=(publication-hygiene validate-database-fixtures bump-keeping-release-notes)
+    source_path() {
+      case "$1" in
+        publication-hygiene) echo scripts/publication-hygiene.py ;;
+        validate-database-fixtures) echo .github/actions/validate-database-fixtures/validate.py ;;
+        bump-keeping-release-notes) echo scripts/bump_keeping_release_notes.py ;;
+        *) echo "ERROR unknown shared script: $1" >&2; exit 2 ;;
+      esac
+    }
+    digest() { python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$1"; }
+    shopt -s nullglob
+    workflows=(.github/workflows/*.yml)
+    pin="$(cat /dev/null ${workflows[@]+"${workflows[@]}"} | sed -nE 's#^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]*groovemap-music/automation/\.github/workflows/reusable-ci\.yml@([^[:space:]]+).*#\2#p' | sort -u)"
+    if [[ ! "$pin" =~ ^[0-9a-f]{40}$ ]]; then
+      echo "ERROR .github/workflows/*.yml must pin reusable-ci.yml to exactly one full commit SHA" >&2
+      exit 2
+    fi
+    cache="$(cd "$(git rev-parse --git-common-dir)" && pwd)/automation-scripts/$pin"
+    if [[ "${1:-}" == --fetch ]]; then
+      mkdir -p "$cache"
+      work="$(mktemp -d "$cache/fetch.XXXXXX")"
+      trap 'rm -rf "$work"' EXIT
+      git init --quiet --bare "$work/source"
+      git --git-dir="$work/source" fetch --quiet --depth=1 --no-tags https://github.com/groovemap-music/automation.git "$pin"
+      for name in "${names[@]}"; do
+        if [[ ! -s "$cache/$name.py" || ! -s "$cache/$name.py.sha256" ]]; then
+          git --git-dir="$work/source" show "$pin:$(source_path "$name")" > "$work/$name.py"
+          digest "$work/$name.py" > "$work/$name.py.sha256"
+          mv "$work/$name.py.sha256" "$cache/$name.py.sha256"
+          mv "$work/$name.py" "$cache/$name.py"
+        fi
+      done
+      exit 0
+    fi
+    mode=run
+    if [[ "${1:-}" == --path ]]; then mode=path; shift; fi
+    name="${1:-}"
+    [[ -n "$name" ]] || { echo "ERROR a shared script name is required" >&2; exit 2; }
+    shift
+    source_path "$name" >/dev/null
+    script="$cache/$name.py"
+    if [[ ! -s "$script" || ! -s "$script.sha256" ]]; then
+      echo "ERROR $name for $pin is not fetched; run: just automation-script --fetch" >&2
+      exit 2
+    fi
+    if [[ "$(digest "$script")" != "$(cat "$script.sha256")" ]]; then
+      echo "ERROR cached $name does not match its recorded SHA-256; delete $cache and run: just automation-script --fetch" >&2
+      exit 2
+    fi
+    if [[ "$mode" == path ]]; then echo "$script"; exit 0; fi
+    exec python3 -I -B "$script" "$@"
+```
+
+Declare `automation-script` as a
+[repository extension](justfile-contract.md#repository-specific-extensions), add
+`just automation-script --fetch` to `setup`, and call the scripts from recipes:
+
+```just
+setup:
+    just automation-script --fetch
+
+check:
+    just automation-script validate-database-fixtures . tests
+
+bump:
+    uv run python "$(just automation-script --path bump-keeping-release-notes)"
+    uv lock
+```
+
+`publication-hygiene` also has its own [`hygiene` recipe](#run-publication-hygiene-locally), which
+adds the range handling for `just check`; both fetch that script at the same pin.
+
+**Vendored copies are deprecated.** A caller that copied `scripts/publication-hygiene.py`,
+`scripts/bump_keeping_release_notes.py` or the fixture checker keeps working, because nothing here
+changes those files' behavior, but each copy needs a manual update on every pin move and nothing
+checks that it is unmodified. To migrate in one step: add the recipe above, add the `--fetch` line to
+`setup`, replace the recipe's call to the copy with the call shown, and delete the copy and any pin
+file for it.
 
 ### Fork pull requests
 
@@ -1127,9 +1238,11 @@ before its authoritative `just check` step:
 - run: just check
 ```
 
-For repository-local integration, vendor the reviewed `validate.py` at an immutable revision and
-invoke `python3 scripts/validate-database-fixtures.py .` from the caller's `just check` recipe. The
-script defaults to `tests`; additional repository-relative paths can follow the root argument.
+For repository-local integration, fetch the checker at the pinned revision with the
+[`automation-script` recipe](#shared-scripts-one-way-to-consume-them) and invoke
+`just automation-script validate-database-fixtures .` from the caller's `just check` recipe. The
+script defaults to `tests`; additional repository-relative paths can follow the root argument. Do
+not vendor `validate.py`: a vendored copy is deprecated.
 
 Composite actions declare no permissions or secrets of their own and run within the caller job's
 explicit boundary. Callers reference actions through the same full-SHA

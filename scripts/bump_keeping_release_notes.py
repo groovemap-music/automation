@@ -8,7 +8,8 @@ Commitizen change-type heading. A change-type section, such as `### Fix`, is dro
 Commitizen generated every entry in it again, ignoring line wrapping. If the bump fails, or any
 hand-written line would be lost, the changelog is restored and the exit status is nonzero.
 
-Source: groovemap-music/automation, scripts/bump_keeping_release_notes.py. Vendor it unmodified.
+Source: groovemap-music/automation, scripts/bump_keeping_release_notes.py. Fetch it at the pinned revision
+(docs/interfaces.md, "Shared scripts"); do not vendor a copy.
 """
 
 from __future__ import annotations

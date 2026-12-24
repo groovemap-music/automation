@@ -31,6 +31,7 @@ import {
   justfileTestCoverageIssues,
   matchesActionPattern,
   privilegeIssues,
+  githubReleaseIssues,
   readActionsAllowlist,
   releaseHandoffIssues,
   selfCiIssues,
@@ -2396,6 +2397,7 @@ test("the default platforms value builds the amd64 image unprivileged and publis
     "Download unattested release files",
     "Verify the release handoff",
     "Verify checksums, notices, SBOM, and artifact set",
+    "Record the attested file set digest",
     "Attest release artifacts",
     "Retain repository-named release artifact",
   ]);
@@ -2412,6 +2414,54 @@ test("the default platforms value builds the amd64 image unprivileged and publis
   const runtime = runReleaseIdentityRuntime();
   assert.equal(runtime.status, 0, runtime.stderr);
   assert.match(runtime.output, /^platform-list=\["linux\/amd64"\]$/m);
+});
+
+test("the GitHub Release job is opt-in, tag-gated, and the only job with contents: write", () => {
+  const releasePath = ".github/workflows/reusable-release.yml";
+  assert.deepEqual(githubReleaseIssues(releasePath, REUSABLE_RELEASE), []);
+  assert.deepEqual(workflowContractIssues(releasePath, REUSABLE_RELEASE), []);
+
+  // A caller that sets nothing is unchanged: the input is false and the job is not rendered.
+  const scenario = fixture("container-release.json");
+  const rendered = renderReleaseContract(REUSABLE_RELEASE, scenario);
+  assert.equal(rendered.inputs["publish-github-release"], false);
+  assert.ok(!rendered.jobs.some((job) => job.id === "github-release"));
+
+  // Opting in renders it after the attested publish job, with the re-verification before the upload.
+  const optedIn = renderReleaseContract(REUSABLE_RELEASE, {
+    ...scenario,
+    inputs: { ...scenario.inputs, "publish-github-release": true },
+  });
+  assert.deepEqual(optedIn.issues, []);
+  const job = optedIn.jobs.find((candidate) => candidate.id === "github-release");
+  assert.equal(job.needs, "[identity, publish]");
+  assert.deepEqual(job.steps, [
+    "Download unattested release files",
+    "Verify the release handoff",
+    "Re-verify checksums, notices, SBOM, and artifact set",
+    "Bind the files to what publish attested",
+    "Collect the verified release files",
+    "Create the GitHub Release if missing and upload the verified files",
+  ]);
+
+  const block = REUSABLE_RELEASE.slice(REUSABLE_RELEASE.indexOf("\n  github-release:\n"), REUSABLE_RELEASE.indexOf("\n  publish-image:\n"));
+  assert.match(block, /^    if: inputs\.publish-github-release && startsWith\(github\.ref, 'refs\/tags\/'\)$/m);
+  assert.match(block, /^    permissions:\n      contents: write\n    steps:/m);
+  assert.match(block, /--clobber/);
+  assert.match(block, /GH_TOKEN: \$\{\{ github\.token \}\}/);
+
+  const mutations = [
+    [REUSABLE_RELEASE.replace("        default: false\n        type: boolean\n      platforms:", "        default: true\n        type: boolean\n      platforms:"), "defaulting to false"],
+    [REUSABLE_RELEASE.replace(" && startsWith(github.ref, 'refs/tags/')\n", "\n"), "tag ref"],
+    [REUSABLE_RELEASE.replace("    permissions:\n      contents: write\n", "    permissions:\n      contents: write\n      packages: write\n"), "exactly contents: write"],
+    [REUSABLE_RELEASE.replace("    permissions:\n      contents: write\n", "    permissions:\n      contents: read\n"), "exactly contents: write"],
+    [REUSABLE_RELEASE.replace("GH_TOKEN: ${{ github.token }}", "GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}"), "never a token passed in"],
+    [REUSABLE_RELEASE.replace("    permissions:\n      attestations: write\n      contents: read\n", "    permissions:\n      attestations: write\n      contents: write\n"), "only github-release may hold contents: write"],
+  ];
+  for (const [source, expected] of mutations) {
+    assert.notEqual(source, REUSABLE_RELEASE, expected);
+    assert.ok(githubReleaseIssues(releasePath, source).some((issue) => issue.includes(expected)), expected);
+  }
 });
 
 test("the linux/arm64 option publishes one attested index from native per-platform builds", () => {
@@ -3497,6 +3547,7 @@ test("no release job that runs caller commands holds a signing or publishing sco
     identity: {},
     build: { contents: "read" },
     publish: { attestations: "write", contents: "read", "id-token": "write" },
+    "github-release": { contents: "write" },
     "publish-image": { attestations: "write", contents: "read", "id-token": "write", packages: "write" },
     image: { contents: "read" },
     "image-index": { attestations: "write", contents: "read", "id-token": "write", packages: "write" },

@@ -4,6 +4,16 @@
 
 ### Release notes
 
+#### Tag release can attach its files to a GitHub Release
+
+`reusable-release.yml` kept the wheels, checksums, SBOM, and notices only as a workflow artifact for
+30 days and published no release, so afterwards the attestation pointed at files nobody could
+download. The new `publish-github-release` input (boolean, default `false`, so no caller changes)
+adds a `github-release` job that, only for a version tag, re-verifies the attested files and attaches
+exactly them to the tag's GitHub Release, idempotently. The job holds `contents: write` and nothing
+else, and the calling job must grant it. Without the input the caller must publish the files within
+30 days; see [docs/interfaces.md](docs/interfaces.md#github-release).
+
 #### Reusable CI takes a `timeout-minutes` input
 
 `reusable-ci.yml` fixed Required validation and each browser project job at 45 minutes, and a

@@ -73,6 +73,7 @@ const REQUIRED_FILES = [
   "scripts/bump_keeping_release_notes.py",
   "scripts/interface-docs.mjs",
   "scripts/publication-hygiene.test.py",
+  "scripts/shared-scripts.test.py",
   "scripts/validate-database-fixtures.test.py",
   "scripts/validate-python-policy.test.py",
   "scripts/validate.mjs",

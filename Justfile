@@ -24,6 +24,7 @@ test:
     PYTHONPYCACHEPREFIX=.build/pycache python3 scripts/validate-python-policy.test.py
     PYTHONPYCACHEPREFIX=.build/pycache python3 scripts/signed-codecov.test.py
     PYTHONPYCACHEPREFIX=.build/pycache python3 scripts/publication-hygiene.test.py
+    PYTHONPYCACHEPREFIX=.build/pycache python3 scripts/shared-scripts.test.py
 
 # Lint every workflow and composite action offline with the .mise.toml-pinned linters. actionlint
 # silently skips its shell checks when shellcheck is missing, so a missing linter fails here instead.

@@ -132,6 +132,13 @@ the interface guide run the same pinned script with the same results. A syntheti
 stands in for this one, so the fetches need no network. `just hygiene --history` runs the check on this repository, and `ci.yml`
 does the same.
 
+The shared-script consumption path has its own behavior test, `scripts/shared-scripts.test.py`. It
+runs the `automation-script` recipe documented in the interface guide against a local stand-in for
+this repository and proves that the hygiene script, the fixture checker and the bump wrapper are
+fetched at the pinned commit, run offline afterwards, refuse a cache whose SHA-256 no longer matches,
+never run an older pin, and leave nothing behind after a failed fetch. It also fails when any
+document recommends vendoring a shared script instead of calling the practice deprecated.
+
 The command reads only the checkout and creates no tracked files. Apart from the `.mise.toml`
 tools that `just setup` installs, it does not require a package install, network connection, GitHub token, organization secret, container runtime, or live service.
 It validates Dependabot against the declared OpenTofu label taxonomy; confirming and applying the

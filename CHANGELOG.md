@@ -4,6 +4,16 @@
 
 ### Release notes
 
+#### One way to consume a shared script: fetch it at the pinned revision
+
+The publication-hygiene script, the database fixture checker and the release-notes bump wrapper are
+now consumed one way: fetched at the revision a caller already pins `reusable-ci.yml` to. The new
+`automation-script` recipe in the [interface guide](docs/interfaces.md#shared-scripts-one-way-to-consume-them)
+fetches all three (`just automation-script --fetch`), records each file's SHA-256, runs it offline and
+refuses a cache that no longer matches. The guide and the Justfile contract no longer tell callers to
+vendor these files. A vendored copy keeps working but is deprecated; migrate by adding the recipe,
+calling it instead of the copy, and deleting the copy.
+
 #### Fork pull requests are handled on purpose
 
 A fork pull request has no secrets, so `requires-private-library: true` already stopped it with a

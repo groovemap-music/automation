@@ -571,7 +571,8 @@ jobs:
           set -euo pipefail
           case "${HYGIENE_EVENT}" in
             push) hygiene_range=(--base "${HYGIENE_PUSH_BEFORE}" --head "${HYGIENE_PUSH_AFTER}") ;;
-            pull_request) hygiene_range=(--base "${HYGIENE_PR_BASE}" --head "${HYGIENE_PR_HEAD}") ;;
+            # The allowlist comes from the base commit, so a pull request cannot exempt its own findings.
+            pull_request) hygiene_range=(--base "${HYGIENE_PR_BASE}" --head "${HYGIENE_PR_HEAD}" --allowlist-base "${HYGIENE_PR_BASE}") ;;
             merge_group) hygiene_range=(--base "${HYGIENE_MERGE_BASE}" --head "${HYGIENE_MERGE_HEAD}") ;;
             *) hygiene_range=() ;;
           esac

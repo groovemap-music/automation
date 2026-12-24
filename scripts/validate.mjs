@@ -452,6 +452,10 @@ const JOB_SHAPES = {
     identity: { condition: "", needs: "" },
     build: { condition: "", needs: "identity" },
     publish: { condition: "", needs: "[identity, build]" },
+    "github-release": {
+      condition: "inputs.publish-github-release && startsWith(github.ref, 'refs/tags/')",
+      needs: "[identity, publish]",
+    },
     "publish-image": { condition: "inputs.publish-image && inputs.platforms == 'linux/amd64'", needs: "[identity, publish]" },
     image: { condition: "inputs.publish-image && inputs.platforms != 'linux/amd64'", needs: "[identity, build]" },
     "image-index": { condition: "inputs.publish-image && inputs.platforms != 'linux/amd64'", needs: "[identity, publish, image]" },
@@ -703,6 +707,36 @@ function e2eMatrixContractIssues(path, content) {
   return errors;
 }
 
+// The opt-in GitHub Release attachment: off by default, gated on a tag ref, and the only job that
+// holds contents: write. It takes its token from the job's own github.token, never from an input.
+export function githubReleaseIssues(path, content) {
+  const issues = [];
+  const definition = parseWorkflowDefinition(content);
+  const input = definition.inputs.get("publish-github-release");
+  if (!input || input.type !== "boolean" || input.default !== false || input.required) {
+    issues.push(`${path}: publish-github-release must be an optional boolean input defaulting to false`);
+  }
+  const job = definition.jobs.find((candidate) => candidate.id === "github-release");
+  if (!job) return [...issues, `${path}: required job is missing: github-release`];
+  if (!job.condition.startsWith("inputs.publish-github-release && startsWith(github.ref, 'refs/tags/')")) {
+    issues.push(`${path}: github-release must be gated on publish-github-release and a tag ref`);
+  }
+  const writes = Object.entries(job.permissions && typeof job.permissions === "object" ? job.permissions : {});
+  if (writes.length !== 1 || writes[0][0] !== "contents" || writes[0][1] !== "write") {
+    issues.push(`${path}: github-release must hold exactly contents: write`);
+  }
+  for (const other of definition.jobs.filter((candidate) => candidate.id !== "github-release")) {
+    if (other.permissions && typeof other.permissions === "object" && other.permissions.contents === "write") {
+      issues.push(`${path}: only github-release may hold contents: write, not ${other.id}`);
+    }
+  }
+  if (/GH_TOKEN:\s*\$\{\{\s*(?:inputs|secrets)\./.test(job.raw)) {
+    issues.push(`${path}: github-release must use the job's own github.token, never a token passed in`);
+  }
+  if (/uses:\s*actions\/checkout@/.test(job.raw)) issues.push(`${path}: github-release must not check out source`);
+  return issues;
+}
+
 export function workflowContractIssues(path, content) {
   const errors = [];
   if (!content.includes("workflow_call:")) errors.push(`${path}: reusable interface must use workflow_call`);
@@ -726,6 +760,7 @@ export function workflowContractIssues(path, content) {
   errors.push(...gateStructureIssues(path, content));
   errors.push(...failureSwallowingIssues(path, content));
   errors.push(...privilegeIssues(path, content, { requireJobPermissions: path.endsWith("reusable-release.yml") }));
+  if (path.endsWith("reusable-release.yml")) errors.push(...githubReleaseIssues(path, content));
 
   if (path.endsWith("reusable-ci.yml")) {
     requireMarkers(errors, path, content, [
@@ -1015,7 +1050,7 @@ function releasePlatformContractIssues(path, content) {
     }
     if (!block.includes(`\n    if: ${gate}\n`)) errors.push(`${path}: ${id} must run with exactly ${gate}`);
   }
-  for (const id of ["identity", "build", "publish", "publish-image", "image", "image-index"]) {
+  for (const id of ["identity", "build", "publish", "github-release", "publish-image", "image", "image-index"]) {
     const block = jobBlock(content, id);
     if (block && !/^    timeout-minutes: [1-9][0-9]*$/m.test(block)) errors.push(`${path}: job ${id} must declare an explicit timeout-minutes`);
   }

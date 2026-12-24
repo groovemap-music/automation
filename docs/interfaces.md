@@ -157,6 +157,7 @@ declared inputs disagree.
 | `notices-path` | string | no | `dist/THIRD_PARTY_NOTICES.json` | locked dependency notice |
 | `sbom-path` | string | no | `dist/sbom.json` | CycloneDX SBOM |
 | `publish-image` | boolean | no | `false` | publish a GHCR image under the version tag |
+| `publish-github-release` | boolean | no | `false` | attach the verified release files to a GitHub Release for the version tag |
 | `platforms` | string | no | `linux/amd64` | `linux/amd64` or `linux/amd64,linux/arm64` |
 | `arm64-runner` | string | no | `ubuntu-24.04-arm` | native arm64 runner label |
 | `image-variant` | string | no | empty | image name suffix |
@@ -736,6 +737,7 @@ build and jobs that publish, and declares `permissions: {}` at the top so each j
 | `identity` | none | no | Validates the tag, repository name, variants, platforms, and release paths, and computes the artifact and image names every later job uses. |
 | `build` | `contents: read` | yes | Checks out the tag, refuses a commit off the default branch, runs the three commands, verifies checksums, notices, and SBOM, and hands the release files to `publish` as a one-day artifact. With the default `platforms`, it also builds the image as a local OCI layout, without pushing it, and hands that off too. |
 | `publish` | `attestations: write`, `contents: read`, `id-token: write` | no | Downloads the handed-off files into the workspace, checks that they came from this release's `build` job, verifies them again with the same checksum program, attests them, and retains the repository-named artifact. |
+| `github-release` | `contents: write` only | no | Only with `publish-github-release: true` on a tag ref. Downloads the same handed-off files `publish` attested, re-checks the handoff marker and every checksum, then creates the release for the tag if it is missing and uploads exactly those files with `--clobber`. See [GitHub Release](#github-release). |
 | `publish-image` | `attestations`, `id-token`, and `packages` write, `contents: read` | no | Default `platforms` with `publish-image` only. Verifies the handed-off OCI layout, pushes it under the version tag with `docker buildx imagetools create`, refuses the push unless the registry reports the digest it verified, and attests that digest. |
 | `image`, `image-index` | as `build` and `publish-image` | as `build` and `publish-image` | Multi-platform only; see below. |
 
@@ -774,6 +776,29 @@ must equal the `--mount=type=cache,target=` path in the caller's Dockerfile, and
 exclude `.buildkit-cache/` from their Docker build context. The input is empty by default, in which
 case the release performs no cache or injection step and keeps the `type=gha` layer cache it already
 used.
+
+### GitHub Release
+
+By default the workflow publishes no release. The wheels, `SHA256SUMS`, SBOM, and notices exist only
+as the repository-named workflow artifact, which is kept for **30 days**. After that the build
+provenance attestation points at files nobody can download, unless an image was also published.
+**Without `publish-github-release`, the caller must publish those files itself within 30 days**
+(download the artifact and attach it to a release, or push it to a package index).
+
+Set `publish-github-release: true` to have the workflow do it. The `github-release` job runs only for a
+pushed version tag, after `publish` has attested the files. It downloads the same handed-off files,
+checks the handoff marker, re-runs the checksum, notice, SBOM, and artifact-set verification, and
+uploads exactly the files `artifact-path` expands to plus the checksum manifest, notice file, and SBOM.
+Those are the files the attestation covers. It holds `contents: write` and nothing else, checks out no
+source, runs no caller command, and uses the job's own `github.token`, so no token is passed in. A
+re-run is idempotent: it reuses the existing release and re-uploads the same verified bytes over the
+same assets with `--clobber`. A tag with a prerelease suffix creates a prerelease.
+
+Opting in needs two things from the caller: the calling job must grant `contents: write` (a called
+workflow cannot hold more than its caller grants), and the runner must have the `gh` CLI, which
+GitHub-hosted runners do. Asset names are file basenames, so two release files with the same
+basename, or a name containing `#` or `,`, fail the job. A caller with several `artifact-variant` jobs
+for one tag should set the input on only one of them, or give every variant distinct file names.
 
 ### Multi-platform images
 

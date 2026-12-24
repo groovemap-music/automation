@@ -4,6 +4,17 @@
 
 ### Release notes
 
+#### Fork pull requests are handled on purpose
+
+A fork pull request has no secrets, so `requires-private-library: true` already stopped it with a
+generic credentials error, and `upload-codecov: true` uploaded with an empty token, the bare branch
+name and `fail_ci_if_error: true`. `reusable-ci.yml` now detects a fork from the pull request's head
+repository. The private-library step fails with a message telling the maintainer to push the change to
+a branch of the target repository (no reduced gate is substituted). Codecov receives the
+fork-qualified `owner:branch` and a missing token no longer fails the upload on forks only. The job
+summary names a fork pull request. No caller change is needed; see
+[Fork pull requests](docs/interfaces.md#fork-pull-requests).
+
 #### Publication hygiene no longer lets a pull request exempt its own leak
 
 On `pull_request` events the check read `.publication-hygiene-allowlist` from the pull request's own

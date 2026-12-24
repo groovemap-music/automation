@@ -215,6 +215,27 @@ class PreparationTests(unittest.TestCase):
                 with self.subTest(key=key), self.assertRaises(ValueError):
                     meta.metadata({**env, key: bad}, Path("/checkout"))
 
+    def test_fork_pull_request_branch_is_owner_qualified(self):
+        spec = importlib.util.spec_from_file_location("metadata", MODULE.with_name("metadata.py"))
+        meta = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(meta)
+        pr = {"GITHUB_EVENT_NAME": "pull_request", "GITHUB_HEAD_REF": "feature/test", "GITHUB_REF_NAME": "123/merge", "GITHUB_REPOSITORY": "example/public", "GITHUB_RUN_ID": "123", "GITHUB_SERVER_URL": "https://github.com", "CODECOV_EVENT_PR": "12", "CODECOV_EVENT_HEAD_SHA": "b" * 40}
+        def checkout(args, **kwargs):
+            return ("a" * 40 + "\n") if args[-1] == "HEAD" else "b" * 40 + "\n" + "c" * 40 + "\n"
+        with patch.object(meta.subprocess, "check_output", side_effect=checkout), patch.object(meta.subprocess, "run"):
+            def branch(**extra):
+                return meta.metadata({**pr, **extra}, Path("/checkout"))["branch"]
+            self.assertEqual(branch(CODECOV_EVENT_HEAD_REPO="contributor/public"), "contributor:feature/test")
+            # Same-repository, absent and deleted-fork head repositories keep the bare branch name.
+            self.assertEqual(branch(CODECOV_EVENT_HEAD_REPO="example/public"), "feature/test")
+            self.assertEqual(branch(CODECOV_EVENT_HEAD_REPO=""), "feature/test")
+            self.assertEqual(branch(), "feature/test")
+            # Only a pull_request event can be a fork pull request.
+            self.assertEqual(branch(GITHUB_EVENT_NAME="push", GITHUB_HEAD_REF="", GITHUB_REF_NAME="main", CODECOV_EVENT_HEAD_REPO="contributor/public"), "main")
+            for bad in ("contributor", "bad\nowner/repo", "owner/repo/extra", "own er/repo"):
+                with self.subTest(head_repo=bad), self.assertRaises(ValueError):
+                    branch(CODECOV_EVENT_HEAD_REPO=bad)
+
 
 class WorkflowBootstrapTests(unittest.TestCase):
     def test_both_sites_bind_immutable_assets_and_mandatory_metadata(self):
@@ -236,12 +257,14 @@ class WorkflowBootstrapTests(unittest.TestCase):
                 self.assertEqual((repo / "scripts/signed-codecov" / name).read_bytes(), blob)
             self.assertLess(prep.index("sha256sum --check"), prep.index('prepare.py" prepare'))
             upload = upload.split("      - name: Remove isolated", 1)[0]
-            for required in ("steps.signed-codecov.outcome == 'success'", "binary: ${{ steps.signed-codecov.outputs.binary }}", "disable_search: true", "fail_ci_if_error: true", "override_commit:", "override_branch:", "slug:", "git_service:", "override_build:", "override_build_url:", "override_pr:"):
+            for required in ("steps.signed-codecov.outcome == 'success'", "binary: ${{ steps.signed-codecov.outputs.binary }}", "disable_search: true", "fail_ci_if_error: ${{ ", "fork-pull-request != 'true' }}", "override_commit:", "override_branch:", "slug:", "git_service:", "override_build:", "override_build_url:", "override_pr:"):
                 self.assertIn(required, upload)
             self.assertNotIn("skip_validation:", upload)
             self.assertNotIn("use_pypi:", upload)
         self.assertIn("needs.validate.outputs.codecov-sha", sites[1])
         self.assertIn("git", (repo / "scripts/signed-codecov/metadata.py").read_text())
+        self.assertEqual(workflow.count("CODECOV_EVENT_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name || '' }}"), 1)
+        self.assertNotIn("pull_request_target", workflow)
 
     def test_shallow_clone_is_reported_as_needing_full_history(self):
         with tempfile.TemporaryDirectory() as tmp:

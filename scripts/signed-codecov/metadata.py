@@ -27,6 +27,20 @@ def commit_to_report(env, cwd):
     return pr_head
 
 
+def fork_qualified_branch(env, branch, slug):
+    """Codecov's tokenless-upload convention names a fork's branch owner:branch.
+
+    A pull request whose head repository differs from the base repository comes from a fork, and
+    its branch name alone would collide with a same-named branch of the base repository.
+    """
+    head_repo = env.get("CODECOV_EVENT_HEAD_REPO", "")
+    if env.get("GITHUB_EVENT_NAME") != "pull_request" or not head_repo or head_repo == slug:
+        return branch
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", head_repo):
+        raise ValueError("invalid pull request head repository metadata")
+    return f"{head_repo.split('/')[0]}:{branch}"
+
+
 def metadata(env, cwd):
     sha = commit_to_report(env, cwd)
     branch = env.get("GITHUB_HEAD_REF") or env["GITHUB_REF_NAME"]
@@ -36,6 +50,7 @@ def metadata(env, cwd):
     slug = env["GITHUB_REPOSITORY"]
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", slug):
         raise ValueError("invalid repository metadata")
+    branch = fork_qualified_branch(env, branch, slug)
     run = env["GITHUB_RUN_ID"]
     pr = env.get("CODECOV_EVENT_PR", "")
     if not run.isdecimal() or (pr and not pr.isdecimal()):

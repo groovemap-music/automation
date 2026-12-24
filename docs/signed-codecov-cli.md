@@ -30,7 +30,7 @@ event: branch, repository, git service, run ID/URL and actual PR number. Unit an
 flags, tokens, `disable_search` and `fail_ci_if_error` retain their existing meaning. On
 `pull_request` events the commit is the pull request's head SHA (passed through an environment
 variable and checked to be a parent of the checked-out merge commit), not the temporary merge
-commit; other events use the checked-out HEAD. Browser jobs
+commit; other events use the checked-out HEAD. On a fork pull request the branch is `owner:branch`, Codecov's tokenless-upload convention for forks. Browser jobs
 receive the same SHA as the validation job; it is not inferred from an unrelated
 workflow SHA. Tokenless fixtures demonstrate parsing and coverage collection only; required
 consumer PR and pushed-main jobs must prove actual signed uploads.

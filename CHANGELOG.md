@@ -4,6 +4,13 @@
 
 ### Release notes
 
+#### Reusable CI takes a `timeout-minutes` input
+
+`reusable-ci.yml` fixed Required validation and each browser project job at 45 minutes, and a
+caller was already at 42. The new `timeout-minutes` input (number, default 45, so no caller
+changes) sets both limits. A value other than a whole number from 1 to 120 fails the first step of
+`validate`. See [docs/interfaces.md](docs/interfaces.md#per-project-browser-e2e) for when to raise it.
+
 #### Codecov is told the pull request's head commit
 
 In a `pull_request` run the checkout is a temporary merge commit that the pull request never shows,

@@ -12,6 +12,14 @@ on:
         description: Primary caller ecosystem (python, rust, node, or mixed).
         required: true
         type: string
+      timeout-minutes:
+        description: >-
+          Whole minutes allowed for Required validation and for each Browser E2E project job. An
+          integer from 1 to 120; anything else fails the first step of the run. Raise it only when
+          a caller's measured run approaches the default.
+        required: false
+        default: 45
+        type: number
       rust-compiler-cache:
         description: >-
           Rust compiler cache mode backed by the GitHub Actions cache: auto wraps cargo with sccache
@@ -157,7 +165,7 @@ jobs:
   validate:
     name: Required validation
     runs-on: ${{ inputs.runner }}
-    timeout-minutes: 45
+    timeout-minutes: ${{ inputs.timeout-minutes >= 1 && inputs.timeout-minutes <= 120 && inputs.timeout-minutes || 45 }}
     outputs:
       browser-mapping-valid: ${{ steps.interface.outputs.browser-mapping-valid }}
       codecov-sha: ${{ steps.signed-codecov.outputs.sha }}
@@ -168,6 +176,15 @@ jobs:
       codecov-build-url: ${{ steps.signed-codecov.outputs.build-url }}
       codecov-pr: ${{ steps.signed-codecov.outputs.pr }}
     steps:
+      - name: Validate timeout-minutes
+        env:
+          TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
+        run: |
+          if [[ ! "${TIMEOUT_MINUTES}" =~ ^[0-9]+$ ]] || (( TIMEOUT_MINUTES < 1 || TIMEOUT_MINUTES > 120 )); then
+            echo "::error::timeout-minutes must be a whole number from 1 to 120, got '${TIMEOUT_MINUTES}'"
+            exit 1
+          fi
+
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -899,7 +916,7 @@ jobs:
     name: Browser E2E (${{ matrix.browser.project }})
     if: inputs.e2e-matrix && inputs.browser-coverage-mapping != ''
     runs-on: ${{ inputs.runner }}
-    timeout-minutes: 45
+    timeout-minutes: ${{ inputs.timeout-minutes >= 1 && inputs.timeout-minutes <= 120 && inputs.timeout-minutes || 45 }}
     strategy:
       fail-fast: false
       matrix:

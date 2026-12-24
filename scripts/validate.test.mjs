@@ -924,7 +924,7 @@ test("e2e-matrix runs each browser project in its own job and keeps every other 
   assert.match(retain.raw, /name: \$\{\{ github\.event\.repository\.name \}\}-e2e-\$\{\{ matrix\.browser\.project \}\}-\$\{\{ github\.run_id \}\}/);
   assert.match(download.raw, /name: \$\{\{ github\.event\.repository\.name \}\}-e2e-\$\{\{ matrix\.upload\.project \}\}-\$\{\{ github\.run_id \}\}/);
   const job = parseWorkflowDefinition(REUSABLE_CI).jobs.find((candidate) => candidate.id === "browser-e2e");
-  assert.match(job.raw, /^    timeout-minutes: 45$/m);
+  assert.match(job.raw, /^    timeout-minutes: \$\{\{ inputs\.timeout-minutes /m);
   assert.match(job.raw, /^      fail-fast: false$/m);
   assert.match(job.raw, /^    env:\n      E2E_PROJECT: \$\{\{ matrix\.browser\.project \}\}$/m);
 });
@@ -1106,7 +1106,14 @@ test("rejects an e2e-matrix wiring that drops a project, its evidence, or its ti
       inMatrix("if: always() && steps.project-evidence.outcome == 'success'", "if: success()"),
       "Stage workspace-relative coverage evidence must run with exactly",
     ],
-    [inMatrix("    timeout-minutes: 45\n", ""), "job browser-e2e must declare an explicit timeout-minutes"],
+    [
+      inMatrix(/    timeout-minutes: .*\n/, ""),
+      "job browser-e2e must take its timeout from the timeout-minutes input",
+    ],
+    [
+      inMatrix(/    timeout-minutes: .*\n/, "    timeout-minutes: 45\n"),
+      "job browser-e2e must take its timeout from the timeout-minutes input",
+    ],
     [inMatrix("    runs-on: ${{ inputs.runner }}\n", "    needs: validate\n    runs-on: ${{ inputs.runner }}\n"), "must not wait"],
     [inMatrix("      fail-fast: false\n", ""), "fail-fast: false"],
     [inMatrix("raise SystemExit(\"none of the declared", "raise SystemExit(\"no declared"), "same program as validate"],
@@ -3798,4 +3805,18 @@ test("reusable CI interface step rejects every event outside the supported allow
     assert.match(rejected.stdout, /::error::reusable CI does not run on the .* event/);
     assert.ok(rejected.stdout.includes(`the ${event} event`), event);
   }
+});
+
+test("reusable CI exposes timeout-minutes (number, default 45) and no caller-command job hard-codes a limit", () => {
+  const workflow = REUSABLE_CI;
+  assert.match(workflow, /^      timeout-minutes:\n(?:        .*\n)*?        default: 45\n        type: number$/m);
+  const definition = parseWorkflowDefinition(REUSABLE_CI);
+  for (const id of ["validate", "browser-e2e"]) {
+    const job = definition.jobs.find((candidate) => candidate.id === id);
+    assert.match(job.raw, /^    timeout-minutes: \$\{\{ inputs\.timeout-minutes >= 1 && inputs\.timeout-minutes <= 120 && inputs\.timeout-minutes \|\| 45 \}\}$/m, id);
+  }
+  assert.doesNotMatch(workflow, /^    timeout-minutes: 45$/m);
+  const validate = definition.jobs.find((candidate) => candidate.id === "validate");
+  assert.match(validate.raw, /steps:\n      - name: Validate timeout-minutes\n/);
+  assert.match(validate.raw, /timeout-minutes must be a whole number from 1 to 120/);
 });

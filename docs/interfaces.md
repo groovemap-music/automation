@@ -114,6 +114,7 @@ inputs disagree.
 | `install-command` | string | yes | — | install and smoke-test the built artifact |
 | `coverage-files` | string | yes | — | newline-separated explicit report paths; each must exist after `coverage-command` |
 | `runner` | string | no | `ubuntu-24.04` | runner label for every job |
+| `timeout-minutes` | number | no | `45` | whole minutes, 1 to 120, for `validate` and each browser project job; see [Per-project browser E2E](#per-project-browser-e2e) |
 | `rust-compiler-cache` | string | no | `auto` | `auto`, `on`, or `off`; see [Pull-request CI](#pull-request-ci) |
 | `sccache-gha-version` | string | no | empty | `SCCACHE_GHA_VERSION` cache namespace |
 | `image-command` | string | no | empty | build and inspect a local container image |
@@ -393,6 +394,13 @@ limit. Browser suites that render with software WebGL are CPU-bound, so projects
 side on that runner slow each other down: Graph Explorer's five projects took 36.6 of the 42 minutes
 of Required validation in run 40080249397. `e2e-matrix: true` gives each project its own runner.
 
+The 45-minute limit is the `timeout-minutes` input's default. Raise it (up to 120) only when a
+caller's measured Required validation time stays near the limit after `e2e-matrix: true` has split
+the browser projects; prefer the matrix first, because a longer limit hides a slow suite instead of
+speeding it up. Callers that do not set it keep 45. The first step of `validate` fails the run for a
+value that is not a whole number from 1 to 120, and the job limit itself falls back to 45 for such a
+value so it never reaches GitHub as an invalid timeout.
+
 With `e2e-matrix: true`:
 
 - `validate` skips its four E2E steps (browser setup, instrumentation, tests and post-processing).
@@ -417,8 +425,8 @@ With `e2e-matrix: true`:
   LCOV, one `e2e-<project>` flag, automatic search disabled, and the commit metadata that
   `validate` resolved.
 
-Every job keeps an explicit `timeout-minutes`: 45 for `validate` and for each project job, 10 for
-each `browser-codecov` job, and 5 for `result`.
+Every job keeps an explicit `timeout-minutes`: the `timeout-minutes` input (default 45) for
+`validate` and for each project job, 10 for each `browser-codecov` job, and 5 for `result`.
 
 `Required result` requires `validate` to succeed in both modes. With `e2e-matrix: true` it also
 requires the `browser-e2e` result to be `success`. GitHub reports a matrix job as failed when any

@@ -957,6 +957,7 @@ test("e2e-matrix fails closed without a browser mapping in the model and the int
     E2E_POST_COMMAND: "just e2e-post",
     E2E_MATRIX: "true",
     REQUIRES_PRIVATE_LIBRARY: "false",
+    EVENT_NAME: "pull_request",
   };
   const interfaceStep = "Validate interface and fail closed";
   assert.equal(runStepBash("validate", interfaceStep, environment).status, 0);
@@ -3059,6 +3060,7 @@ const VALID_INTERFACE = {
   E2E_POST_COMMAND: "",
   E2E_MATRIX: "false",
   REQUIRES_PRIVATE_LIBRARY: "false",
+  EVENT_NAME: "pull_request",
   PRIVATE_LIBRARY_CLIENT_ID: "",
   PRIVATE_LIBRARY_PRIVATE_KEY: "",
   PRIVATE_LIBRARY_REVISION: "",
@@ -3754,4 +3756,26 @@ test("the publication-hygiene documentation states the step's one network access
   assert.doesNotMatch(section, /no network access/);
   assert.match(section, /Its one network access is an\nunauthenticated fetch of the scanning script/);
   assert.match(section, /`job\.workflow_sha`/);
+});
+
+test("reusable CI interface step rejects every event outside the supported allow-list", () => {
+  const step = parseWorkflowDefinition(REUSABLE_CI)
+    .jobs.find((job) => job.id === "validate")
+    .steps.find((candidate) => candidate.name === INTERFACE_STEP);
+  assert.ok(step.raw.includes("EVENT_NAME: ${{ github.event_name }}"));
+  const allowed = /case "\$\{EVENT_NAME\}" in\n\s+([a-z_|]+\)) ;;/.exec(step.raw);
+  assert.ok(allowed, "event allow-list case is missing");
+  assert.deepEqual(
+    allowed[1].slice(0, -1).split("|").sort(),
+    ["merge_group", "pull_request", "push", "schedule", "workflow_dispatch"],
+  );
+  for (const event of ["pull_request", "push", "merge_group", "workflow_dispatch", "schedule"]) {
+    assert.equal(runInterface({ EVENT_NAME: event }).status, 0, event);
+  }
+  for (const event of ["pull_request_target", "workflow_run", "issue_comment", ""]) {
+    const rejected = runInterface({ EVENT_NAME: event });
+    assert.notEqual(rejected.status, 0, event);
+    assert.match(rejected.stdout, /::error::reusable CI does not run on the .* event/);
+    assert.ok(rejected.stdout.includes(`the ${event} event`), event);
+  }
 });

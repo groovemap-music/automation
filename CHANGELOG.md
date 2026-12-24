@@ -4,6 +4,14 @@
 
 ### Release notes
 
+#### Reusable CI refuses events it cannot test safely
+
+`reusable-ci.yml` ran on any trigger. Under `pull_request_target`, `actions/checkout` takes the
+base commit, so the pull request's code was never tested while secrets were present, and the run
+reported green. The interface step now fails with an `::error::` naming the event unless it is
+`pull_request`, `push`, `merge_group`, `workflow_dispatch`, or `schedule`. Every current GrooveMap
+caller already uses only those triggers, so none breaks.
+
 #### The database-fixture guard follows aliases, helpers, and `patch`
 
 `validate-database-fixtures` accepted `Fake = MagicMock` then `Fake()`, a same-file helper that

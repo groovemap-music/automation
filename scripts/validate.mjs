@@ -637,6 +637,11 @@ function inlineProgram(block) {
   return block.match(/          python3 - <<'PY'\n([\s\S]*?)\n          PY/)?.[1] ?? "";
 }
 
+// The jobs that run caller commands take their limit from the timeout-minutes input, clamped to
+// 1..120 (45 otherwise); the first validate step rejects any other value. Other jobs stay fixed.
+const CALLER_TIMEOUT_JOBS = ["validate", "browser-e2e"];
+const CALLER_TIMEOUT_EXPRESSION = "${{ inputs.timeout-minutes >= 1 && inputs.timeout-minutes <= 120 && inputs.timeout-minutes || 45 }}";
+
 // The opt-in e2e-matrix mode moves the E2E lifecycle out of Required validation into one job per
 // browser project; the default mode keeps it in validate. Every job's timeout stays explicit.
 function e2eMatrixContractIssues(path, content) {
@@ -646,9 +651,17 @@ function e2eMatrixContractIssues(path, content) {
     ? []
     : [...content.slice(jobsStart).matchAll(/^  ([A-Za-z0-9_-]+):\s*$/gm)].map((match) => match[1]);
   for (const id of jobIds) {
-    if (!/^    timeout-minutes: [1-9][0-9]*$/m.test(jobBlock(content, id))) {
+    const block = jobBlock(content, id);
+    if (CALLER_TIMEOUT_JOBS.includes(id)) {
+      if (!block.includes(`\n    timeout-minutes: ${CALLER_TIMEOUT_EXPRESSION}\n`)) {
+        errors.push(`${path}: job ${id} must take its timeout from the timeout-minutes input`);
+      }
+    } else if (!/^    timeout-minutes: [1-9][0-9]*$/m.test(block)) {
       errors.push(`${path}: job ${id} must declare an explicit timeout-minutes`);
     }
+  }
+  if (!/^      timeout-minutes:\n(?:        .*\n)*?        default: 45\n        type: number$/m.test(content)) {
+    errors.push(`${path}: the timeout-minutes input must be a number defaulting to 45`);
   }
 
   const validate = jobBlock(content, "validate");

@@ -816,19 +816,20 @@ jobs:
         if: always() && inputs.upload-codecov && steps.interface.outcome == 'success'
         env:
           CODECOV_EVENT_PR: ${{ github.event.pull_request.number || '' }}
+          CODECOV_EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}
         shell: bash
         run: |
           set -euo pipefail
           root="$(mktemp -d "${RUNNER_TEMP}/signed-codecov.XXXXXXXX")"
           echo "cleanup-root=${root}" >> "${GITHUB_OUTPUT}"
           mkdir "${root}/assets" "${root}/environment"
-          curl --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --max-time 60 --retry 2 "https://raw.githubusercontent.com/groovemap-music/automation/d2506e552a5e34ed81dc9346c960705eb1ea1a5d/scripts/signed-codecov/prepare.py" -o "${root}/assets/prepare.py"
+          curl --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --max-time 60 --retry 2 "https://raw.githubusercontent.com/groovemap-music/automation/d43b64008452f5b6ba15fffeeebdb73c2a00c044/scripts/signed-codecov/prepare.py" -o "${root}/assets/prepare.py"
           printf "%s  %s\n" "7a5d659e483721c1a8d0de1c250e5cffc46ec4dcf4a557791f109d7eda0a59be" "${root}/assets/prepare.py" | sha256sum --check --status
-          curl --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --max-time 60 --retry 2 "https://raw.githubusercontent.com/groovemap-music/automation/d2506e552a5e34ed81dc9346c960705eb1ea1a5d/scripts/signed-codecov/metadata.py" -o "${root}/assets/metadata.py"
-          printf "%s  %s\n" "48d00f449d3f659da6c52036f838c677765b73abe63868259da53bbdf36cb7d5" "${root}/assets/metadata.py" | sha256sum --check --status
-          curl --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --max-time 60 --retry 2 "https://raw.githubusercontent.com/groovemap-music/automation/d2506e552a5e34ed81dc9346c960705eb1ea1a5d/scripts/signed-codecov/verifier.lock" -o "${root}/assets/verifier.lock"
+          curl --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --max-time 60 --retry 2 "https://raw.githubusercontent.com/groovemap-music/automation/d43b64008452f5b6ba15fffeeebdb73c2a00c044/scripts/signed-codecov/metadata.py" -o "${root}/assets/metadata.py"
+          printf "%s  %s\n" "72112e76ea0fe65545a8be559660dd106ff47a4dcc530cbaab3c6ecc78a3436e" "${root}/assets/metadata.py" | sha256sum --check --status
+          curl --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --max-time 60 --retry 2 "https://raw.githubusercontent.com/groovemap-music/automation/d43b64008452f5b6ba15fffeeebdb73c2a00c044/scripts/signed-codecov/verifier.lock" -o "${root}/assets/verifier.lock"
           printf "%s  %s\n" "b514656736e6e2dd0773c47dca6e8d3433f0b2c0e7243df7e332f32851d4f425" "${root}/assets/verifier.lock" | sha256sum --check --status
-          curl --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --max-time 60 --retry 2 "https://raw.githubusercontent.com/groovemap-music/automation/d2506e552a5e34ed81dc9346c960705eb1ea1a5d/scripts/signed-codecov/cli-dependencies.lock" -o "${root}/assets/cli-dependencies.lock"
+          curl --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --max-time 60 --retry 2 "https://raw.githubusercontent.com/groovemap-music/automation/d43b64008452f5b6ba15fffeeebdb73c2a00c044/scripts/signed-codecov/cli-dependencies.lock" -o "${root}/assets/cli-dependencies.lock"
           printf "%s  %s\n" "aa579662aea91f6c905ceee3c62c1ef1c87a8b955f116a4392a6b86367df1a3a" "${root}/assets/cli-dependencies.lock" | sha256sum --check --status
           /usr/bin/python3.12 "${root}/assets/prepare.py" prepare "${root}/environment" "${root}/assets" > "${root}/preparation.log" 2>&1 || { cat "${root}/preparation.log"; exit 1; }
           binary="$(tail -n 1 "${root}/preparation.log")"
@@ -1303,13 +1304,13 @@ jobs:
           root="$(mktemp -d "${RUNNER_TEMP}/signed-codecov.XXXXXXXX")"
           echo "cleanup-root=${root}" >> "${GITHUB_OUTPUT}"
           mkdir "${root}/assets" "${root}/environment"
-          curl --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --max-time 60 --retry 2 "https://raw.githubusercontent.com/groovemap-music/automation/d2506e552a5e34ed81dc9346c960705eb1ea1a5d/scripts/signed-codecov/prepare.py" -o "${root}/assets/prepare.py"
+          curl --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --max-time 60 --retry 2 "https://raw.githubusercontent.com/groovemap-music/automation/d43b64008452f5b6ba15fffeeebdb73c2a00c044/scripts/signed-codecov/prepare.py" -o "${root}/assets/prepare.py"
           printf "%s  %s\n" "7a5d659e483721c1a8d0de1c250e5cffc46ec4dcf4a557791f109d7eda0a59be" "${root}/assets/prepare.py" | sha256sum --check --status
-          curl --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --max-time 60 --retry 2 "https://raw.githubusercontent.com/groovemap-music/automation/d2506e552a5e34ed81dc9346c960705eb1ea1a5d/scripts/signed-codecov/metadata.py" -o "${root}/assets/metadata.py"
-          printf "%s  %s\n" "48d00f449d3f659da6c52036f838c677765b73abe63868259da53bbdf36cb7d5" "${root}/assets/metadata.py" | sha256sum --check --status
-          curl --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --max-time 60 --retry 2 "https://raw.githubusercontent.com/groovemap-music/automation/d2506e552a5e34ed81dc9346c960705eb1ea1a5d/scripts/signed-codecov/verifier.lock" -o "${root}/assets/verifier.lock"
+          curl --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --max-time 60 --retry 2 "https://raw.githubusercontent.com/groovemap-music/automation/d43b64008452f5b6ba15fffeeebdb73c2a00c044/scripts/signed-codecov/metadata.py" -o "${root}/assets/metadata.py"
+          printf "%s  %s\n" "72112e76ea0fe65545a8be559660dd106ff47a4dcc530cbaab3c6ecc78a3436e" "${root}/assets/metadata.py" | sha256sum --check --status
+          curl --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --max-time 60 --retry 2 "https://raw.githubusercontent.com/groovemap-music/automation/d43b64008452f5b6ba15fffeeebdb73c2a00c044/scripts/signed-codecov/verifier.lock" -o "${root}/assets/verifier.lock"
           printf "%s  %s\n" "b514656736e6e2dd0773c47dca6e8d3433f0b2c0e7243df7e332f32851d4f425" "${root}/assets/verifier.lock" | sha256sum --check --status
-          curl --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --max-time 60 --retry 2 "https://raw.githubusercontent.com/groovemap-music/automation/d2506e552a5e34ed81dc9346c960705eb1ea1a5d/scripts/signed-codecov/cli-dependencies.lock" -o "${root}/assets/cli-dependencies.lock"
+          curl --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --max-time 60 --retry 2 "https://raw.githubusercontent.com/groovemap-music/automation/d43b64008452f5b6ba15fffeeebdb73c2a00c044/scripts/signed-codecov/cli-dependencies.lock" -o "${root}/assets/cli-dependencies.lock"
           printf "%s  %s\n" "aa579662aea91f6c905ceee3c62c1ef1c87a8b955f116a4392a6b86367df1a3a" "${root}/assets/cli-dependencies.lock" | sha256sum --check --status
           /usr/bin/python3.12 "${root}/assets/prepare.py" prepare "${root}/environment" "${root}/assets" > "${root}/preparation.log" 2>&1 || { cat "${root}/preparation.log"; exit 1; }
           binary="$(tail -n 1 "${root}/preparation.log")"

@@ -1629,6 +1629,26 @@ test("rejects loss of always-run coverage retention and upload", () => {
   );
 });
 
+test("Codecov is told the pull request head SHA, passed through env and never interpolated", () => {
+  const noHead = REUSABLE_CI.replace("          CODECOV_EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}\n", "");
+  assert.notEqual(noHead, REUSABLE_CI);
+  assert.ok(
+    workflowContractIssues(".github/workflows/reusable-ci.yml", noHead).some((issue) => issue.includes("CODECOV_EVENT_HEAD_SHA")),
+  );
+  const interpolated = REUSABLE_CI.replace(
+    '/usr/bin/python3.12 "${root}/assets/metadata.py"',
+    '/usr/bin/python3.12 "${root}/assets/metadata.py" ${{ github.event.pull_request.head.sha }}',
+  );
+  assert.notEqual(interpolated, REUSABLE_CI);
+  assert.ok(
+    workflowContractIssues(".github/workflows/reusable-ci.yml", interpolated).some((issue) => issue.includes("not interpolate")),
+  );
+  assert.deepEqual(
+    workflowContractIssues(".github/workflows/reusable-ci.yml", REUSABLE_CI).filter((issue) => issue.includes("Codecov CLI")),
+    [],
+  );
+});
+
 test("requires the publication-hygiene step for every caller with an event-derived range", () => {
   const step = "Reject committed bytecode and local home paths";
   const conditional = REUSABLE_CI.replace(`- name: ${step}\n        shell: bash`, `- name: ${step}\n        if: inputs.language == 'python'\n        shell: bash`);

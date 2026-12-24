@@ -1014,7 +1014,12 @@ rejects unspecced `Mock`, `MagicMock`, and `AsyncMock` construction inside pytes
 source identifies a Neo4j, psycopg, or PostgreSQL boundary. The optional `paths` input is a
 newline-separated list of repository-relative Python files or directories. The checker reports
 repository-local paths and lines and runs without importing the caller's application or database
-drivers. A boundary with no importable runtime interface may exempt one constructor call with a
+drivers. The guard is a heuristic source scan, not a proof: it follows module-level aliases such as
+`Fake = MagicMock`, same-file helper functions a database fixture calls, and fixtures whose source
+names `db` or `database` as well as Neo4j, psycopg, or PostgreSQL. It also rejects `patch(...)` of a
+database target that sets none of `autospec`, `spec`, `spec_set`, or `new`. It cannot see helpers in
+other files, dynamically built mocks, or fixtures that never name a database, so review those by
+hand. A boundary with no importable runtime interface may exempt one constructor call with a
 nonempty reason on that call's source line:
 
 ```python

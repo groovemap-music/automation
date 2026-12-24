@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Reject unspecced mocks inside Neo4j and PostgreSQL pytest fixtures."""
+"""Reject unspecced mocks inside Neo4j and PostgreSQL pytest fixtures.
+
+This is a heuristic source scan, not a proof. It follows module-level aliases of the
+unittest.mock constructors and same-file helper functions that a database fixture calls, and it
+flags unspecced patch() of a database target. It cannot see cross-file helpers, dynamic
+construction, or fixtures whose source never names a database."""
 
 from __future__ import annotations
 
@@ -20,7 +25,9 @@ MOCK_CONSTRUCTORS = {
     "NonCallableMock",
 }
 AUTOSPEC_CONSTRUCTORS = {"create_autospec"}
-DATABASE_MARKERS = re.compile(r"neo4j|psycopg|postgresql|postgres|cypher", re.IGNORECASE)
+DATABASE_MARKERS = re.compile(
+    r"neo4j|psycopg|postgres|cypher|database|(?<![a-z0-9])db(?![a-z0-9])", re.IGNORECASE
+)
 EXEMPTION = re.compile(r"#\s*groovemap-db-fixture:\s*allow-unspecced\(([^)\r\n]+)\)")
 SKIPPED_DIRECTORIES = {
     ".git",
@@ -40,13 +47,16 @@ class Finding:
     column: int
     fixture: str
     constructor: str
+    via: str | None = None
 
     def render(self, root: Path) -> str:
         relative = self.path.relative_to(root).as_posix()
+        helper = f" (through helper {self.via!r})" if self.via else ""
+        kind = "patch without autospec or spec" if self.constructor in PATCH_NAMES else f"unspecced {self.constructor}"
         return (
-            f"{relative}:{self.line}:{self.column}: unspecced {self.constructor} in "
-            f"database-boundary fixture {self.fixture!r}; use create_autospec(Interface, "
-            "instance=True, spec_set=True), Mock(spec=Interface), or a line-scoped "
+            f"{relative}:{self.line}:{self.column}: {kind} in "
+            f"database-boundary fixture {self.fixture!r}{helper}; use create_autospec(Interface, "
+            "instance=True, spec_set=True), Mock(spec=Interface), patch(..., autospec=True), or a line-scoped "
             "# groovemap-db-fixture: allow-unspecced(reason) exemption"
         )
 
@@ -74,13 +84,18 @@ def fixture_source(lines: list[str], function: ast.FunctionDef | ast.AsyncFuncti
     return "\n".join(lines[function.lineno - 1 : end])
 
 
+PATCH_NAMES = {"patch", "patch.object", "patch.multiple"}
+
+
 def imported_mock_names(tree: ast.Module) -> tuple[dict[str, str], set[str]]:
+    """Map local names to canonical mock names, following imports and module-level aliases."""
     constructors: dict[str, str] = {}
     modules: set[str] = set()
+    known = MOCK_CONSTRUCTORS | AUTOSPEC_CONSTRUCTORS | {"patch"}
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and node.module == "unittest.mock":
             for alias in node.names:
-                if alias.name in MOCK_CONSTRUCTORS | AUTOSPEC_CONSTRUCTORS:
+                if alias.name in known:
                     constructors[alias.asname or alias.name] = alias.name
         elif isinstance(node, ast.ImportFrom) and node.module == "unittest":
             for alias in node.names:
@@ -90,7 +105,46 @@ def imported_mock_names(tree: ast.Module) -> tuple[dict[str, str], set[str]]:
             for alias in node.names:
                 if alias.name == "unittest.mock":
                     modules.add(alias.asname or alias.name)
+    # Module-level aliases such as `Fake = MagicMock` or `patch_db = mock.patch`.
+    changed = True
+    while changed:
+        changed = False
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and len(node.targets) == 1:
+                target, value = node.targets[0], node.value
+            elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                target, value = node.target, node.value
+            else:
+                continue
+            if not isinstance(target, ast.Name) or target.id in constructors:
+                continue
+            dotted = dotted_name(value)
+            if not dotted:
+                continue
+            canonical = resolve_mock_name(dotted, constructors, modules)
+            if canonical:
+                constructors[target.id] = canonical
+                changed = True
+            elif dotted in modules and target.id not in modules:
+                modules.add(target.id)
+                changed = True
     return constructors, modules
+
+
+def resolve_mock_name(dotted: str, imported_names: dict[str, str], imported_modules: set[str]) -> str | None:
+    """Return the canonical unittest.mock name for a dotted reference, or None."""
+    head, _, rest = dotted.partition(".")
+    if head in imported_names:
+        canonical = imported_names[head] + (f".{rest}" if rest else "")
+    else:
+        canonical = None
+        for module in imported_modules:
+            if dotted.startswith(f"{module}."):
+                canonical = dotted[len(module) + 1 :]
+                break
+    if canonical in MOCK_CONSTRUCTORS | AUTOSPEC_CONSTRUCTORS | PATCH_NAMES:
+        return canonical
+    return None
 
 
 def mock_constructor(
@@ -99,16 +153,20 @@ def mock_constructor(
     imported_modules: set[str],
 ) -> str | None:
     name = dotted_name(call.func)
-    if not name:
-        return None
-    leaf = name.split(".")[-1]
-    if isinstance(call.func, ast.Name) and call.func.id in imported_names:
-        return imported_names[call.func.id]
-    if isinstance(call.func, ast.Attribute):
-        owner = dotted_name(call.func.value)
-        if owner in imported_modules and leaf in MOCK_CONSTRUCTORS | AUTOSPEC_CONSTRUCTORS:
-            return leaf
-    return None
+    return resolve_mock_name(name, imported_names, imported_modules) if name else None
+
+
+def is_unspecced_patch(call: ast.Call, source: str) -> bool:
+    """A patch of a database driver with no autospec, spec, spec_set, or replacement."""
+    segment = ast.get_source_segment(source, call) or ""
+    if not DATABASE_MARKERS.search(segment):
+        return False
+    for keyword in call.keywords:
+        if keyword.arg in {"autospec", "spec", "spec_set", "new"} and not (
+            isinstance(keyword.value, ast.Constant) and keyword.value.value in {None, False}
+        ):
+            return False
+    return len(call.args) < 2
 
 
 def has_interface_spec(call: ast.Call, constructor: str) -> bool:
@@ -136,36 +194,72 @@ def is_exempt(call: ast.Call, lines: list[str]) -> bool:
     return bool(match and match.group(1).strip())
 
 
+def helper_closure(
+    function: ast.FunctionDef | ast.AsyncFunctionDef,
+    helpers: dict[str, ast.FunctionDef | ast.AsyncFunctionDef],
+) -> list[ast.FunctionDef | ast.AsyncFunctionDef]:
+    """Same-file module-level functions the fixture calls, directly or transitively."""
+    seen: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+    pending = [function]
+    while pending:
+        for call in ast.walk(pending.pop()):
+            if isinstance(call, ast.Call) and isinstance(call.func, ast.Name):
+                helper = helpers.get(call.func.id)
+                if helper is not None and helper.name not in seen and helper is not function:
+                    seen[helper.name] = helper
+                    pending.append(helper)
+    return list(seen.values())
+
+
 def validate_file(path: Path) -> list[Finding]:
     source = path.read_text(encoding="utf-8")
     lines = source.splitlines()
     tree = ast.parse(source, filename=str(path))
     imported_names, imported_modules = imported_mock_names(tree)
-    findings: list[Finding] = []
+    helpers = {
+        node.name: node
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and not is_fixture(node)
+    }
+    findings: dict[tuple[int, int, str], Finding] = {}
+
+    def scan(scope: ast.AST, fixture: str, via: str | None) -> None:
+        for call in ast.walk(scope):
+            if not isinstance(call, ast.Call):
+                continue
+            constructor = mock_constructor(call, imported_names, imported_modules)
+            if constructor in MOCK_CONSTRUCTORS:
+                if has_interface_spec(call, constructor):
+                    continue
+            elif constructor in PATCH_NAMES:
+                if not is_unspecced_patch(call, source):
+                    continue
+            else:
+                continue
+            if is_exempt(call, lines):
+                continue
+            key = (call.lineno, call.col_offset, fixture)
+            findings.setdefault(
+                key,
+                Finding(
+                    path=path,
+                    line=call.lineno,
+                    column=call.col_offset + 1,
+                    fixture=fixture,
+                    constructor=constructor,
+                    via=via,
+                ),
+            )
 
     for function in ast.walk(tree):
         if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
         if not is_fixture(function) or not DATABASE_MARKERS.search(fixture_source(lines, function)):
             continue
-        for call in ast.walk(function):
-            if not isinstance(call, ast.Call):
-                continue
-            constructor = mock_constructor(call, imported_names, imported_modules)
-            if constructor not in MOCK_CONSTRUCTORS:
-                continue
-            if has_interface_spec(call, constructor) or is_exempt(call, lines):
-                continue
-            findings.append(
-                Finding(
-                    path=path,
-                    line=call.lineno,
-                    column=call.col_offset + 1,
-                    fixture=function.name,
-                    constructor=constructor,
-                )
-            )
-    return findings
+        scan(function, function.name, None)
+        for helper in helper_closure(function, helpers):
+            scan(helper, function.name, helper.name)
+    return list(findings.values())
 
 
 def discover(root: Path, targets: Iterable[str]) -> tuple[list[Path], list[str]]:

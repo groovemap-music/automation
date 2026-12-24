@@ -4,6 +4,15 @@
 
 ### Release notes
 
+#### The database-fixture guard follows aliases, helpers, and `patch`
+
+`validate-database-fixtures` accepted `Fake = MagicMock` then `Fake()`, a same-file helper that
+returns `MagicMock()`, a fixture named `db_session`, and `patch('neo4j.GraphDatabase.driver')`
+with no spec. It now follows module-level aliases and same-file helpers a database fixture calls,
+treats `db` and `database` as database markers, and rejects a database `patch(...)` with no
+`autospec`, `spec`, `spec_set`, or `new`. The docs call the guard a heuristic. Callers may see new
+findings; fix them with `create_autospec(...)` or `patch(..., autospec=True)`.
+
 #### `setup-tools` runs the same mise action as the workflows
 
 `.github/actions/setup-tools` pinned `jdx/mise-action` v4.3.0 while the reusable workflows had moved

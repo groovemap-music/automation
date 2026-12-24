@@ -627,6 +627,119 @@ def outcome(result):
     return result.returncode, result.stdout, result.stderr
 
 
+class PullRequestAllowlistTests(unittest.TestCase):
+    """A pull request reads the allowlist from its base commit, so it cannot exempt its own findings."""
+
+    def base_repo(self, allowlist=None, **files):
+        repo = Repository(self)
+        content = {"README.md": "synthetic\n", **files}
+        if allowlist is not None:
+            content[hygiene.ALLOWLIST_NAME] = allowlist
+        base = repo.commit("base", content)
+        git(repo.path, "checkout", "--quiet", "-b", "topic")
+        return repo, base
+
+    def review(self, repo, base, *extra):
+        return check(repo.path, "--base", base, "--head", "HEAD", "--allowlist-base", base, *extra)
+
+    def test_a_pull_request_that_adds_a_leak_and_its_allowlist_entry_fails(self):
+        repo, base = self.base_repo()
+        repo.commit("leak and exemption", {"notes.txt": f"{MAC_PATH}\n", hygiene.ALLOWLIST_NAME: "notes.txt\n"})
+        self.assertEqual(check(repo.path, "--base", base, "--head", "HEAD").returncode, 0, "the tree's own file still exempts it")
+        result = self.review(repo, base)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("in worktree: notes.txt (exempted only by an allowlist entry this pull request adds)", result.stderr)
+        self.assertIn("::warning title=Publication hygiene allowlist::this pull request adds allowlist entry notes.txt", result.stdout)
+        self.assertNotIn(NAME, result.stdout + result.stderr)
+
+    def test_a_leak_changed_in_the_range_fails_even_when_the_entry_was_added_in_a_later_commit(self):
+        repo, base = self.base_repo(notes_old="synthetic\n")
+        repo.commit("leak", {"notes.txt": f"{MAC_PATH}\n"})
+        repo.commit("exempt", {hygiene.ALLOWLIST_NAME: "notes.txt\n"})
+        repo.commit("hide", remove=("notes.txt",))
+        result = self.review(repo, base)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("notes.txt (exempted only by an allowlist entry this pull request adds)", result.stderr)
+
+    def test_an_added_account_does_not_exempt_a_file_the_pull_request_changes(self):
+        repo, base = self.base_repo()
+        repo.commit("account", {"Dockerfile": "ENV HOME=" + LINUX_PATH.rsplit("/", 2)[0] + "\n", hygiene.ALLOWLIST_NAME: f"account: {NAME}\n"})
+        result = self.review(repo, base)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("account: " + NAME, result.stdout)
+
+    def test_an_entry_for_an_existing_reviewed_leak_only_warns(self):
+        repo, base = self.base_repo(**{"docs/example.md": f"{MAC_PATH}\n"})
+        repo.commit("exempt", {hygiene.ALLOWLIST_NAME: "docs/example.md\n"})
+        self.assertEqual(check(repo.path, "--base", base, "--head", "HEAD").returncode, 0)
+        strict = check(repo.path, "--base", base, "--head", "HEAD", "--allowlist", str(repo.path / "missing"))
+        self.assertEqual(strict.returncode, 2)
+        result = self.review(repo, base)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("this pull request adds allowlist entry docs/example.md", result.stdout)
+        self.assertIn("docs/example.md exists before this pull request", result.stdout)
+        self.assertIn("allowlist read from base", result.stdout)
+        self.assertNotIn(NAME, result.stdout + result.stderr)
+
+    def test_entries_already_on_the_base_apply_and_do_not_warn(self):
+        repo, base = self.base_repo(allowlist="docs/example.md\n", **{"docs/example.md": f"{MAC_PATH}\n"})
+        repo.commit("edit the exempt file", {"docs/example.md": f"{MAC_PATH}\nmore\n"})
+        result = self.review(repo, base)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("::warning", result.stdout)
+        self.assertIn("allowlist entries: 1", result.stdout)
+
+    def test_a_removed_entry_stops_applying_only_after_it_is_reviewed(self):
+        repo, base = self.base_repo(allowlist="docs/example.md\n", **{"docs/example.md": f"{MAC_PATH}\n"})
+        repo.commit("drop the entry", {hygiene.ALLOWLIST_NAME: ""})
+        self.assertEqual(self.review(repo, base).returncode, 0, "the base file is the reviewed one")
+        self.assertEqual(check(repo.path, "--base", base, "--head", "HEAD").returncode, 1)
+
+    def test_a_base_without_the_file_is_an_empty_allowlist(self):
+        repo, base = self.base_repo()
+        repo.commit("no change", {"docs/a.md": "synthetic\n"})
+        result = self.review(repo, base)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"has no {hygiene.ALLOWLIST_NAME}", result.stdout)
+        self.assertIn("allowlist entries: 0", result.stdout)
+        repo.commit("leak", {"notes.txt": f"{MAC_PATH}\n"})
+        self.assertEqual(self.review(repo, base).returncode, 1)
+
+    def test_an_unresolvable_base_fails_closed_and_a_zero_base_is_empty(self):
+        repo, base = self.base_repo()
+        repo.commit("allow", {hygiene.ALLOWLIST_NAME: "notes.txt\n", "notes.txt": f"{MAC_PATH}\n"})
+        missing = check(repo.path, "--base", base, "--head", "HEAD", "--allowlist-base", "1" * 40)
+        self.assertEqual(missing.returncode, 2)
+        self.assertIn("allowlist base revision is not a commit", missing.stderr)
+        zeros = check(repo.path, "--base", "0" * 40, "--head", "HEAD", "--allowlist-base", "0" * 40)
+        self.assertEqual(zeros.returncode, 1)
+        self.assertIn("exempted only by an allowlist entry this pull request adds", zeros.stderr)
+
+    def test_push_mode_reads_the_trees_own_allowlist(self):
+        repo, base = self.base_repo()
+        head = repo.commit("reviewed exemption", {"notes.txt": f"{MAC_PATH}\n", hygiene.ALLOWLIST_NAME: "notes.txt\n"})
+        result = check(repo.path, "--base", base, "--head", head)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("::warning", result.stdout)
+        self.assertIn("allowlist entries: 1", result.stdout)
+
+    def test_the_option_needs_a_range_and_excludes_other_allowlist_sources(self):
+        repo, base = self.base_repo()
+        for args in (("--allowlist-base", base), ("--history", "--allowlist-base", base), ("--base", base, "--allowlist-base", base, "--allowlist", "x")):
+            with self.subTest(args):
+                self.assertEqual(check(repo.path, *args).returncode, 2)
+
+    def test_the_hosted_step_applies_the_base_allowlist_on_pull_requests_only(self):
+        automation = Automation(self)
+        repo, base = self.base_repo()
+        head = repo.commit("leak and exemption", {"notes.txt": f"{MAC_PATH}\n", hygiene.ALLOWLIST_NAME: "notes.txt\n"})
+        pull = run_step(automation, repo, EVENT="pull_request", PR_BASE=base, PR_HEAD=head)
+        self.assertEqual(pull.returncode, 1, pull.stderr)
+        self.assertIn("exempted only by an allowlist entry this pull request adds", pull.stderr)
+        push = run_step(automation, repo, EVENT="push", PUSH_BEFORE=base, PUSH_AFTER=head)
+        self.assertEqual(push.returncode, 0, push.stderr)
+
+
 class LocalRecipeTests(unittest.TestCase):
     def leaky_caller(self, automation):
         repo = Repository(self)

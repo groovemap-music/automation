@@ -532,8 +532,25 @@ Blank lines and `#` comment lines are ignored, and every other line is one of tw
   whitespace, a separator or a placeholder character, and may not be only dots.
 
 Prefer `account:` to a path entry when the finding is a service account, because a path entry
-stops checking the whole file. The file is empty by default. Put it under `CODEOWNERS` review,
-because a pull request that edits it also changes what its own check accepts.
+stops checking the whole file. The file is empty by default.
+
+A pull request cannot exempt its own findings. On `pull_request` events the step passes
+`--allowlist-base <base sha>` (the base commit comes from `github.event.pull_request.base.sha`
+through the step's environment), and the script reads `.publication-hygiene-allowlist` from that
+commit with `git show`, not from the pull request's tree. A base commit without the file has an
+empty allowlist. So entries a pull request adds do not apply to that pull request:
+
+- Each added entry, path or `account:`, prints a `::warning` annotation that names it.
+- A finding the added entries would exempt fails the check when the pull request adds or changes
+  that file, with the note "exempted only by an allowlist entry this pull request adds". Land the
+  entry in a reviewed change first, then the file.
+- A finding in a file the pull request does not change, which the added entry exempts, only
+  warns, so a reviewer can accept an existing reviewed leak.
+
+On `push` (the default branch, tags) and `merge_group` events the script reads the tree's own
+allowlist, because the pull request that wrote it has been reviewed. A base that is named but
+missing locally fails the check (exit status 2) instead of falling back to the tree's file.
+`CODEOWNERS` review of the file stays advisable, but the check no longer depends on it.
 
 The only copy of the logic is `scripts/publication-hygiene.py`. The step fetches that file from
 this public repository at `job.workflow_sha`, the commit of the reusable workflow the caller pinned,
@@ -593,7 +610,7 @@ check: && (hygiene "--base" "origin/main")
 
 - **Same script and allowlist.** The recipe runs the file CI runs, from the repository root, so it
   reads the same `.publication-hygiene-allowlist` and takes the same `--base`, `--head`,
-  `--history`, `--repo` and `--allowlist` arguments.
+  `--history`, `--repo` and `--allowlist` arguments, and `--allowlist-base` to reproduce a pull request run.
 - **Range.** `--base origin/main` scans the tracked tree plus every commit not yet on `origin/main`,
   so a leak that a later commit removed still fails. Without a local `origin/main` it narrows to the
   head commit, as CI does for an unavailable base. To reproduce one CI run, pass that event's

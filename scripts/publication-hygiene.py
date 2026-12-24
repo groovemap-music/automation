@@ -211,6 +211,10 @@ def load_allowlist(path: str, required: bool) -> Allowlist:
         return Allowlist()
     except (OSError, UnicodeDecodeError) as error:
         raise HygieneError(f"allowlist file is unreadable: {printable(path)}: {error.__class__.__name__}") from None
+    return parse_allowlist(lines)
+
+
+def parse_allowlist(lines: list[str]) -> Allowlist:
     paths: set[str] = set()
     accounts: set[str] = set()
     for number, line in enumerate(lines, start=1):
@@ -229,6 +233,44 @@ def load_allowlist(path: str, required: bool) -> Allowlist:
             raise HygieneError(f"allowlist line {number} must be one exact repository-relative path")
         paths.add(pure.as_posix())
     return Allowlist(frozenset(paths), frozenset(accounts))
+
+
+def load_base_allowlist(repo: str, base: str) -> tuple[Allowlist, str, str | None]:
+    """Read the allowlist as the base commit has it, so a pull request cannot approve its own findings.
+
+    A base commit without the file has an empty allowlist. An empty or all-zero base has no commit to read
+    and is treated the same way. A base that is named but cannot be resolved fails closed.
+    """
+    text = base.strip()
+    if not text or ALL_ZEROS.fullmatch(text) is not None:
+        return Allowlist(), "no base commit", None
+    base_sha = resolve_commit(repo, text)
+    if base_sha is None:
+        raise HygieneError("allowlist base revision is not a commit in this repository; fetch it before scanning")
+    shown = run_git(repo, "show", f"{base_sha}:{ALLOWLIST_NAME}", check=False)
+    if shown.returncode != 0:
+        exists = run_git(repo, "cat-file", "-e", f"{base_sha}:{ALLOWLIST_NAME}", check=False)
+        if exists.returncode != 0:
+            return Allowlist(), f"base {base_sha[:12]} has no {ALLOWLIST_NAME}", base_sha
+        raise HygieneError(f"allowlist at the base commit is unreadable: {shown.stderr.decode('utf-8', 'replace').strip()}")
+    try:
+        lines = shown.stdout.decode("utf-8").splitlines()
+    except UnicodeDecodeError:
+        raise HygieneError("allowlist at the base commit is unreadable: not UTF-8") from None
+    return parse_allowlist(lines), f"base {base_sha[:12]}", base_sha
+
+
+def changed_paths(repo: str, base: str, head: str) -> frozenset[str]:
+    """Paths the base..head range adds or changes, compared as two trees."""
+    base_sha, head_sha = resolve_commit(repo, base), resolve_commit(repo, head)
+    if base_sha is None or head_sha is None:
+        raise HygieneError("cannot compare the base and head revisions; fetch both before scanning")
+    output = run_git(repo, "diff", "--name-only", "-z", "--no-renames", "--diff-filter=ACMRT", base_sha, head_sha).stdout
+    return frozenset(os.fsdecode(item) for item in output.split(b"\0") if item)
+
+
+def added_entries(base: Allowlist, head: Allowlist) -> list[str]:
+    return sorted(head.paths - base.paths) + [f"{ACCOUNT_PREFIX} {name}" for name in sorted(head.accounts - base.accounts)]
 
 
 class BlobReader:
@@ -374,7 +416,17 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     )
     parser.add_argument("--head", default="HEAD", help="head revision of the range (default: HEAD)")
     parser.add_argument("--allowlist", help=f"reviewed exact-path allowlist (default: {ALLOWLIST_NAME} in the repository, if present)")
+    parser.add_argument(
+        "--allowlist-base",
+        metavar="REV",
+        help=(
+            f"for a pull request: apply the {ALLOWLIST_NAME} that commit REV has, so entries the range adds do not exempt "
+            "its own findings. A REV without the file means an empty allowlist. Needs --base and --head"
+        ),
+    )
     arguments = parser.parse_args(argv)
+    if arguments.allowlist_base is not None and (arguments.allowlist is not None or arguments.base is None or arguments.history):
+        parser.error("--allowlist-base needs --base and cannot be combined with --allowlist or --history")
     if arguments.history and arguments.base is not None:
         parser.error("--history and --base are mutually exclusive")
     return arguments
@@ -390,7 +442,30 @@ def main(argv: list[str] | None = None) -> int:
         description = "tracked tree at HEAD only; no commit range"
         if arguments.history or arguments.base is not None:
             commits, description = select_commits(arguments.repo, arguments.history, arguments.base, arguments.head)
-        findings, files, blobs = scan(arguments.repo, allowlist, commits)
+        warned: list[str] = []
+        self_exempt: set[tuple[str, str, str]] = set()
+        if arguments.allowlist_base is None:
+            findings, files, blobs = scan(arguments.repo, allowlist, commits)
+        else:
+            # Pull request: the base commit's reviewed allowlist decides, never the one the range edits.
+            reviewed, source, base_sha = load_base_allowlist(arguments.repo, arguments.allowlist_base)
+            description += f"; allowlist read from {source}"
+            findings, files, blobs = scan(arguments.repo, reviewed, commits)
+            added = added_entries(reviewed, allowlist)
+            for entry in added:
+                print(f"::warning title=Publication hygiene allowlist::{escape_data('this pull request adds allowlist entry ' + printable(entry) + '; it exempts only a file this pull request leaves unchanged, and a reviewer must confirm it')}")
+            if added:
+                # Without a base commit to compare with, every path counts as touched by this pull request.
+                touched = changed_paths(arguments.repo, base_sha, arguments.head) if base_sha else None
+                with_entries = set(scan(arguments.repo, allowlist, commits)[0])
+                for item in findings:
+                    if item in with_entries:
+                        continue
+                    if touched is None or item[1] != "worktree" or item[2] in touched:
+                        self_exempt.add(item)
+                    else:
+                        warned.append(f"{item[0]} in {item[1]}: {printable(item[2])}")
+                findings = [item for item in findings if item in with_entries or item in self_exempt]
     except HygieneError as error:
         print(error_line(f"publication hygiene could not run: {error}"), file=sys.stderr)
         return 2
@@ -399,7 +474,8 @@ def main(argv: list[str] | None = None) -> int:
         counts: dict[str, int] = {}
         for label, where, path in findings:
             counts[label] = counts.get(label, 0) + 1
-            print(error_line(f"{label} in {where}: {printable(path)}"), file=sys.stderr)
+            note = " (exempted only by an allowlist entry this pull request adds)" if (label, where, path) in self_exempt else ""
+            print(error_line(f"{label} in {where}: {printable(path)}{note}"), file=sys.stderr)
         summary = ", ".join(f"{label}: {count}" for label, count in sorted(counts.items()))
         print(error_line(f"publication hygiene failed with {len(findings)} finding(s) ({summary})"), file=sys.stderr)
         print(
@@ -409,6 +485,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
+    for line in warned:
+        print(f"::warning title=Publication hygiene allowlist::{escape_data(line + ' exists before this pull request and is exempted by an entry it adds; a reviewer must confirm it')}")
     print(
         f"Publication hygiene clean: {files} tracked file(s) in the worktree and {len(commits)} commit(s) "
         f"({blobs} distinct blob(s)) scanned; scope: {description}; allowlist entries: {len(allowlist.paths)}; "

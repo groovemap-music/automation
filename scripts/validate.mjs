@@ -842,6 +842,7 @@ export function workflowContractIssues(path, content) {
       "github.event.after",
       "github.event.pull_request.base.sha",
       "github.event.pull_request.head.sha",
+      "--allowlist-base \"${HYGIENE_PR_BASE}\"",
       "hygiene_range=()",
       "HYGIENE_SOURCE_REPOSITORY: ${{ job.workflow_repository }}",
       "HYGIENE_SOURCE_SHA: ${{ job.workflow_sha }}",

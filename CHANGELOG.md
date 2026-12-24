@@ -4,6 +4,15 @@
 
 ### Release notes
 
+#### Publication hygiene no longer lets a pull request exempt its own leak
+
+On `pull_request` events the check read `.publication-hygiene-allowlist` from the pull request's own
+tree, so a pull request that added a leak and its path to that file passed. It now reads the file
+from the base commit (`--allowlist-base`, fed from `github.event.pull_request.base.sha`), warns on
+every added entry, and fails when an added entry would exempt a file the same pull request adds or
+changes. `push` and tag runs still read the tree's reviewed file. No caller change is needed; a
+caller that adds an entry and the file it exempts in one pull request must now land the entry first.
+
 #### Tag release can attach its files to a GitHub Release
 
 `reusable-release.yml` kept the wheels, checksums, SBOM, and notices only as a workflow artifact for

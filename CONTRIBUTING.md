@@ -6,7 +6,7 @@ repository-neutral, explicit, and testable.
 ## Before opening a change
 
 1. Discuss substantial interface or permission changes before implementation.
-2. Install the pinned tool versions with `mise install`.
+2. Work in a full clone (`git fetch --unshallow` if it is shallow) and install the pinned tool versions, including Python 3.14.7, with `mise install`.
 3. Add or update contract tests for observable workflow or action behavior.
 4. Run `just check` from a clean checkout.
 5. Explain compatibility, permission, and caller migration effects in the change description.

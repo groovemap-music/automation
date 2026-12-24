@@ -19,6 +19,15 @@ m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
 
 
+NEEDS_HISTORY = "needs full history: run git fetch --unshallow"
+
+
+def history_problem(repo):
+    """Return the one-line failure for a shallow clone of repo, or None when history is complete."""
+    shallow = subprocess.run(["git", "rev-parse", "--is-shallow-repository"], cwd=repo, capture_output=True, text=True)
+    return NEEDS_HISTORY if shallow.returncode == 0 and shallow.stdout.strip() == "true" else None
+
+
 class PreparationTests(unittest.TestCase):
     def test_exact_certificate_claims_and_all_wrong_bindings(self):
         m.check_claims(dict(m.CLAIMS))
@@ -210,6 +219,9 @@ class PreparationTests(unittest.TestCase):
 class WorkflowBootstrapTests(unittest.TestCase):
     def test_both_sites_bind_immutable_assets_and_mandatory_metadata(self):
         repo = Path(__file__).resolve().parent.parent
+        problem = history_problem(repo)
+        if problem:
+            self.fail(problem)
         workflow = (repo / ".github/workflows/reusable-ci.yml").read_text()
         sites = workflow.split("      - name: Prepare publisher-verified Codecov CLI\n")[1:]
         self.assertEqual(len(sites), 2)
@@ -230,6 +242,25 @@ class WorkflowBootstrapTests(unittest.TestCase):
             self.assertNotIn("use_pypi:", upload)
         self.assertIn("needs.validate.outputs.codecov-sha", sites[1])
         self.assertIn("git", (repo / "scripts/signed-codecov/metadata.py").read_text())
+
+    def test_shallow_clone_is_reported_as_needing_full_history(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            original = Path(tmp) / "original"
+            original.mkdir()
+
+            def git(*args, cwd=original):
+                return subprocess.run(["git", "-c", "user.name=Synthetic", "-c", "user.email=synthetic@example.invalid", "-c", "commit.gpgsign=false", *args], cwd=cwd, capture_output=True, text=True, check=True)
+            git("init", "--quiet")
+            for n in ("one", "two"):
+                (original / n).write_text(n)
+                git("add", n)
+                git("commit", "--quiet", "-m", n)
+            shallow = Path(tmp) / "shallow"
+            complete = Path(tmp) / "complete"
+            git("clone", "--quiet", "--depth", "1", original.as_uri(), str(shallow), cwd=Path(tmp))
+            git("clone", "--quiet", original.as_uri(), str(complete), cwd=Path(tmp))
+            self.assertEqual(history_problem(shallow), NEEDS_HISTORY)
+            self.assertIsNone(history_problem(complete))
 
     def test_hosted_checkout_supplies_required_ancestor_history(self):
         repo = Path(__file__).resolve().parent.parent

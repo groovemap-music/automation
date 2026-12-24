@@ -184,6 +184,7 @@ jobs:
         id: interface
         shell: bash
         env:
+          EVENT_NAME: ${{ github.event_name }}
           LANGUAGE: ${{ inputs.language }}
           RUST_COMPILER_CACHE: ${{ inputs.rust-compiler-cache }}
           SETUP_COMMAND: ${{ inputs.setup-command }}
@@ -206,6 +207,13 @@ jobs:
           PRIVATE_LIBRARY_PRIVATE_KEY: ${{ secrets.PRIVATE_LIBRARY_PRIVATE_KEY }}
           PRIVATE_LIBRARY_REVISION: ${{ inputs.private-library-revision }}
         run: |
+          case "${EVENT_NAME}" in
+            pull_request|push|merge_group|workflow_dispatch|schedule) ;;
+            *)
+              echo "::error::reusable CI does not run on the ${EVENT_NAME} event; use pull_request, push, merge_group, workflow_dispatch, or schedule"
+              exit 1
+              ;;
+          esac
           case "${LANGUAGE}" in
             python) test -f pyproject.toml ;;
             rust) test -f Cargo.toml ;;

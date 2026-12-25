@@ -17,18 +17,15 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0 # Integrity tests inspect immutable preparation ancestors.
-      - name: Validate syntax
-        run: |
-          node --check scripts/validate.mjs
-          node --check scripts/validate.test.mjs
-      - name: Run behavior tests
-        run: |
-          node --test scripts/validate.test.mjs
-          python3 scripts/signed-codecov.test.py
-          PYTHONPYCACHEPREFIX=.build/pycache python3 scripts/bump-keeping-release-notes.test.py
-          python3 scripts/publication-hygiene.test.py
-      - name: Validate repository policy
-        run: node scripts/validate.mjs
+      - name: Install pinned repository tools
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          install: true
+          cache: true
+      # Run the same gate contributors run locally; never hand-copy its steps here.
+      - name: Run repository check
+        run: just check
       - name: Reject committed bytecode and local home paths
-        run: python3 scripts/publication-hygiene.py --history
+        run: just hygiene --history

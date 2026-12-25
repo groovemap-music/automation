@@ -12,6 +12,14 @@ on:
         description: Primary caller ecosystem (python, rust, node, or mixed).
         required: true
         type: string
+      timeout-minutes:
+        description: >-
+          Whole minutes allowed for Required validation and for each Browser E2E project job. An
+          integer from 1 to 120; anything else fails the first step of the run. Raise it only when
+          a caller's measured run approaches the default.
+        required: false
+        default: 45
+        type: number
       rust-compiler-cache:
         description: >-
           Rust compiler cache mode backed by the GitHub Actions cache: auto wraps cargo with sccache
@@ -97,7 +105,9 @@ on:
         default: false
         type: boolean
       coverage-files:
-        description: Newline-separated explicit repository-relative coverage report paths.
+        description: >-
+          Newline-separated explicit repository-relative coverage report files. Each one must exist
+          after a successful coverage-command, or validation fails.
         required: true
         type: string
       artifact-paths:
@@ -155,9 +165,10 @@ jobs:
   validate:
     name: Required validation
     runs-on: ${{ inputs.runner }}
-    timeout-minutes: 45
+    timeout-minutes: ${{ inputs.timeout-minutes >= 1 && inputs.timeout-minutes <= 120 && inputs.timeout-minutes || 45 }}
     outputs:
       browser-mapping-valid: ${{ steps.interface.outputs.browser-mapping-valid }}
+      fork-pull-request: ${{ steps.interface.outputs.fork-pull-request }}
       codecov-sha: ${{ steps.signed-codecov.outputs.sha }}
       codecov-branch: ${{ steps.signed-codecov.outputs.branch }}
       codecov-slug: ${{ steps.signed-codecov.outputs.slug }}
@@ -166,9 +177,19 @@ jobs:
       codecov-build-url: ${{ steps.signed-codecov.outputs.build-url }}
       codecov-pr: ${{ steps.signed-codecov.outputs.pr }}
     steps:
+      - name: Validate timeout-minutes
+        env:
+          TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
+        run: |
+          if [[ ! "${TIMEOUT_MINUTES}" =~ ^[0-9]+$ ]] || (( TIMEOUT_MINUTES < 1 || TIMEOUT_MINUTES > 120 )); then
+            echo "::error::timeout-minutes must be a whole number from 1 to 120, got '${TIMEOUT_MINUTES}'"
+            exit 1
+          fi
+
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Set up pinned repository tools
@@ -181,6 +202,8 @@ jobs:
         id: interface
         shell: bash
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name || '' }}
           LANGUAGE: ${{ inputs.language }}
           RUST_COMPILER_CACHE: ${{ inputs.rust-compiler-cache }}
           SETUP_COMMAND: ${{ inputs.setup-command }}
@@ -203,6 +226,28 @@ jobs:
           PRIVATE_LIBRARY_PRIVATE_KEY: ${{ secrets.PRIVATE_LIBRARY_PRIVATE_KEY }}
           PRIVATE_LIBRARY_REVISION: ${{ inputs.private-library-revision }}
         run: |
+          case "${EVENT_NAME}" in
+            pull_request|push|merge_group|workflow_dispatch|schedule) ;;
+            *)
+              echo "::error::reusable CI does not run on the ${EVENT_NAME} event; use pull_request, push, merge_group, workflow_dispatch, or schedule"
+              exit 1
+              ;;
+          esac
+
+          # A pull request from a fork runs without secrets and with a read-only token. Say so in the job
+          # summary, so no green check can be mistaken for a check that ran with credentials.
+          fork_pull_request=false
+          if [[ "${EVENT_NAME}" == "pull_request" && -n "${PR_HEAD_REPO}" && "${PR_HEAD_REPO}" != "${GITHUB_REPOSITORY}" ]]; then
+            fork_pull_request=true
+            {
+              echo "### Fork pull request"
+              echo "This pull request comes from a fork, so GitHub withheld every secret. Steps that need one cannot run."
+              echo "Coverage, if enabled, is uploaded without a token under the fork-qualified branch name."
+              echo "See docs/interfaces.md, section Fork pull requests."
+            } >> "${GITHUB_STEP_SUMMARY}"
+          fi
+          echo "fork-pull-request=${fork_pull_request}" >> "${GITHUB_OUTPUT}"
+
           case "${LANGUAGE}" in
             python) test -f pyproject.toml ;;
             rust) test -f Cargo.toml ;;
@@ -352,6 +397,10 @@ jobs:
             exit 1
           fi
 
+          if [[ "${REQUIRES_PRIVATE_LIBRARY}" == "true" && "${fork_pull_request}" == "true" ]]; then
+            echo "::error::this fork pull request cannot run the full gate: it needs the private library and GitHub withholds secrets from forks. A maintainer must review the change and push it to a branch of this repository so the gate runs there; no reduced gate is substituted"
+            exit 1
+          fi
           if [[ "${REQUIRES_PRIVATE_LIBRARY}" == "true" ]]; then
             if [[ ! "${PRIVATE_LIBRARY_REVISION}" =~ ^[0-9a-f]{40}$ ]]; then
               echo "::error::private-library-revision must be a full lowercase commit SHA"
@@ -408,6 +457,7 @@ jobs:
         if: inputs.requires-private-library
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
+          permission-contents: read
           client-id: ${{ inputs.private-library-client-id }}
           private-key: ${{ secrets.PRIVATE_LIBRARY_PRIVATE_KEY }}
           owner: groovemap-music
@@ -417,6 +467,7 @@ jobs:
         if: inputs.requires-private-library
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           repository: groovemap-music/python-libraries
           ref: ${{ inputs.private-library-revision }}
           token: ${{ steps.app-token.outputs.token }}
@@ -428,7 +479,7 @@ jobs:
         env:
           APP_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
-          git config --global url."https://x-access-token:${APP_TOKEN}@github.com/".insteadOf "https://github.com/"
+          git config --global url."https://x-access-token:${APP_TOKEN}@github.com/groovemap-music/python-libraries".insteadOf "https://github.com/groovemap-music/python-libraries"
           echo "GROOVEMAP_RUNTIME_REPO=${GITHUB_WORKSPACE}/python-libraries" >> "${GITHUB_ENV}"
           echo "GROOVEMAP_LIBRARIES_REPO=${GITHUB_WORKSPACE}/python-libraries" >> "${GITHUB_ENV}"
 
@@ -496,26 +547,33 @@ jobs:
 
       - name: Install locked dependencies
         shell: bash
+        # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data
         run: ${{ inputs.setup-command }}
 
       - name: Run format, lint, type, test, and contract checks
         shell: bash
+        # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data
         run: ${{ inputs.check-command }}
 
       - name: Generate coverage evidence
+        id: coverage
         shell: bash
+        # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data
         run: ${{ inputs.coverage-command }}
 
       - name: Run dependency audit
         shell: bash
+        # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data
         run: ${{ inputs.audit-command }}
 
       - name: Validate locked dependency licenses
         shell: bash
+        # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data
         run: ${{ inputs.license-command }}
 
       - name: Scan repository and history for secrets
         shell: bash
+        # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data
         run: ${{ inputs.secret-scan-command }}
 
       - name: Reject committed bytecode and local home paths
@@ -534,7 +592,8 @@ jobs:
           set -euo pipefail
           case "${HYGIENE_EVENT}" in
             push) hygiene_range=(--base "${HYGIENE_PUSH_BEFORE}" --head "${HYGIENE_PUSH_AFTER}") ;;
-            pull_request) hygiene_range=(--base "${HYGIENE_PR_BASE}" --head "${HYGIENE_PR_HEAD}") ;;
+            # The allowlist comes from the base commit, so a pull request cannot exempt its own findings.
+            pull_request) hygiene_range=(--base "${HYGIENE_PR_BASE}" --head "${HYGIENE_PR_HEAD}" --allowlist-base "${HYGIENE_PR_BASE}") ;;
             merge_group) hygiene_range=(--base "${HYGIENE_MERGE_BASE}" --head "${HYGIENE_MERGE_HEAD}") ;;
             *) hygiene_range=() ;;
           esac
@@ -553,40 +612,50 @@ jobs:
 
       - name: Build package or application artifact
         shell: bash
+        # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data
         run: ${{ inputs.package-command }}
 
       - name: Install and smoke-test built artifact
         shell: bash
+        # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data
         run: ${{ inputs.install-command }}
 
       - name: Install browser dependencies
         if: inputs.e2e-command != '' && inputs.e2e-setup-command != '' && !inputs.e2e-matrix
         shell: bash
+        # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data
         run: ${{ inputs.e2e-setup-command }}
 
       - name: Instrument browser JavaScript
         if: inputs.e2e-command != '' && inputs.e2e-instrument-command != '' && !inputs.e2e-matrix
         shell: bash
+        # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data
         run: ${{ inputs.e2e-instrument-command }}
 
       - name: Run browser end-to-end tests
+        id: e2e-tests
         if: inputs.e2e-command != '' && !inputs.e2e-matrix
         shell: bash
+        # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data
         run: ${{ inputs.e2e-command }}
 
       - name: Run service-backed contract and integration checks
         if: inputs.integration-command != ''
         shell: bash
+        # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data
         run: ${{ inputs.integration-command }}
 
       - name: Run E2E post-processing and teardown
+        id: e2e-post
         if: always() && inputs.e2e-post-command != '' && !inputs.e2e-matrix
         shell: bash
+        # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data
         run: ${{ inputs.e2e-post-command }}
 
       - name: Build and inspect local container
         if: inputs.image-command != ''
         shell: bash
+        # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data
         run: ${{ inputs.image-command }}
 
       - name: Stage workspace-relative coverage evidence
@@ -688,6 +757,30 @@ jobs:
           include-hidden-files: true
           retention-days: 14
 
+      - name: Require declared coverage reports
+        if: always() && steps.coverage.outcome == 'success'
+        shell: bash
+        env:
+          REQUIRED_REPORTS: ${{ steps.interface.outputs.codecov-files }}
+          BROWSER_REPORTS_DUE: ${{ steps.e2e-tests.outcome == 'success' && steps.e2e-post.outcome == 'success' }}
+          BROWSER_COVERAGE_MAPPING: ${{ inputs.browser-coverage-mapping }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          workspace = Path(os.environ["GITHUB_WORKSPACE"])
+          required = os.environ["REQUIRED_REPORTS"].split(",")
+          if os.environ["BROWSER_REPORTS_DUE"] == "true" and os.environ.get("BROWSER_COVERAGE_MAPPING"):
+              required += [entry["lcov"] for entry in json.loads(os.environ["BROWSER_COVERAGE_MAPPING"])]
+          missing = [report for report in dict.fromkeys(required) if not (workspace / report).is_file()]
+          for report in missing:
+              print(f"::error::declared coverage report was not produced: {report}")
+          if missing:
+              raise SystemExit(1)
+          PY
+
       - name: Stage extra test artifacts
         id: stage-artifacts
         if: always() && steps.artifact-paths.outcome == 'success' && inputs.artifact-paths != ''
@@ -762,19 +855,26 @@ jobs:
         if: always() && inputs.upload-codecov && steps.interface.outcome == 'success'
         env:
           CODECOV_EVENT_PR: ${{ github.event.pull_request.number || '' }}
+          CODECOV_EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}
+          CODECOV_EVENT_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name || '' }}
         shell: bash
         run: |
           set -euo pipefail
+          # The isolated verifier is pinned to the system interpreter on purpose: it never resolves through PATH or setup-python.
+          if [ ! -x /usr/bin/python3.12 ]; then
+            echo "::error::Codecov upload needs /usr/bin/python3.12 (ubuntu-24.04 images); runner '${RUNNER_NAME:-unknown}' does not provide it. Use ubuntu-24.04 or set upload-codecov to false."
+            exit 1
+          fi
           root="$(mktemp -d "${RUNNER_TEMP}/signed-codecov.XXXXXXXX")"
           echo "cleanup-root=${root}" >> "${GITHUB_OUTPUT}"
           mkdir "${root}/assets" "${root}/environment"
-          curl --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --max-time 60 --retry 2 "https://raw.githubusercontent.com/groovemap-music/automation/d2506e552a5e34ed81dc9346c960705eb1ea1a5d/scripts/signed-codecov/prepare.py" -o "${root}/assets/prepare.py"
+          curl --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --max-time 60 --retry 2 "https://raw.githubusercontent.com/groovemap-music/automation/cc2c3c780ca635326c07fca4bdb694ee6cdd45bc/scripts/signed-codecov/prepare.py" -o "${root}/assets/prepare.py"
           printf "%s  %s\n" "7a5d659e483721c1a8d0de1c250e5cffc46ec4dcf4a557791f109d7eda0a59be" "${root}/assets/prepare.py" | sha256sum --check --status
-          curl --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --max-time 60 --retry 2 "https://raw.githubusercontent.com/groovemap-music/automation/d2506e552a5e34ed81dc9346c960705eb1ea1a5d/scripts/signed-codecov/metadata.py" -o "${root}/assets/metadata.py"
-          printf "%s  %s\n" "48d00f449d3f659da6c52036f838c677765b73abe63868259da53bbdf36cb7d5" "${root}/assets/metadata.py" | sha256sum --check --status
-          curl --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --max-time 60 --retry 2 "https://raw.githubusercontent.com/groovemap-music/automation/d2506e552a5e34ed81dc9346c960705eb1ea1a5d/scripts/signed-codecov/verifier.lock" -o "${root}/assets/verifier.lock"
+          curl --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --max-time 60 --retry 2 "https://raw.githubusercontent.com/groovemap-music/automation/cc2c3c780ca635326c07fca4bdb694ee6cdd45bc/scripts/signed-codecov/metadata.py" -o "${root}/assets/metadata.py"
+          printf "%s  %s\n" "c874d59e5cd8f22c1f59463556b6a1a7ceca7dc591c9bb865d362d78c34449bb" "${root}/assets/metadata.py" | sha256sum --check --status
+          curl --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --max-time 60 --retry 2 "https://raw.githubusercontent.com/groovemap-music/automation/cc2c3c780ca635326c07fca4bdb694ee6cdd45bc/scripts/signed-codecov/verifier.lock" -o "${root}/assets/verifier.lock"
           printf "%s  %s\n" "b514656736e6e2dd0773c47dca6e8d3433f0b2c0e7243df7e332f32851d4f425" "${root}/assets/verifier.lock" | sha256sum --check --status
-          curl --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --max-time 60 --retry 2 "https://raw.githubusercontent.com/groovemap-music/automation/d2506e552a5e34ed81dc9346c960705eb1ea1a5d/scripts/signed-codecov/cli-dependencies.lock" -o "${root}/assets/cli-dependencies.lock"
+          curl --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --max-time 60 --retry 2 "https://raw.githubusercontent.com/groovemap-music/automation/cc2c3c780ca635326c07fca4bdb694ee6cdd45bc/scripts/signed-codecov/cli-dependencies.lock" -o "${root}/assets/cli-dependencies.lock"
           printf "%s  %s\n" "aa579662aea91f6c905ceee3c62c1ef1c87a8b955f116a4392a6b86367df1a3a" "${root}/assets/cli-dependencies.lock" | sha256sum --check --status
           /usr/bin/python3.12 "${root}/assets/prepare.py" prepare "${root}/environment" "${root}/assets" > "${root}/preparation.log" 2>&1 || { cat "${root}/preparation.log"; exit 1; }
           binary="$(tail -n 1 "${root}/preparation.log")"
@@ -791,7 +891,7 @@ jobs:
           files: ${{ steps.interface.outputs.codecov-files }}
           flags: ${{ inputs.coverage-flags }}
           disable_search: true
-          fail_ci_if_error: true
+          fail_ci_if_error: ${{ steps.interface.outputs.fork-pull-request != 'true' }}
           binary: ${{ steps.signed-codecov.outputs.binary }}
           override_commit: ${{ steps.signed-codecov.outputs.sha }}
           override_branch: ${{ steps.signed-codecov.outputs.branch }}
@@ -802,7 +902,7 @@ jobs:
           override_pr: ${{ steps.signed-codecov.outputs.pr }}
 
       - name: Remove isolated Codecov preparation
-        if: always()
+        if: always() && steps.signed-codecov.outputs.cleanup-root != ''
         shell: bash
         env:
           OWNED_CODECOV_ROOT: ${{ steps.signed-codecov.outputs.cleanup-root }}
@@ -828,7 +928,7 @@ jobs:
         shell: bash
         env:
           APP_TOKEN: ${{ steps.app-token.outputs.token }}
-        run: git config --global --remove-section "url.https://x-access-token:${APP_TOKEN}@github.com/" || true
+        run: if git config --global --get-regexp insteadof >/dev/null; then git config --global --remove-section "url.https://x-access-token:${APP_TOKEN}@github.com/groovemap-music/python-libraries"; fi
 
       - name: Report Rust compiler cache statistics
         if: always() && ((inputs.language == 'rust' && inputs.rust-compiler-cache != 'off') || (inputs.language == 'mixed' && inputs.rust-compiler-cache == 'on'))
@@ -844,7 +944,7 @@ jobs:
     name: Browser E2E (${{ matrix.browser.project }})
     if: inputs.e2e-matrix && inputs.browser-coverage-mapping != ''
     runs-on: ${{ inputs.runner }}
-    timeout-minutes: 45
+    timeout-minutes: ${{ inputs.timeout-minutes >= 1 && inputs.timeout-minutes <= 120 && inputs.timeout-minutes || 45 }}
     strategy:
       fail-fast: false
       matrix:
@@ -917,6 +1017,7 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Set up pinned repository tools
@@ -930,6 +1031,7 @@ jobs:
         if: inputs.requires-private-library
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
+          permission-contents: read
           client-id: ${{ inputs.private-library-client-id }}
           private-key: ${{ secrets.PRIVATE_LIBRARY_PRIVATE_KEY }}
           owner: groovemap-music
@@ -939,6 +1041,7 @@ jobs:
         if: inputs.requires-private-library
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           repository: groovemap-music/python-libraries
           ref: ${{ inputs.private-library-revision }}
           token: ${{ steps.app-token.outputs.token }}
@@ -950,7 +1053,7 @@ jobs:
         env:
           APP_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
-          git config --global url."https://x-access-token:${APP_TOKEN}@github.com/".insteadOf "https://github.com/"
+          git config --global url."https://x-access-token:${APP_TOKEN}@github.com/groovemap-music/python-libraries".insteadOf "https://github.com/groovemap-music/python-libraries"
           echo "GROOVEMAP_RUNTIME_REPO=${GITHUB_WORKSPACE}/python-libraries" >> "${GITHUB_ENV}"
           echo "GROOVEMAP_LIBRARIES_REPO=${GITHUB_WORKSPACE}/python-libraries" >> "${GITHUB_ENV}"
 
@@ -974,25 +1077,32 @@ jobs:
 
       - name: Install locked dependencies
         shell: bash
+        # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data
         run: ${{ inputs.setup-command }}
 
       - name: Install browser dependencies
         if: inputs.e2e-setup-command != ''
         shell: bash
+        # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data
         run: ${{ inputs.e2e-setup-command }}
 
       - name: Instrument browser JavaScript
         if: inputs.e2e-instrument-command != ''
         shell: bash
+        # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data
         run: ${{ inputs.e2e-instrument-command }}
 
       - name: Run browser end-to-end tests
+        id: e2e-tests
         shell: bash
+        # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data
         run: ${{ inputs.e2e-command }}
 
       - name: Run E2E post-processing and teardown
+        id: e2e-post
         if: always() && inputs.e2e-post-command != ''
         shell: bash
+        # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data
         run: ${{ inputs.e2e-post-command }}
 
       - name: Stage workspace-relative coverage evidence
@@ -1094,12 +1204,35 @@ jobs:
           include-hidden-files: true
           retention-days: 14
 
+      - name: Require declared coverage reports
+        if: always() && steps.e2e-tests.outcome == 'success' && steps.e2e-post.outcome == 'success'
+        shell: bash
+        env:
+          REQUIRED_REPORTS: ${{ matrix.browser.lcov }}
+          BROWSER_REPORTS_DUE: "false"
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          workspace = Path(os.environ["GITHUB_WORKSPACE"])
+          required = os.environ["REQUIRED_REPORTS"].split(",")
+          if os.environ["BROWSER_REPORTS_DUE"] == "true" and os.environ.get("BROWSER_COVERAGE_MAPPING"):
+              required += [entry["lcov"] for entry in json.loads(os.environ["BROWSER_COVERAGE_MAPPING"])]
+          missing = [report for report in dict.fromkeys(required) if not (workspace / report).is_file()]
+          for report in missing:
+              print(f"::error::declared coverage report was not produced: {report}")
+          if missing:
+              raise SystemExit(1)
+          PY
+
       - name: Remove private Git credentials
         if: always() && inputs.requires-private-library
         shell: bash
         env:
           APP_TOKEN: ${{ steps.app-token.outputs.token }}
-        run: git config --global --remove-section "url.https://x-access-token:${APP_TOKEN}@github.com/" || true
+        run: if git config --global --get-regexp insteadof >/dev/null; then git config --global --remove-section "url.https://x-access-token:${APP_TOKEN}@github.com/groovemap-music/python-libraries"; fi
 
   browser-codecov:
     name: Browser coverage (${{ matrix.upload.project }})
@@ -1213,16 +1346,21 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # The isolated verifier is pinned to the system interpreter on purpose: it never resolves through PATH or setup-python.
+          if [ ! -x /usr/bin/python3.12 ]; then
+            echo "::error::Codecov upload needs /usr/bin/python3.12 (ubuntu-24.04 images); runner '${RUNNER_NAME:-unknown}' does not provide it. Use ubuntu-24.04 or set upload-codecov to false."
+            exit 1
+          fi
           root="$(mktemp -d "${RUNNER_TEMP}/signed-codecov.XXXXXXXX")"
           echo "cleanup-root=${root}" >> "${GITHUB_OUTPUT}"
           mkdir "${root}/assets" "${root}/environment"
-          curl --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --max-time 60 --retry 2 "https://raw.githubusercontent.com/groovemap-music/automation/d2506e552a5e34ed81dc9346c960705eb1ea1a5d/scripts/signed-codecov/prepare.py" -o "${root}/assets/prepare.py"
+          curl --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --max-time 60 --retry 2 "https://raw.githubusercontent.com/groovemap-music/automation/cc2c3c780ca635326c07fca4bdb694ee6cdd45bc/scripts/signed-codecov/prepare.py" -o "${root}/assets/prepare.py"
           printf "%s  %s\n" "7a5d659e483721c1a8d0de1c250e5cffc46ec4dcf4a557791f109d7eda0a59be" "${root}/assets/prepare.py" | sha256sum --check --status
-          curl --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --max-time 60 --retry 2 "https://raw.githubusercontent.com/groovemap-music/automation/d2506e552a5e34ed81dc9346c960705eb1ea1a5d/scripts/signed-codecov/metadata.py" -o "${root}/assets/metadata.py"
-          printf "%s  %s\n" "48d00f449d3f659da6c52036f838c677765b73abe63868259da53bbdf36cb7d5" "${root}/assets/metadata.py" | sha256sum --check --status
-          curl --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --max-time 60 --retry 2 "https://raw.githubusercontent.com/groovemap-music/automation/d2506e552a5e34ed81dc9346c960705eb1ea1a5d/scripts/signed-codecov/verifier.lock" -o "${root}/assets/verifier.lock"
+          curl --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --max-time 60 --retry 2 "https://raw.githubusercontent.com/groovemap-music/automation/cc2c3c780ca635326c07fca4bdb694ee6cdd45bc/scripts/signed-codecov/metadata.py" -o "${root}/assets/metadata.py"
+          printf "%s  %s\n" "c874d59e5cd8f22c1f59463556b6a1a7ceca7dc591c9bb865d362d78c34449bb" "${root}/assets/metadata.py" | sha256sum --check --status
+          curl --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --max-time 60 --retry 2 "https://raw.githubusercontent.com/groovemap-music/automation/cc2c3c780ca635326c07fca4bdb694ee6cdd45bc/scripts/signed-codecov/verifier.lock" -o "${root}/assets/verifier.lock"
           printf "%s  %s\n" "b514656736e6e2dd0773c47dca6e8d3433f0b2c0e7243df7e332f32851d4f425" "${root}/assets/verifier.lock" | sha256sum --check --status
-          curl --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --max-time 60 --retry 2 "https://raw.githubusercontent.com/groovemap-music/automation/d2506e552a5e34ed81dc9346c960705eb1ea1a5d/scripts/signed-codecov/cli-dependencies.lock" -o "${root}/assets/cli-dependencies.lock"
+          curl --fail --silent --show-error --location --proto "=https" --proto-redir "=https" --max-time 60 --retry 2 "https://raw.githubusercontent.com/groovemap-music/automation/cc2c3c780ca635326c07fca4bdb694ee6cdd45bc/scripts/signed-codecov/cli-dependencies.lock" -o "${root}/assets/cli-dependencies.lock"
           printf "%s  %s\n" "aa579662aea91f6c905ceee3c62c1ef1c87a8b955f116a4392a6b86367df1a3a" "${root}/assets/cli-dependencies.lock" | sha256sum --check --status
           /usr/bin/python3.12 "${root}/assets/prepare.py" prepare "${root}/environment" "${root}/assets" > "${root}/preparation.log" 2>&1 || { cat "${root}/preparation.log"; exit 1; }
           binary="$(tail -n 1 "${root}/preparation.log")"
@@ -1238,7 +1376,7 @@ jobs:
           files: ${{ matrix.upload.lcov }}
           flags: e2e-${{ matrix.upload.project }}
           disable_search: true
-          fail_ci_if_error: true
+          fail_ci_if_error: ${{ needs.validate.outputs.fork-pull-request != 'true' }}
           binary: ${{ steps.signed-codecov.outputs.binary }}
           override_commit: ${{ needs.validate.outputs.codecov-sha }}
           override_branch: ${{ needs.validate.outputs.codecov-branch }}
@@ -1249,7 +1387,7 @@ jobs:
           override_pr: ${{ needs.validate.outputs.codecov-pr }}
 
       - name: Remove isolated Codecov preparation
-        if: always()
+        if: always() && steps.signed-codecov.outputs.cleanup-root != ''
         shell: bash
         env:
           OWNED_CODECOV_ROOT: ${{ steps.signed-codecov.outputs.cleanup-root }}

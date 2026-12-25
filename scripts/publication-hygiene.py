@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import argparse
+import functools
 import os
 import re
 import subprocess
 import sys
 from pathlib import PurePosixPath
+from typing import NamedTuple
 
 ALLOWLIST_NAME = ".publication-hygiene-allowlist"
 ALL_ZEROS = re.compile(r"0+")
@@ -23,20 +25,74 @@ _LINUX_HOME = b"/" + b"ho" + b"me"
 # Generic or placeholder account names that identify no one. The list is closed: an exempt name must be
 # the whole path segment and match case-sensitively, so a longer or differently cased name still fails.
 GENERIC_ACCOUNTS = ("runner", "Shared", "user", "username", "you", "yourname", "name", "me", "example")
-_GENERIC = rb"(?!(?-i:(?:" + b"|".join(name.encode() for name in GENERIC_ACCOUNTS) + rb")[\\/]))"
-_NAME = _GENERIC + rb"(?!\.+[\\/])[^\x00-\x20\\/<>:\"'|?*$%{}()\[\]~`]+"
-_WINDOWS_NAME = _GENERIC + rb"(?!\.+[\\/])[^\x00-\x1f\\/<>:\"'|?*$%{}()\[\]~`]+"
+_NAME_CHARACTER = rb"[^\x00-\x20\\/<>:\"'|?*$%{}()\[\]~`]"
+_WINDOWS_NAME_CHARACTER = rb"[^\x00-\x1f\\/<>:\"'|?*$%{}()\[\]~`]"
+# A user name ends at a separator or at the end of the token: `HOME=<home>/<name>` leaks as much as
+# `<home>/<name>/project` does. Trailing dots belong to the sentence, not to an exempt name.
+_SEGMENT_END = rb"\.*(?:[\\/]|(?!" + _NAME_CHARACTER + rb"))"
+_WINDOWS_SEGMENT_END = rb"\.*(?:[\\/]|(?!" + _WINDOWS_NAME_CHARACTER + rb"))"
+_NOT_DOTS = rb"(?!" + _SEGMENT_END + rb")"
+# `\/` is JSON's escaped slash; a JSON string nested in JSON doubles the backslash.
+_POSIX_SEPARATOR = rb"\\*/"
 _SEPARATOR = rb"[\\/]{1,4}"
-# Text files only match at a path start, so a relative path such as docs/<dir>/<page>/ is not a home
-# path. Binary files embed paths after a length byte, so they match anywhere.
-_TEXT_LEAD = rb"(?<![A-Za-z0-9_.~\-])"
-PATTERNS = (
-    ("home-path-macos", re.escape(_MAC_HOME) + rb"/" + _NAME + rb"/", 0),
-    ("home-path-linux", re.escape(_LINUX_HOME) + rb"/" + _NAME + rb"/", 0),
-    ("home-path-windows", rb"[A-Za-z]:" + _SEPARATOR + b"Us" + b"ers" + _SEPARATOR + _WINDOWS_NAME + _SEPARATOR, re.IGNORECASE),
-)
-TEXT_PATTERNS = tuple((label, re.compile(_TEXT_LEAD + source, flags)) for label, source, flags in PATTERNS)
-BINARY_PATTERNS = tuple((label, re.compile(source, flags)) for label, source, flags in PATTERNS)
+# In text, a POSIX home path is absolute wherever it starts: after a space, a quote, `=`, a compiler
+# flag such as `-I` or `-L`, or a word it was glued to in a log line. Only an explicitly relative
+# `./` or `../`, or a path under `~/`, is not one. A drive letter is a single letter, so it must not
+# end a longer word such as `file:`; one letter before it is still allowed, as in `-IC:` or `/IC:`.
+_POSIX_TEXT_LEAD = rb"(?<![.~])"
+_WINDOWS_TEXT_LEAD = rb"(?<![A-Za-z0-9_]{2})"
+ACCOUNT_PREFIX = "account:"
+_ACCOUNT_NAME = re.compile(_NAME_CHARACTER + rb"+")
+
+Patterns = tuple[tuple[str, "re.Pattern[bytes]"], ...]
+
+
+@functools.lru_cache(maxsize=8)
+def compile_patterns(accounts: frozenset[str] = frozenset()) -> tuple[Patterns, Patterns]:
+    """Compile the text and binary patterns; `accounts` are a caller's declared service accounts.
+
+    A declared account is exempt exactly like a generic one: as the whole path segment, with exactly
+    the declared case.
+    """
+    def exempt(names: set[str] | frozenset[str], end: bytes) -> bytes:
+        if not names:
+            return b""
+        ordered = sorted(names, key=lambda name: (-len(name), name))
+        return rb"(?!(?-i:(?:" + b"|".join(re.escape(name.encode()) for name in ordered) + rb"))" + end + rb")"
+
+    generic = exempt(set(GENERIC_ACCOUNTS), _SEGMENT_END)
+    declared = accounts - set(GENERIC_ACCOUNTS)
+    name = generic + exempt(declared, _SEGMENT_END) + _NOT_DOTS + _NAME_CHARACTER + rb"+"
+    # A Windows profile name may contain spaces. A generic name followed by a space is taken as prose
+    # that goes on after the path, but a declared account must end where a Windows name ends, so a
+    # profile such as `<account> Smith` is still caught.
+    windows_name = generic + exempt(declared, _WINDOWS_SEGMENT_END) + _NOT_DOTS + _WINDOWS_NAME_CHARACTER + rb"+"
+    patterns = (
+        ("home-path-macos", _POSIX_TEXT_LEAD, re.escape(_MAC_HOME) + _POSIX_SEPARATOR + name, 0),
+        ("home-path-linux", _POSIX_TEXT_LEAD, re.escape(_LINUX_HOME) + _POSIX_SEPARATOR + name, 0),
+        (
+            "home-path-windows",
+            _WINDOWS_TEXT_LEAD,
+            rb"[A-Za-z]:" + _SEPARATOR + b"Us" + b"ers" + _SEPARATOR + windows_name,
+            re.IGNORECASE,
+        ),
+    )
+    # Binary files embed paths after a length byte, so they match anywhere.
+    text = tuple((label, re.compile(lead + source, flags)) for label, lead, source, flags in patterns)
+    binary = tuple((label, re.compile(source, flags)) for label, _, source, flags in patterns)
+    return text, binary
+
+
+TEXT_PATTERNS, BINARY_PATTERNS = compile_patterns()
+# A web page's path is not a file system path: `https://<host>/<home>/<page>` names a page. Only
+# http and https are exempt: `file:`, `ssh:`, `sftp:`, `smb:`, editor links and unknown schemes name
+# files on some machine and are still scanned.
+WEB_SCHEMES = (b"http", b"https")
+_URL_TOKEN = re.compile(rb"([A-Za-z][A-Za-z0-9+.\-]*):(?:\\*/){2}[^\x00-\x20\"'<>`?#=]*")
+_TOKEN_DELIMITERS = re.compile(rb"[\x00-\x20\"'<>()\[\]{}`,;|]")
+_URL_LOOKBACK = 2048
+_UTF16_BOMS = (b"\xff\xfe", b"\xfe\xff")
+_UTF32_BOMS = (b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")
 
 
 class HygieneError(Exception):
@@ -83,31 +139,138 @@ def bytecode_path(path: str) -> bool:
     return "__pycache__" in parts or parts[-1].lower().endswith(BYTECODE_SUFFIXES)
 
 
-def classify_content(data: bytes) -> list[str]:
-    patterns = BINARY_PATTERNS if b"\0" in data[:BINARY_PROBE] else TEXT_PATTERNS
-    return [label for label, pattern in patterns if pattern.search(data)]
+def in_web_url(data: bytes, start: int) -> bool:
+    """Whether the match at `start` is the path of an http or https URL."""
+    window = data[max(0, start - _URL_LOOKBACK) : start]
+    delimiters = [match.end() for match in _TOKEN_DELIMITERS.finditer(window)]
+    token = window[delimiters[-1] if delimiters else 0 :]
+    url = _URL_TOKEN.fullmatch(token)
+    return url is not None and url.group(1).lower() in WEB_SCHEMES
 
 
-def load_allowlist(path: str, required: bool) -> set[str]:
+def decoded_text(data: bytes) -> bytes | None:
+    """Return a UTF-8 copy of a UTF-16 or UTF-32 text file that starts with a byte order mark."""
+    if data.startswith(_UTF32_BOMS):
+        encoding = "utf-32"
+    elif data.startswith(_UTF16_BOMS):
+        encoding = "utf-16"
+    else:
+        return None
+    return data.decode(encoding, "replace").encode("utf-8", "replace")
+
+
+def scan_views(data: bytes, accounts: frozenset[str] = frozenset()) -> list[tuple[bytes, Patterns]]:
+    """Return each byte view of a blob to search, with the patterns that apply to it.
+
+    A text file is scanned as it is, and also decoded to UTF-8 if a byte order mark says it is UTF-16
+    or UTF-32. A binary file is scanned as bytes, and also as UTF-16 in both byte orders at both
+    alignments, because compiled formats and BOM-less UTF-16 text store paths as two-byte characters.
+    """
+    text_patterns, binary_patterns = compile_patterns(accounts)
+    # A byte order mark adds a decoded view; it never replaces the raw bytes, so a file that only
+    # claims to be UTF-16 is still scanned as what it is.
+    text = decoded_text(data)
+    if text is not None:
+        raw_patterns = binary_patterns if b"\0" in data[:BINARY_PROBE] else text_patterns
+        return [(text, text_patterns), (data, raw_patterns)]
+    if b"\0" not in data[:BINARY_PROBE]:
+        return [(data, text_patterns)]
+    views = [data]
+    for encoding in ("utf-16-le", "utf-16-be"):
+        for offset in (0, 1):
+            body = data[offset:]
+            views.append(body[: len(body) - len(body) % 2].decode(encoding, "replace").encode("utf-8", "replace"))
+    return [(view, binary_patterns) for view in views]
+
+
+def classify_content(data: bytes, accounts: frozenset[str] = frozenset()) -> list[str]:
+    """Return the home-path classes found in a blob, in a fixed order, ignoring web URL paths."""
+    views = scan_views(data, accounts)
+    found = set()
+    for view, patterns in views:
+        for label, pattern in patterns:
+            if label not in found and any(not in_web_url(view, match.start()) for match in pattern.finditer(view)):
+                found.add(label)
+    return [label for label, _ in TEXT_PATTERNS if label in found]
+
+
+class Allowlist(NamedTuple):
+    """Reviewed exemptions: exact repository paths, and account names that are not people."""
+
+    paths: frozenset[str] = frozenset()
+    accounts: frozenset[str] = frozenset()
+
+
+def load_allowlist(path: str, required: bool) -> Allowlist:
     try:
         with open(path, encoding="utf-8") as handle:
             lines = handle.read().splitlines()
     except FileNotFoundError:
         if required:
             raise HygieneError(f"allowlist file not found: {printable(path)}") from None
-        return set()
+        return Allowlist()
     except (OSError, UnicodeDecodeError) as error:
         raise HygieneError(f"allowlist file is unreadable: {printable(path)}: {error.__class__.__name__}") from None
-    entries: set[str] = set()
+    return parse_allowlist(lines)
+
+
+def parse_allowlist(lines: list[str]) -> Allowlist:
+    paths: set[str] = set()
+    accounts: set[str] = set()
     for number, line in enumerate(lines, start=1):
         entry = line.strip()
         if not entry or entry.startswith("#"):
             continue
+        if entry.startswith(ACCOUNT_PREFIX):
+            account = entry[len(ACCOUNT_PREFIX) :].strip()
+            encoded = account.encode("utf-8")
+            if _ACCOUNT_NAME.fullmatch(encoded) is None or not account.strip("."):
+                raise HygieneError(f"allowlist line {number} must declare one account name, as `{ACCOUNT_PREFIX} <name>`")
+            accounts.add(account)
+            continue
         pure = PurePosixPath(entry)
         if pure.is_absolute() or ".." in pure.parts or any(character in entry for character in "*?[]"):
             raise HygieneError(f"allowlist line {number} must be one exact repository-relative path")
-        entries.add(pure.as_posix())
-    return entries
+        paths.add(pure.as_posix())
+    return Allowlist(frozenset(paths), frozenset(accounts))
+
+
+def load_base_allowlist(repo: str, base: str) -> tuple[Allowlist, str, str | None]:
+    """Read the allowlist as the base commit has it, so a pull request cannot approve its own findings.
+
+    A base commit without the file has an empty allowlist. An empty or all-zero base has no commit to read
+    and is treated the same way. A base that is named but cannot be resolved fails closed.
+    """
+    text = base.strip()
+    if not text or ALL_ZEROS.fullmatch(text) is not None:
+        return Allowlist(), "no base commit", None
+    base_sha = resolve_commit(repo, text)
+    if base_sha is None:
+        raise HygieneError("allowlist base revision is not a commit in this repository; fetch it before scanning")
+    shown = run_git(repo, "show", f"{base_sha}:{ALLOWLIST_NAME}", check=False)
+    if shown.returncode != 0:
+        exists = run_git(repo, "cat-file", "-e", f"{base_sha}:{ALLOWLIST_NAME}", check=False)
+        if exists.returncode != 0:
+            return Allowlist(), f"base {base_sha[:12]} has no {ALLOWLIST_NAME}", base_sha
+        raise HygieneError(f"allowlist at the base commit is unreadable: {shown.stderr.decode('utf-8', 'replace').strip()}")
+    try:
+        lines = shown.stdout.decode("utf-8").splitlines()
+    except UnicodeDecodeError:
+        raise HygieneError("allowlist at the base commit is unreadable: not UTF-8") from None
+    return parse_allowlist(lines), f"base {base_sha[:12]}", base_sha
+
+
+def changed_paths(repo: str, base: str, head: str) -> frozenset[str]:
+    """Paths the base..head range adds or changes, compared as two trees."""
+    base_sha, head_sha = resolve_commit(repo, base), resolve_commit(repo, head)
+    if base_sha is None or head_sha is None:
+        raise HygieneError("cannot compare the base and head revisions; fetch both before scanning")
+    output = run_git(repo, "diff", "--name-only", "-z", "--no-renames", "--diff-filter=ACMRT", base_sha, head_sha).stdout
+    return frozenset(os.fsdecode(item) for item in output.split(b"\0") if item)
+
+
+def added_entries(base: Allowlist, head: Allowlist) -> list[str]:
+    return sorted(head.paths - base.paths) + [f"{ACCOUNT_PREFIX} {name}" for name in sorted(head.accounts - base.accounts)]
 
 
 class BlobReader:
@@ -185,7 +348,7 @@ def commit_blobs(repo: str, commit: str, parents: list[str]) -> list[tuple[str, 
     return blobs
 
 
-def scan(repo: str, allowlist: set[str], commits: list[tuple[str, list[str]]]) -> tuple[list[tuple[str, str, str]], int, int]:
+def scan(repo: str, allowlist: Allowlist, commits: list[tuple[str, list[str]]]) -> tuple[list[tuple[str, str, str]], int, int]:
     """Scan the worktree, then each commit's introduced blobs; return findings and the files and blobs scanned."""
     findings: list[tuple[str, str, str]] = []
     seen: set[tuple[str, str, str]] = set()
@@ -198,7 +361,7 @@ def scan(repo: str, allowlist: set[str], commits: list[tuple[str, list[str]]]) -
     tracked = [os.fsdecode(item) for item in run_git(repo, "ls-files", "-z").stdout.split(b"\0") if item]
     scanned_files = 0
     for path in tracked:
-        if path in allowlist:
+        if path in allowlist.paths:
             continue
         if bytecode_path(path):
             record("bytecode", "worktree", path)
@@ -206,7 +369,7 @@ def scan(repo: str, allowlist: set[str], commits: list[tuple[str, list[str]]]) -
         if data is None:
             continue
         scanned_files += 1
-        for label in classify_content(data):
+        for label in classify_content(data, allowlist.accounts):
             record(label, "worktree", path)
 
     cache: dict[str, list[str]] = {}
@@ -214,12 +377,12 @@ def scan(repo: str, allowlist: set[str], commits: list[tuple[str, list[str]]]) -
     try:
         for commit, parents in commits:
             for path, blob in commit_blobs(repo, commit, parents):
-                if path in allowlist:
+                if path in allowlist.paths:
                     continue
                 if bytecode_path(path):
                     record("bytecode", commit[:12], path)
                 if blob not in cache:
-                    cache[blob] = classify_content(reader.read(blob))
+                    cache[blob] = classify_content(reader.read(blob), allowlist.accounts)
                 for label in cache[blob]:
                     record(label, commit[:12], path)
     finally:
@@ -253,7 +416,17 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
     )
     parser.add_argument("--head", default="HEAD", help="head revision of the range (default: HEAD)")
     parser.add_argument("--allowlist", help=f"reviewed exact-path allowlist (default: {ALLOWLIST_NAME} in the repository, if present)")
+    parser.add_argument(
+        "--allowlist-base",
+        metavar="REV",
+        help=(
+            f"for a pull request: apply the {ALLOWLIST_NAME} that commit REV has, so entries the range adds do not exempt "
+            "its own findings. A REV without the file means an empty allowlist. Needs --base and --head"
+        ),
+    )
     arguments = parser.parse_args(argv)
+    if arguments.allowlist_base is not None and (arguments.allowlist is not None or arguments.base is None or arguments.history):
+        parser.error("--allowlist-base needs --base and cannot be combined with --allowlist or --history")
     if arguments.history and arguments.base is not None:
         parser.error("--history and --base are mutually exclusive")
     return arguments
@@ -269,7 +442,30 @@ def main(argv: list[str] | None = None) -> int:
         description = "tracked tree at HEAD only; no commit range"
         if arguments.history or arguments.base is not None:
             commits, description = select_commits(arguments.repo, arguments.history, arguments.base, arguments.head)
-        findings, files, blobs = scan(arguments.repo, allowlist, commits)
+        warned: list[str] = []
+        self_exempt: set[tuple[str, str, str]] = set()
+        if arguments.allowlist_base is None:
+            findings, files, blobs = scan(arguments.repo, allowlist, commits)
+        else:
+            # Pull request: the base commit's reviewed allowlist decides, never the one the range edits.
+            reviewed, source, base_sha = load_base_allowlist(arguments.repo, arguments.allowlist_base)
+            description += f"; allowlist read from {source}"
+            findings, files, blobs = scan(arguments.repo, reviewed, commits)
+            added = added_entries(reviewed, allowlist)
+            for entry in added:
+                print(f"::warning title=Publication hygiene allowlist::{escape_data('this pull request adds allowlist entry ' + printable(entry) + '; it exempts only a file this pull request leaves unchanged, and a reviewer must confirm it')}")
+            if added:
+                # Without a base commit to compare with, every path counts as touched by this pull request.
+                touched = changed_paths(arguments.repo, base_sha, arguments.head) if base_sha else None
+                with_entries = set(scan(arguments.repo, allowlist, commits)[0])
+                for item in findings:
+                    if item in with_entries:
+                        continue
+                    if touched is None or item[1] != "worktree" or item[2] in touched:
+                        self_exempt.add(item)
+                    else:
+                        warned.append(f"{item[0]} in {item[1]}: {printable(item[2])}")
+                findings = [item for item in findings if item in with_entries or item in self_exempt]
     except HygieneError as error:
         print(error_line(f"publication hygiene could not run: {error}"), file=sys.stderr)
         return 2
@@ -278,18 +474,23 @@ def main(argv: list[str] | None = None) -> int:
         counts: dict[str, int] = {}
         for label, where, path in findings:
             counts[label] = counts.get(label, 0) + 1
-            print(error_line(f"{label} in {where}: {printable(path)}"), file=sys.stderr)
+            note = " (exempted only by an allowlist entry this pull request adds)" if (label, where, path) in self_exempt else ""
+            print(error_line(f"{label} in {where}: {printable(path)}{note}"), file=sys.stderr)
         summary = ", ".join(f"{label}: {count}" for label, count in sorted(counts.items()))
         print(error_line(f"publication hygiene failed with {len(findings)} finding(s) ({summary})"), file=sys.stderr)
         print(
-            "Matched text is never printed. Remove the file and rewrite unpublished history, or add a reviewed exact path to the allowlist.",
+            "Matched text is never printed. Remove the file and rewrite unpublished history, add a reviewed exact path to the "
+            f"allowlist, or, for a service account that is not a person, declare `{ACCOUNT_PREFIX} <name>` there.",
             file=sys.stderr,
         )
         return 1
 
+    for line in warned:
+        print(f"::warning title=Publication hygiene allowlist::{escape_data(line + ' exists before this pull request and is exempted by an entry it adds; a reviewer must confirm it')}")
     print(
         f"Publication hygiene clean: {files} tracked file(s) in the worktree and {len(commits)} commit(s) "
-        f"({blobs} distinct blob(s)) scanned; scope: {description}; allowlist entries: {len(allowlist)}."
+        f"({blobs} distinct blob(s)) scanned; scope: {description}; allowlist entries: {len(allowlist.paths)}; "
+        f"declared accounts: {len(allowlist.accounts)}."
     )
     return 0
 

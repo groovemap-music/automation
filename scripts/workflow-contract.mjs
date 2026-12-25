@@ -116,6 +116,43 @@ function parseCallEntries(lines, section) {
   return entries;
 }
 
+// A step's `run:` value: the plain scalar without a trailing comment, or the dedented block body.
+// `null` means the step has no `run:` key.
+function parseStepRun(raw) {
+  const lines = raw.split("\n");
+  const start = lines.findIndex((line) => /^        run:/.test(line));
+  if (start < 0) return null;
+  const inline = lines[start].replace(/^        run:\s*/, "");
+  if (!/^[|>][-+]?\s*$/.test(inline)) return String(parseScalar(inline));
+  const body = [];
+  for (const line of lines.slice(start + 1)) {
+    if (line.trim() !== "" && !/^          /.test(line)) break;
+    body.push(line.slice(10));
+  }
+  while (body.length > 0 && body.at(-1).trim() === "") body.pop();
+  return body.join("\n");
+}
+
+// A `permissions:` key at `indent`: null when absent, the string for `read-all` / `write-all`, and
+// otherwise a scope-to-access map (`{}` for `permissions: {}`).
+export function parsePermissions(text, indent) {
+  const key = `${" ".repeat(indent)}permissions:`;
+  const lines = text.split("\n");
+  const start = lines.findIndex((line) => line.startsWith(key));
+  if (start < 0) return null;
+  const inline = lines[start].slice(key.length).replace(/\s+#.*$/, "").trim();
+  if (inline === "{}") return {};
+  if (inline !== "") return inline;
+  const scope = new RegExp(`^${" ".repeat(indent + 2)}([a-z-]+):\\s*([a-z]+)\\s*(?:#.*)?$`);
+  const scopes = {};
+  for (const line of lines.slice(start + 1)) {
+    const match = line.match(scope);
+    if (!match) break;
+    scopes[match[1]] = match[2];
+  }
+  return scopes;
+}
+
 function parseJobs(content) {
   const jobs = [];
   const jobsStart = content.search(/^jobs:\s*$/m);
@@ -148,13 +185,20 @@ function parseJobs(content) {
       }
       steps.push({
         name: stepMatch[1].trim(),
+        id: raw.match(/^        id:\s*(.+)$/m)?.[1]?.trim() ?? "",
         condition: raw.match(/^        if:\s*(.+)$/m)?.[1]?.trim() ?? "",
         uses: raw.match(/^        uses:\s*([^\s#]+)/m)?.[1] ?? "",
+        shell: raw.match(/^        shell:\s*(.+)$/m)?.[1]?.trim() ?? "",
+        run: parseStepRun(raw),
+        continueOnError: /^        continue-on-error:/m.test(raw),
         with: withInputs,
         raw,
       });
     }
-    jobs.push({ id: match[1], name, condition, needs, steps, raw: block });
+    const header = block.slice(0, stepMatches[0]?.index ?? block.length);
+    const continueOnError = /^    continue-on-error:/m.test(header);
+    const permissions = parsePermissions(header, 4);
+    jobs.push({ id: match[1], name, condition, needs, continueOnError, permissions, steps, raw: block });
   }
   return jobs;
 }
@@ -164,7 +208,9 @@ export function parseWorkflowDefinition(content) {
   const inputs = parseCallEntries(lines, "inputs");
   const secrets = parseCallEntries(lines, "secrets");
   const inputReferences = new Set([...content.matchAll(/\binputs\.([A-Za-z0-9_-]+)/g)].map((match) => match[1]));
-  return { content, inputs, secrets, inputReferences, jobs: parseJobs(content) };
+  const jobsStart = content.search(/^jobs:\s*$/m);
+  const permissions = parsePermissions(jobsStart < 0 ? content : content.slice(0, jobsStart), 0);
+  return { content, inputs, secrets, inputReferences, permissions, jobs: parseJobs(content) };
 }
 
 export function validateWorkflowSource(content) {
@@ -594,16 +640,21 @@ function jobSteps(definition, id) {
 }
 
 function releaseEvidence(definition, publishImage, multiPlatform) {
-  const steps = definition.jobs.flatMap((job) => job.steps);
-  const named = (name, pool = steps) => pool.find((step) => step.name === name);
-  const verify = named("Verify checksums, notices, SBOM, and artifact set")?.raw ?? "";
-  const retained = named("Retain repository-named release artifact")?.raw ?? "";
-  const artifactAttestation = named("Attest release artifacts");
+  const named = (name, pool) => pool.find((step) => step.name === name);
+  const buildSteps = jobSteps(definition, "build");
+  const publishSteps = jobSteps(definition, "publish");
+  const verifiedBy = (steps) => named("Verify checksums, notices, SBOM, and artifact set", steps)?.raw ?? "";
+  const handoff = named("Hand off unattested release files", buildSteps)?.raw ?? "";
+  const retained = named("Retain repository-named release artifact", publishSteps)?.raw ?? "";
+  const artifactAttestation = named("Attest release artifacts", publishSteps);
   const evidence = new Set();
 
-  if (verify.includes("sha256sum --check") && retained.includes("inputs.checksums-path")) evidence.add("checksums");
-  if (verify.includes("NOTICES_PATH") && retained.includes("inputs.notices-path")) evidence.add("legal-notices");
-  if (verify.includes("SBOM_PATH") && retained.includes("inputs.sbom-path")) evidence.add("sbom");
+  // The build job verifies what it hands off, and the publish job verifies it again before attesting.
+  const verified = (marker) => [buildSteps, publishSteps].every((steps) => verifiedBy(steps).includes(marker));
+  const carried = (input) => handoff.includes(input) && retained.includes(input);
+  if (verified("sha256sum --check") && carried("inputs.checksums-path")) evidence.add("checksums");
+  if (verified("NOTICES_PATH") && carried("inputs.notices-path")) evidence.add("legal-notices");
+  if (verified("SBOM_PATH") && carried("inputs.sbom-path")) evidence.add("sbom");
   if (artifactAttestation?.uses.startsWith("actions/attest-build-provenance@")) evidence.add("artifact-provenance");
   if (!publishImage) return evidence;
 
@@ -611,12 +662,16 @@ function releaseEvidence(definition, publishImage, multiPlatform) {
     step?.uses.startsWith("actions/attest-build-provenance@")
     && step.raw.includes(`subject-digest: \${{ ${digest} }}`)
     && step.raw.includes("push-to-registry: true");
+  const exportsAttestedLayout = (raw) =>
+    raw.includes("provenance: mode=max")
+    && raw.includes("sbom: true")
+    && raw.includes("outputs: type=oci,dest=${{ runner.temp }}/image-layout,tar=false")
+    && !/^\s+push:\s*true/m.test(raw);
 
   if (!multiPlatform) {
-    const release = jobSteps(definition, "release");
-    const imageBuild = named("Build and publish versioned image", release)?.raw ?? "";
-    if (imageBuild.includes("provenance: mode=max") && imageBuild.includes("sbom: true")) evidence.add("image-sbom-provenance");
-    if (attests(named("Attest published image", release), "steps.image.outputs.digest")) {
+    const imageBuild = named("Build versioned image as an OCI layout", buildSteps)?.raw ?? "";
+    if (exportsAttestedLayout(imageBuild)) evidence.add("image-sbom-provenance");
+    if (attests(named("Attest published image", jobSteps(definition, "publish-image")), "steps.image.outputs.digest")) {
       evidence.add("image-registry-attestation");
     }
     return evidence;
@@ -625,13 +680,8 @@ function releaseEvidence(definition, publishImage, multiPlatform) {
   const imageJob = definition.jobs.find((job) => job.id === "image");
   const platformSteps = imageJob?.steps ?? [];
   const indexSteps = jobSteps(definition, "image-index");
-  const platformBuild = named("Build and push platform image by digest", platformSteps)?.raw ?? "";
-  if (
-    platformBuild.includes("provenance: mode=max")
-    && platformBuild.includes("sbom: true")
-    && platformBuild.includes("platforms: ${{ matrix.platform }}")
-    && platformBuild.includes("push-by-digest=true")
-  ) {
+  const platformBuild = named("Build platform image as an OCI layout", platformSteps)?.raw ?? "";
+  if (exportsAttestedLayout(platformBuild) && platformBuild.includes("platforms: ${{ matrix.platform }}")) {
     evidence.add("image-sbom-provenance");
   }
   const runnerGuard = named("Verify native image runner", platformSteps)?.raw ?? "";
@@ -642,15 +692,19 @@ function releaseEvidence(definition, publishImage, multiPlatform) {
   ) {
     evidence.add("native-platform-builds");
   }
-  if (attests(named("Attest platform image", platformSteps), "steps.platform-digest.outputs.digest")) {
+  if (
+    attests(named("Attest linux/amd64 image manifest", indexSteps), "steps.index.outputs.linux-amd64-digest")
+    && attests(named("Attest linux/arm64 image manifest", indexSteps), "steps.index.outputs.linux-arm64-digest")
+  ) {
     evidence.add("platform-registry-attestation");
   }
   const index = named("Create and verify multi-platform image index", indexSteps)?.raw ?? "";
   if (
     index.includes('"imagetools", "create"')
     && index.includes('"--dry-run"')
-    && index.includes('verify(json.loads(planned), platforms, "planned")')
-    && index.includes('verify(json.loads(published), platforms, "published")')
+    && index.includes('planned_images = verify(json.loads(planned), platforms, "planned")')
+    && index.includes('published_images = verify(json.loads(published), platforms, "published")')
+    && index.includes("if published_images != planned_images:")
   ) {
     evidence.add("multi-platform-index");
   }
@@ -708,10 +762,10 @@ export function renderReleaseContract(content, scenario) {
   const definition = parseWorkflowDefinition(content);
   const call = validateWorkflowCall(definition, scenario.inputs);
   const issues = [...call.issues];
-  const steps = definition.jobs.flatMap((job) => job.steps);
-  const identityStep = steps.find((step) => step.name === "Enforce version-tag trigger and repository identity")?.raw ?? "";
-  const retainedStep = steps.find((step) => step.name === "Retain repository-named release artifact")?.raw ?? "";
-  const metadataStep = steps.find((step) => step.name === "Generate version-only image metadata")?.raw ?? "";
+  const identityStep = jobSteps(definition, "identity")
+    .find((step) => step.name === "Enforce version-tag trigger and repository identity")?.raw ?? "";
+  const retainedStep = jobSteps(definition, "publish")
+    .find((step) => step.name === "Retain repository-named release artifact")?.raw ?? "";
   const repositoryName = call.inputs["repository-name"];
   const tag = scenario.ref?.replace(/^refs\/tags\//, "") ?? "";
   const imageVariant = call.inputs["image-variant"] ?? "";
@@ -737,11 +791,8 @@ export function renderReleaseContract(content, scenario) {
   ) {
     issues.push("release workflow is missing validated artifact variant naming");
   }
-  if (!retainedStep.includes("name: ${{ steps.identity.outputs.artifact-name }}")) {
+  if (!retainedStep.includes("name: ${{ needs.identity.outputs.artifact-name }}")) {
     issues.push("release workflow is missing the validated artifact identity");
-  }
-  if (!metadataStep.includes("${{ steps.identity.outputs.image-name }}")) {
-    issues.push("release workflow is missing the validated image identity");
   }
   if (
     !identityStep.includes("linux/amd64,linux/arm64) platform_list='[\"linux/amd64\",\"linux/arm64\"]' ;;")
@@ -749,20 +800,20 @@ export function renderReleaseContract(content, scenario) {
   ) {
     issues.push("release workflow is missing its image platform guard");
   }
-  const releaseJob = definition.jobs.find((job) => job.id === "release");
+  const identityJob = definition.jobs.find((job) => job.id === "identity");
   for (const output of ["artifact-name", "image-name", "platform-list"]) {
-    if (!releaseJob?.raw.includes(`      ${output}: \${{ steps.identity.outputs.${output} }}\n`)) {
+    if (!identityJob?.raw.includes(`      ${output}: \${{ steps.identity.outputs.${output} }}\n`)) {
       issues.push(`release workflow is missing the validated ${output} job output`);
     }
   }
-  for (const id of ["image", "image-index"]) {
+  for (const id of ["build", "publish-image", "image", "image-index"]) {
     const jobMetadata = jobSteps(definition, id).find((step) => step.name === "Generate version-only image metadata");
-    if (!jobMetadata?.raw.includes("/${{ needs.release.outputs.image-name }}")) {
+    if (!jobMetadata?.raw.includes("/${{ needs.identity.outputs.image-name }}")) {
       issues.push(`release workflow is missing the validated image identity in the ${id} job`);
     }
   }
 
-  if (scenario.eventName !== "push" || !/^refs\/tags\/v[0-9]/.test(scenario.ref ?? "")) {
+  if (scenario.eventName !== "push" || !/^refs\/tags\/v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$/.test(scenario.ref ?? "")) {
     issues.push("release publication requires a pushed version tag");
   }
   if (repositoryName !== scenario.actualRepositoryName) issues.push("repository name drift detected");
@@ -780,7 +831,7 @@ export function renderReleaseContract(content, scenario) {
     runner: call.inputs["runner"],
   });
   issues.push(...buildkit.issues);
-  for (const id of ["release", "image"]) {
+  for (const id of ["build", "image"]) {
     issues.push(...buildkitCacheIssues(definition.jobs.find((job) => job.id === id), buildkit.mounts));
   }
   if (buildkit.mounts.length > 0 && call.inputs["publish-image"] !== true) {
@@ -816,16 +867,21 @@ export function renderReleaseContract(content, scenario) {
     }));
   const renderedSteps = jobs.flatMap((job) => job.steps);
   const rendersJob = (id) => jobs.some((job) => job.id === id);
-  const releaseSteps = jobs.find((job) => job.id === "release")?.steps ?? [];
+  const buildSteps = jobs.find((job) => job.id === "build")?.steps ?? [];
   if (publishImage && platforms.multiPlatform) {
-    if (releaseSteps.includes("Build and publish versioned image") || releaseSteps.includes("Attest published image")) {
+    if (buildSteps.includes("Build versioned image as an OCI layout") || rendersJob("publish-image")) {
       issues.push("a multi-platform release must not also publish the single-platform image");
     }
     if (!rendersJob("image") || !rendersJob("image-index")) {
       issues.push("a multi-platform release must render the native image and index jobs");
     }
-  } else if (rendersJob("image") || rendersJob("image-index")) {
-    issues.push("a single-platform release must not render the multi-platform image jobs");
+  } else {
+    if (rendersJob("image") || rendersJob("image-index")) {
+      issues.push("a single-platform release must not render the multi-platform image jobs");
+    }
+    if (publishImage && (!rendersJob("publish-image") || !buildSteps.includes("Build versioned image as an OCI layout"))) {
+      issues.push("a single-platform image release must build in the build job and publish in the publish-image job");
+    }
   }
 
   return {

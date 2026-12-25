@@ -6,7 +6,7 @@ The authoritative local command is:
 just check
 ```
 
-It performs three deterministic groups of checks:
+It performs five deterministic groups of checks:
 
 1. Node and Python syntax checks for the validators and tests.
 2. Standard-library behavior tests for links, exposure rules, action pins, organization Actions
@@ -16,9 +16,67 @@ It performs three deterministic groups of checks:
    evidence, and the opt-in multi-platform image path, whose inline digest resolver and index
    publisher run against a stub `docker`.
 3. Repository validation covering required files, Markdown/local links, MIT and notice metadata,
-   Mermaid diagrams, CI permissions, Dependabot ecosystems/labels, immutable action references,
-   organization Actions allowlist membership, reusable interface contracts, tag-only publication,
-   and private-material patterns.
+   Mermaid diagrams, CI permissions, the repository CI gate, Dependabot ecosystems/labels,
+   Dependabot `github-actions` coverage of `/` and every composite action directory, one revision
+   per action repository across all workflows and composite actions, immutable action references, organization Actions allowlist membership, reusable interface
+   contracts, tag-only publication, and private-material patterns. The interface guide is checked
+   against the workflows too: its input and secret tables must list exactly the declared inputs
+   and secrets with their types, required flags and defaults; its minimal Python, Rust and Node
+   callers must open the guide, pin `@<sha> # vX.Y.Z` to a released version, supply only the
+   required inputs and render a valid CI contract; every other complete caller must be accepted by
+   the workflow it calls; every automation `uses:` line in the documentation carries the pin
+   comment; and every `docs/*.md` page is listed in `docs/README.md`.
+4. `just lint`: `actionlint` with `shellcheck`, then `zizmor --offline`, over every workflow,
+   composite action, and the Dependabot configuration. All three are pinned in `.mise.toml`; the
+   recipe fails when one is missing, because actionlint otherwise skips its shell checks silently.
+
+## Gates that cannot be switched off
+
+On 2026-12-14 a ship-readiness review made 18 one-line edits to the reusable workflows, and 14 of
+them passed this gate: `continue-on-error` on a gate step or on the `validate` job, `|| true` after
+a caller command, the hygiene script or the checksum check, `if: false` on the secret scan or the
+release attestation, `fail_ci_if_error: false` on Codecov, a deleted `Validate tagged source` step,
+a package step that ran `'true'`, `if: always()` removed from `Required result`, the release tag
+guard's `||` changed to `&&`, and the `exit 1` removed after the blank-input and missing-credential
+errors. The validator checked for marker text, and every edit kept the markers.
+
+Validation now reads the parsed steps instead. Every caller-configured gate must run exactly
+`${{ inputs.<name> }}` under `shell: bash`, with no condition; the guard and evidence steps must run
+without a condition; and every job keeps its exact condition and dependencies. `continue-on-error`,
+`|| true`, `|| :`, `|| exit 0`, and `set +e` are rejected file-wide, apart from the best-effort
+`Remove private Git credentials` cleanup (a guarded `if`, with no `|| true`), whose step name, condition, and command are pinned. Both
+Codecov uploads must keep `fail_ci_if_error: true`, or the one exact expression that turns it off for fork pull requests only. Behavior tests run the interface,
+private-library, release-identity, and checksum programs from the workflows, under GitHub's own
+`bash --noprofile --norc -eo pipefail`, with bad input and require a non-zero exit. A replay test
+applies each of the 14 edits to the live workflow and requires the validator to report it, or the
+guard it disables to let the bad input through, so the runtime tests fail on it.
+
+The zizmor findings this repository accepts by design are suppressed by a comment line directly
+above the line they cover, and validation rejects any other suppression. They are
+`template-injection` on the `run: ${{ inputs.*-command }}` lines, because the interface runs the
+caller's own commands, and `cache-poisoning` on the opt-in BuildKit cache-mount restore in the
+tag-only release. The remaining findings were fixed: checkouts do not persist credentials, the
+private-library App token is limited to `contents: read`, the release installs its tools without
+a cache, and Dependabot waits seven days before it proposes a new action release.
+
+Validation also enforces the release's job privileges. Every release job declares its own
+permissions under a top-level `permissions: {}`. A job in either reusable workflow that runs a
+caller command must hold no write scope, and a job that holds one must not check out source, install
+caller tools, restore a cache, build an image, or read an output from a job that ran caller code.
+The release's build and publish jobs must verify the handed-off files with the same checksum
+program, and every image layout check must run the same program. Every `actions/checkout` step in
+every workflow must set `persist-credentials: false`. Behavior tests run the release-path,
+handoff-marker, layout-check, image-publisher, and index programs with bad input, and a test
+rebuilds the release as it stood before the split (one inherited grant of `attestations`,
+`id-token`, and `packages` write) and requires validation to reject it.
+
+This repository's own `ci.yml` installs the `.mise.toml` toolchain with the pinned
+`jdx/mise-action`, then runs `just check` and `just hygiene --history`. Validation rejects a
+`ci.yml` that skips the toolchain, installs it after `just check`, makes the check conditional or
+skippable, or runs anything other than a Justfile recipe, and it rejects a Justfile whose `test`
+recipe leaves out any `scripts/*.test.*` file. CI therefore runs exactly the gate contributors run;
+before 2026-12-14 it ran a hand-copied subset that skipped both shared-validator tests. A behavior
+test proves that each shared validator, made a no-op, fails its own test and so fails `just check`.
 
 Synthetic fixtures live in `fixtures/contracts`. Validation parses the real reusable workflow
 declarations, applies fixture inputs and defaults, renders active jobs and steps, and derives
@@ -53,7 +111,8 @@ failing project, or drops an explicit timeout.
 The database-fixture action has separate positive and negative examples under
 `fixtures/database-fixtures`. Its behavior test proves that autospecced and explicitly specced
 database doubles pass, an unrelated HTTP double is ignored, a line-scoped exemption requires a
-reason, and permissive Neo4j/PostgreSQL fixtures fail with repository-local paths. The checker
+reason, and permissive Neo4j/PostgreSQL fixtures fail with repository-local paths. Probe cases cover module-level aliases, same-file helpers, `db`-named fixtures,
+and unspecced versus autospecced `patch(...)` of a driver; the guard is a heuristic. The checker
 parses Python source only; it does not import database drivers or open a connection.
 
 The release-note-preserving bump has its own behavior test,
@@ -73,15 +132,24 @@ the interface guide run the same pinned script with the same results. A syntheti
 stands in for this one, so the fetches need no network. `just hygiene --history` runs the check on this repository, and `ci.yml`
 does the same.
 
-The command reads only the checkout and creates no tracked files. It does not require a package
-install, network connection, GitHub token, organization secret, container runtime, or live service.
+The shared-script consumption path has its own behavior test, `scripts/shared-scripts.test.py`. It
+runs the `automation-script` recipe documented in the interface guide against a local stand-in for
+this repository and proves that the hygiene script, the fixture checker and the bump wrapper are
+fetched at the pinned commit, run offline afterwards, refuse a cache whose SHA-256 no longer matches,
+never run an older pin, and leave nothing behind after a failed fetch. It also fails when any
+document recommends vendoring a shared script instead of calling the practice deprecated.
+
+The command reads only the checkout and creates no tracked files. Apart from the `.mise.toml`
+tools that `just setup` installs, it does not require a package install, network connection, GitHub token, organization secret, container runtime, or live service.
 It validates Dependabot against the declared OpenTofu label taxonomy; confirming and applying the
 corresponding live labels is a separate infrastructure gate.
 
 ## Extending validation
 
 When a new dependency manifest or action ecosystem is introduced, add its Dependabot entry and a
-regression fixture in the same change. When a new action is adopted, widen the organization
+regression fixture in the same change. A new composite action under `.github/actions/` is covered by
+the `/.github/actions/*` Dependabot directory; one placed anywhere else needs its own entry under
+`directories`, or the check fails. When a new action is adopted, widen the organization
 selected-actions policy first, then record the same pattern in `policy/actions-allowlist.json` in
 the adopting change; the allowlist check reads only that snapshot and never calls GitHub. When a
 reusable interface is introduced, add its required files, documentation links, and behavior checks

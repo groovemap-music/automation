@@ -6,10 +6,19 @@ repository-neutral, explicit, and testable.
 ## Before opening a change
 
 1. Discuss substantial interface or permission changes before implementation.
-2. Install the pinned tool versions with `mise install`.
+2. Work in a full clone (`git fetch --unshallow` if it is shallow) and install the pinned tool versions, including Python 3.14.7, with `mise install`.
 3. Add or update contract tests for observable workflow or action behavior.
 4. Run `just check` from a clean checkout.
 5. Explain compatibility, permission, and caller migration effects in the change description.
+6. Add a note under `## Unreleased` / `### Release notes` in [CHANGELOG.md](CHANGELOG.md) for a change
+   callers notice. When a caller that changes nothing else would now fail, end the note's title with
+   `(breaking)`, give it a paragraph starting **Caller action required.**, and mark the commit
+   breaking with `!` before its colon or a `BREAKING CHANGE:` footer.
+
+Pull requests from a fork run with no secrets. The gate that needs the private library fails with a
+message for the maintainer, and Codecov receives a tokenless upload under `owner:branch`; see [Fork
+pull requests](docs/interfaces.md#fork-pull-requests) for exactly what runs, what is skipped and what
+fails.
 
 Every external `uses:` reference must use a full 40-character commit revision. Reusable inputs,
 outputs, permissions, required secrets, and failure behavior must be documented alongside their

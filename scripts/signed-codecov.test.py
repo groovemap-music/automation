@@ -19,6 +19,15 @@ m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
 
 
+NEEDS_HISTORY = "needs full history: run git fetch --unshallow"
+
+
+def history_problem(repo):
+    """Return the one-line failure for a shallow clone of repo, or None when history is complete."""
+    shallow = subprocess.run(["git", "rev-parse", "--is-shallow-repository"], cwd=repo, capture_output=True, text=True)
+    return NEEDS_HISTORY if shallow.returncode == 0 and shallow.stdout.strip() == "true" else None
+
+
 class PreparationTests(unittest.TestCase):
     def test_exact_certificate_claims_and_all_wrong_bindings(self):
         m.check_claims(dict(m.CLAIMS))
@@ -186,14 +195,54 @@ class PreparationTests(unittest.TestCase):
             self.assertEqual(values["branch"], "feature/test")
             self.assertEqual(values["pr"], "12")
             self.assertEqual(values["build-url"], "https://github.com/example/public/actions/runs/123")
+            # Non-pull_request events keep the checked-out HEAD.
+            self.assertEqual(meta.metadata({**env, "GITHUB_EVENT_NAME": "push", "CODECOV_EVENT_HEAD_SHA": "b" * 40}, Path("/checkout"))["sha"], "a" * 40)
+        pr_env = {**env, "GITHUB_EVENT_NAME": "pull_request", "CODECOV_EVENT_HEAD_SHA": "b" * 40}
+        def checkout(parents):
+            return lambda args, **kwargs: ("a" * 40 + "\n") if args[-1] == "HEAD" else parents
+        with patch.object(meta.subprocess, "run"):
+            with patch.object(meta.subprocess, "check_output", side_effect=checkout("b" * 40 + "\n" + "c" * 40 + "\n")):
+                self.assertEqual(meta.metadata(pr_env, Path("/checkout"))["sha"], "b" * 40)
+            with patch.object(meta.subprocess, "check_output", side_effect=checkout("c" * 40 + "\n" + "d" * 40 + "\n")):
+                with self.assertRaisesRegex(ValueError, "::error::.*not a parent"):
+                    meta.metadata(pr_env, Path("/checkout"))
+            with patch.object(meta.subprocess, "check_output", side_effect=checkout("b" * 40 + "\n")):
+                for bad in ("", "not-a-sha", "B" * 40):
+                    with self.assertRaisesRegex(ValueError, "::error::"):
+                        meta.metadata({**pr_env, "CODECOV_EVENT_HEAD_SHA": bad}, Path("/checkout"))
+        with patch.object(meta.subprocess, "check_output", return_value="a" * 40 + "\n"), patch.object(meta.subprocess, "run"):
             for key, bad in [("GITHUB_HEAD_REF", "bad\nbranch"), ("GITHUB_REPOSITORY", "bad\nslug"), ("GITHUB_RUN_ID", "invalid"), ("CODECOV_EVENT_PR", "foreign"), ("GITHUB_SERVER_URL", "http://github.com")]:
                 with self.subTest(key=key), self.assertRaises(ValueError):
                     meta.metadata({**env, key: bad}, Path("/checkout"))
+
+    def test_fork_pull_request_branch_is_owner_qualified(self):
+        spec = importlib.util.spec_from_file_location("metadata", MODULE.with_name("metadata.py"))
+        meta = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(meta)
+        pr = {"GITHUB_EVENT_NAME": "pull_request", "GITHUB_HEAD_REF": "feature/test", "GITHUB_REF_NAME": "123/merge", "GITHUB_REPOSITORY": "example/public", "GITHUB_RUN_ID": "123", "GITHUB_SERVER_URL": "https://github.com", "CODECOV_EVENT_PR": "12", "CODECOV_EVENT_HEAD_SHA": "b" * 40}
+        def checkout(args, **kwargs):
+            return ("a" * 40 + "\n") if args[-1] == "HEAD" else "b" * 40 + "\n" + "c" * 40 + "\n"
+        with patch.object(meta.subprocess, "check_output", side_effect=checkout), patch.object(meta.subprocess, "run"):
+            def branch(**extra):
+                return meta.metadata({**pr, **extra}, Path("/checkout"))["branch"]
+            self.assertEqual(branch(CODECOV_EVENT_HEAD_REPO="contributor/public"), "contributor:feature/test")
+            # Same-repository, absent and deleted-fork head repositories keep the bare branch name.
+            self.assertEqual(branch(CODECOV_EVENT_HEAD_REPO="example/public"), "feature/test")
+            self.assertEqual(branch(CODECOV_EVENT_HEAD_REPO=""), "feature/test")
+            self.assertEqual(branch(), "feature/test")
+            # Only a pull_request event can be a fork pull request.
+            self.assertEqual(branch(GITHUB_EVENT_NAME="push", GITHUB_HEAD_REF="", GITHUB_REF_NAME="main", CODECOV_EVENT_HEAD_REPO="contributor/public"), "main")
+            for bad in ("contributor", "bad\nowner/repo", "owner/repo/extra", "own er/repo"):
+                with self.subTest(head_repo=bad), self.assertRaises(ValueError):
+                    branch(CODECOV_EVENT_HEAD_REPO=bad)
 
 
 class WorkflowBootstrapTests(unittest.TestCase):
     def test_both_sites_bind_immutable_assets_and_mandatory_metadata(self):
         repo = Path(__file__).resolve().parent.parent
+        problem = history_problem(repo)
+        if problem:
+            self.fail(problem)
         workflow = (repo / ".github/workflows/reusable-ci.yml").read_text()
         sites = workflow.split("      - name: Prepare publisher-verified Codecov CLI\n")[1:]
         self.assertEqual(len(sites), 2)
@@ -207,13 +256,37 @@ class WorkflowBootstrapTests(unittest.TestCase):
                 self.assertEqual(hashlib.sha256(blob).hexdigest(), digest)
                 self.assertEqual((repo / "scripts/signed-codecov" / name).read_bytes(), blob)
             self.assertLess(prep.index("sha256sum --check"), prep.index('prepare.py" prepare'))
+            cleanup = upload.split("      - name: Remove isolated Codecov preparation\n", 1)[1].split("\n      - name:", 1)[0]
+            self.assertIn("if: always() && steps.signed-codecov.outputs.cleanup-root != ''", cleanup)
+            self.assertLess(prep.index("/usr/bin/python3.12 ]"), prep.index("mktemp -d"))
             upload = upload.split("      - name: Remove isolated", 1)[0]
-            for required in ("steps.signed-codecov.outcome == 'success'", "binary: ${{ steps.signed-codecov.outputs.binary }}", "disable_search: true", "fail_ci_if_error: true", "override_commit:", "override_branch:", "slug:", "git_service:", "override_build:", "override_build_url:", "override_pr:"):
+            for required in ("steps.signed-codecov.outcome == 'success'", "binary: ${{ steps.signed-codecov.outputs.binary }}", "disable_search: true", "fail_ci_if_error: ${{ ", "fork-pull-request != 'true' }}", "override_commit:", "override_branch:", "slug:", "git_service:", "override_build:", "override_build_url:", "override_pr:"):
                 self.assertIn(required, upload)
             self.assertNotIn("skip_validation:", upload)
             self.assertNotIn("use_pypi:", upload)
         self.assertIn("needs.validate.outputs.codecov-sha", sites[1])
         self.assertIn("git", (repo / "scripts/signed-codecov/metadata.py").read_text())
+        self.assertEqual(workflow.count("CODECOV_EVENT_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name || '' }}"), 1)
+        self.assertNotIn("pull_request_target", workflow)
+
+    def test_shallow_clone_is_reported_as_needing_full_history(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            original = Path(tmp) / "original"
+            original.mkdir()
+
+            def git(*args, cwd=original):
+                return subprocess.run(["git", "-c", "user.name=Synthetic", "-c", "user.email=synthetic@example.invalid", "-c", "commit.gpgsign=false", *args], cwd=cwd, capture_output=True, text=True, check=True)
+            git("init", "--quiet")
+            for n in ("one", "two"):
+                (original / n).write_text(n)
+                git("add", n)
+                git("commit", "--quiet", "-m", n)
+            shallow = Path(tmp) / "shallow"
+            complete = Path(tmp) / "complete"
+            git("clone", "--quiet", "--depth", "1", original.as_uri(), str(shallow), cwd=Path(tmp))
+            git("clone", "--quiet", original.as_uri(), str(complete), cwd=Path(tmp))
+            self.assertEqual(history_problem(shallow), NEEDS_HISTORY)
+            self.assertIsNone(history_problem(complete))
 
     def test_hosted_checkout_supplies_required_ancestor_history(self):
         repo = Path(__file__).resolve().parent.parent
@@ -250,6 +323,17 @@ class WorkflowBootstrapTests(unittest.TestCase):
         run = block.split("        run: |\n", 1)[1]
         script = "\n".join(line[10:] for line in run.splitlines())
         subprocess.run(["bash", "-n"], input=script, text=True, check=True)
+        guard = re.search(r"if \[ ! -x /usr/bin/python3\.12 \]; then\n.*?\n\s*fi\n", script, re.S)
+        self.assertIsNotNone(guard)
+        with tempfile.TemporaryDirectory() as tmp:
+            # The host may lack /usr/bin/python3.12, so a missing interpreter is checked on its own below.
+            absent = Path(tmp) / "absent"
+            absent.mkdir()
+            refused = subprocess.run(["bash", "-c", guard.group(0).replace("/usr/bin/python3.12", str(absent / "python3.12"))], env={**os.environ, "RUNNER_NAME": "synthetic"}, capture_output=True, text=True)
+            self.assertEqual(refused.returncode, 1)
+            self.assertIn("::error::Codecov upload needs", refused.stdout)
+            self.assertIn("'synthetic'", refused.stdout)
+        script = script.replace(guard.group(0), "")
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             fakebin = base / "bin"

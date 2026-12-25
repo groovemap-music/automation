@@ -5,6 +5,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -12,22 +13,35 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 import {
+  actionPinDriftIssues,
   allowlistSnapshotIssues,
+  checkoutCredentialIssues,
+  dependabotActionCoverageIssues,
+  dependabotActionsDirectories,
   detectEcosystems,
   extractLinks,
+  failureSwallowingIssues,
   findExposureIssues,
+  gateStructureIssues,
+  justfileTestCoverageIssues,
   matchesActionPattern,
+  privilegeIssues,
+  githubReleaseIssues,
   readActionsAllowlist,
+  releaseHandoffIssues,
+  selfCiIssues,
   validate,
   validateActionAllowlist,
   validateActionAllowlistLine,
   validateActionPin,
   validateActionReference,
   workflowContractIssues,
+  workflowLintIssues,
 } from "./validate.mjs";
 import {
   parseWorkflowDefinition,
@@ -45,6 +59,14 @@ import {
   validateWorkflowSource,
   validateJustfileProvider,
 } from "./workflow-contract.mjs";
+import {
+  docsIndexIssues,
+  documentedCallerIssues,
+  documentedPinIssues,
+  interfaceTableIssues,
+  minimalCallerIssues,
+  parseCallerInputs,
+} from "./interface-docs.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const REUSABLE_CI = readFileSync(resolve(ROOT, ".github/workflows/reusable-ci.yml"), "utf8");
@@ -52,6 +74,9 @@ const REUSABLE_RELEASE = readFileSync(resolve(ROOT, ".github/workflows/reusable-
 const DEPENDABOT = readFileSync(resolve(ROOT, ".github/dependabot.yml"), "utf8");
 const FIXTURE_ROOT = resolve(ROOT, "fixtures/contracts");
 const fixture = (name) => JSON.parse(readFileSync(resolve(FIXTURE_ROOT, name), "utf8"));
+
+// GitHub runs a `shell: bash` step as `bash --noprofile --norc -eo pipefail {0}`; runtime cases match it.
+const GITHUB_BASH = ["--noprofile", "--norc", "-eo", "pipefail", "-c"];
 
 const justfileFixture = (name) => readFileSync(resolve(ROOT, "fixtures/justfiles", name), "utf8");
 
@@ -182,6 +207,18 @@ function runWorkflowPythonStep(stepName, environment) {
   });
 }
 
+// Replace `from` inside one job of a workflow, so a mutation lands where the case says it does.
+function replaceInJob(workflow, jobId, from, to) {
+  const start = workflow.search(new RegExp(`^  ${jobId}:\\s*$`, "m"));
+  assert.ok(start >= 0, `job ${jobId} must exist`);
+  const rest = workflow.slice(start + 1);
+  const next = rest.search(/^  [A-Za-z0-9_-]+:\s*$/m);
+  const end = next < 0 ? workflow.length : start + 1 + next;
+  const block = workflow.slice(start, end);
+  assert.ok(block.includes(from), `${jobId} must contain ${from}`);
+  return workflow.slice(0, start) + block.replace(from, to) + workflow.slice(end);
+}
+
 function runReleaseIdentityRuntime({ artifactVariant = "", platforms = "linux/amd64", publishImage = "true" } = {}) {
   const jobs = parseWorkflowDefinition(REUSABLE_RELEASE).jobs;
   const step = jobs
@@ -194,7 +231,7 @@ function runReleaseIdentityRuntime({ artifactVariant = "", platforms = "linux/am
   const directory = mkdtempSync(resolve(tmpdir(), "groovemap-release-identity-"));
   const output = resolve(directory, "github-output");
   try {
-    const result = spawnSync("bash", ["-euo", "pipefail", "-c", script], {
+    const result = spawnSync("bash", [...GITHUB_BASH, script], {
       encoding: "utf8",
       env: {
         ...process.env,
@@ -221,9 +258,7 @@ function runReleaseIdentityRuntime({ artifactVariant = "", platforms = "linux/am
 }
 
 function runBuildkitCacheRuntime(mapping, { imageName = "fixture-container-worker", runner = "ubuntu-24.04" } = {}) {
-  const match = REUSABLE_RELEASE.match(/          python3 - <<'PY'\n([\s\S]*?)\n          PY/);
-  assert.ok(match, "BuildKit cache-mount resolver must be present");
-  const script = match[1].split("\n").map((line) => line.slice(10)).join("\n");
+  const script = inlinePythonForStep("Resolve BuildKit cache mounts", REUSABLE_RELEASE);
   const directory = mkdtempSync(resolve(tmpdir(), "groovemap-buildkit-cache-"));
   const output = resolve(directory, "github-output");
   try {
@@ -794,7 +829,7 @@ function runStepBash(jobId, stepName, environment) {
   const directory = mkdtempSync(resolve(tmpdir(), "groovemap-step-bash-"));
   const output = resolve(directory, "github-output");
   try {
-    const result = spawnSync("bash", ["-e", "-c", stepBash(jobId, stepName)], {
+    const result = spawnSync("bash", [...GITHUB_BASH, stepBash(jobId, stepName)], {
       cwd: directory,
       encoding: "utf8",
       env: { ...process.env, GITHUB_OUTPUT: output, ...environment },
@@ -867,6 +902,7 @@ test("e2e-matrix runs each browser project in its own job and keeps every other 
     ...E2E_STEPS,
     "Stage workspace-relative coverage evidence",
     "Retain browser project evidence",
+    "Require declared coverage reports",
   ]);
   assert.equal(matrix.jobs.find((job) => job.id === "browser-e2e").needs, "");
   assert.deepEqual(steps(matrix, "browser-codecov").slice(0, 2), [
@@ -889,7 +925,7 @@ test("e2e-matrix runs each browser project in its own job and keeps every other 
   assert.match(retain.raw, /name: \$\{\{ github\.event\.repository\.name \}\}-e2e-\$\{\{ matrix\.browser\.project \}\}-\$\{\{ github\.run_id \}\}/);
   assert.match(download.raw, /name: \$\{\{ github\.event\.repository\.name \}\}-e2e-\$\{\{ matrix\.upload\.project \}\}-\$\{\{ github\.run_id \}\}/);
   const job = parseWorkflowDefinition(REUSABLE_CI).jobs.find((candidate) => candidate.id === "browser-e2e");
-  assert.match(job.raw, /^    timeout-minutes: 45$/m);
+  assert.match(job.raw, /^    timeout-minutes: \$\{\{ inputs\.timeout-minutes /m);
   assert.match(job.raw, /^      fail-fast: false$/m);
   assert.match(job.raw, /^    env:\n      E2E_PROJECT: \$\{\{ matrix\.browser\.project \}\}$/m);
 });
@@ -922,6 +958,7 @@ test("e2e-matrix fails closed without a browser mapping in the model and the int
     E2E_POST_COMMAND: "just e2e-post",
     E2E_MATRIX: "true",
     REQUIRES_PRIVATE_LIBRARY: "false",
+    EVENT_NAME: "pull_request",
   };
   const interfaceStep = "Validate interface and fail closed";
   assert.equal(runStepBash("validate", interfaceStep, environment).status, 0);
@@ -1070,7 +1107,14 @@ test("rejects an e2e-matrix wiring that drops a project, its evidence, or its ti
       inMatrix("if: always() && steps.project-evidence.outcome == 'success'", "if: success()"),
       "Stage workspace-relative coverage evidence must run with exactly",
     ],
-    [inMatrix("    timeout-minutes: 45\n", ""), "job browser-e2e must declare an explicit timeout-minutes"],
+    [
+      inMatrix(/    timeout-minutes: .*\n/, ""),
+      "job browser-e2e must take its timeout from the timeout-minutes input",
+    ],
+    [
+      inMatrix(/    timeout-minutes: .*\n/, "    timeout-minutes: 45\n"),
+      "job browser-e2e must take its timeout from the timeout-minutes input",
+    ],
     [inMatrix("    runs-on: ${{ inputs.runner }}\n", "    needs: validate\n    runs-on: ${{ inputs.runner }}\n"), "must not wait"],
     [inMatrix("      fail-fast: false\n", ""), "fail-fast: false"],
     [inMatrix("raise SystemExit(\"none of the declared", "raise SystemExit(\"no declared"), "same program as validate"],
@@ -1082,6 +1126,90 @@ test("rejects an e2e-matrix wiring that drops a project, its evidence, or its ti
     ],
   ];
   for (const [source, expected] of cases) {
+    assert.notEqual(source, REUSABLE_CI, expected);
+    assert.ok(
+      workflowContractIssues(path, source).some((issue) => issue.includes(expected)),
+      `${expected}: ${workflowContractIssues(path, source).join("; ")}`,
+    );
+  }
+});
+
+function runRequireReports(files, environment) {
+  const directory = mkdtempSync(resolve(tmpdir(), "groovemap-require-reports-"));
+  try {
+    for (const file of files) {
+      mkdirSync(dirname(resolve(directory, file)), { recursive: true });
+      writeFileSync(resolve(directory, file), "TN:\n");
+    }
+    return runWorkflowPythonStep("Require declared coverage reports", {
+      BROWSER_COVERAGE_MAPPING: "",
+      BROWSER_REPORTS_DUE: "false",
+      GITHUB_WORKSPACE: directory,
+      ...environment,
+    });
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+const missingReports = (result) =>
+  [...result.stdout.matchAll(/^::error::declared coverage report was not produced: (.*)$/gm)].map((match) => match[1]);
+
+test("fails when any declared coverage report is absent after a successful coverage command", () => {
+  const declared = ["coverage.xml", "coverage/unit.info", "explore/coverage/lcov.info"];
+  const interfaceRun = runInterfaceRuntime({ coverageFiles: `${declared.join("\n")}\n` });
+  assert.equal(interfaceRun.status, 0, interfaceRun.stderr);
+  const REQUIRED_REPORTS = interfaceRun.output.match(/^codecov-files=(.*)$/m)[1];
+
+  const partial = runRequireReports(["coverage/unit.info"], { REQUIRED_REPORTS });
+  assert.notEqual(partial.status, 0);
+  assert.deepEqual(missingReports(partial), ["coverage.xml", "explore/coverage/lcov.info"]);
+
+  const complete = runRequireReports(declared, { REQUIRED_REPORTS });
+  assert.equal(complete.status, 0, complete.stdout + complete.stderr);
+
+  const directory = runRequireReports(["coverage.xml/placeholder"], { REQUIRED_REPORTS: "coverage.xml" });
+  assert.deepEqual(missingReports(directory), ["coverage.xml"]);
+  assert.notEqual(runRequireReports([], { REQUIRED_REPORTS: "" }).status, 0);
+});
+
+test("requires mapped browser LCOVs once their producers succeed, but never failure artifacts", () => {
+  const BROWSER_COVERAGE_MAPPING = fixture("browser-ci.json").inputs["browser-coverage-mapping"];
+  const lcovs = JSON.parse(BROWSER_COVERAGE_MAPPING).map((entry) => entry.lcov);
+  const environment = { REQUIRED_REPORTS: "coverage.xml", BROWSER_COVERAGE_MAPPING, BROWSER_REPORTS_DUE: "true" };
+
+  const partial = runRequireReports(["coverage.xml", lcovs[0]], environment);
+  assert.notEqual(partial.status, 0);
+  assert.deepEqual(missingReports(partial), lcovs.slice(1));
+
+  const complete = runRequireReports(["coverage.xml", ...lcovs], environment);
+  assert.equal(complete.status, 0, complete.stdout + complete.stderr);
+
+  const notDue = runRequireReports(["coverage.xml"], { ...environment, BROWSER_REPORTS_DUE: "false" });
+  assert.equal(notDue.status, 0, notDue.stdout + notDue.stderr);
+});
+
+test("rejects edits that switch the declared-report check off", () => {
+  const path = ".github/workflows/reusable-ci.yml";
+  const cases = [
+    ["        id: coverage\n", "", "Generate coverage evidence must keep id: coverage"],
+    ["        id: e2e-tests\n", "", "must keep id: e2e-tests"],
+    ["        id: e2e-post\n", "", "must keep id: e2e-post"],
+    [
+      "if: always() && steps.coverage.outcome == 'success'",
+      "if: success() && steps.coverage.outcome == 'success'",
+      "Require declared coverage reports must run with exactly",
+    ],
+    [
+      "REQUIRED_REPORTS: ${{ steps.interface.outputs.codecov-files }}",
+      "REQUIRED_REPORTS: coverage.xml",
+      "contract marker is missing: REQUIRED_REPORTS",
+    ],
+    ["REQUIRED_REPORTS: ${{ matrix.browser.lcov }}", "REQUIRED_REPORTS: coverage.xml", "contract marker is missing: REQUIRED_REPORTS"],
+    ["              raise SystemExit(1)\n", "              pass\n", "require reports with the same program"],
+  ];
+  for (const [from, to, expected] of cases) {
+    const source = REUSABLE_CI.replace(from, to);
     assert.notEqual(source, REUSABLE_CI, expected);
     assert.ok(
       workflowContractIssues(path, source).some((issue) => issue.includes(expected)),
@@ -1395,6 +1523,75 @@ test("requires Dependabot github-actions to scan the root and every composite ac
   assert.match(validateDependabotActionDirectories(rootOnly).join("\n"), /must include \/\.github\/actions\/\*/);
 });
 
+const COMPOSITE_ACTION_DIRECTORIES = readdirSync(resolve(ROOT, ".github/actions"))
+  .filter((name) => existsSync(resolve(ROOT, ".github/actions", name, "action.yml")))
+  .sort()
+  .map((name) => `/.github/actions/${name}`);
+
+test("Dependabot github-actions updates cover every composite action directory", () => {
+  assert.ok(COMPOSITE_ACTION_DIRECTORIES.includes("/.github/actions/setup-tools"));
+  assert.deepEqual(dependabotActionCoverageIssues(DEPENDABOT, COMPOSITE_ACTION_DIRECTORIES), []);
+
+  // The configuration that left setup-tools on mise-action v4.3.0 while every workflow moved to v5.
+  const rootOnly = DEPENDABOT.replace(/^    directories:.*$/m, "    directory: /");
+  assert.notEqual(rootOnly, DEPENDABOT);
+  const issues = dependabotActionCoverageIssues(rootOnly, COMPOSITE_ACTION_DIRECTORIES);
+  assert.equal(issues.length, COMPOSITE_ACTION_DIRECTORIES.length);
+  assert.ok(issues.some((issue) => issue.includes("/.github/actions/setup-tools")));
+
+  const withoutRoot = DEPENDABOT.replace(/^    directories:.*$/m, '    directories: ["/.github/actions/*"]');
+  assert.deepEqual(dependabotActionCoverageIssues(withoutRoot, COMPOSITE_ACTION_DIRECTORIES).map((issue) => issue.match(/cover (\S+);/)[1]), ["/"]);
+});
+
+test("reads Dependabot directories from directory, inline lists, block lists and globs", () => {
+  const config = (body) => `version: 2\nupdates:\n  - package-ecosystem: npm\n    directory: /web\n  - package-ecosystem: github-actions\n${body}    schedule:\n      interval: weekly\n`;
+  assert.deepEqual(dependabotActionsDirectories(config("    directory: /\n")), ["/"]);
+  assert.deepEqual(dependabotActionsDirectories(config("    directories: ['/', \"/.github/actions/*\"]\n")), ["/", "/.github/actions/*"]);
+  assert.deepEqual(dependabotActionsDirectories(config("    directories:\n      - /\n      - /.github/actions/setup-tools # one\n")), ["/", "/.github/actions/setup-tools"]);
+
+  const directories = ["/.github/actions/setup-tools", "/.github/actions/validate-python-policy"];
+  assert.deepEqual(dependabotActionCoverageIssues(config("    directories: [/, /.github/actions/**]\n"), directories), []);
+  assert.deepEqual(dependabotActionCoverageIssues(config("    directories: [/, /.github/actions/*/]\n"), directories), []);
+  const one = dependabotActionCoverageIssues(config("    directories:\n      - /\n      - /.github/actions/setup-tools\n"), directories);
+  assert.deepEqual(one.map((issue) => issue.match(/cover (\S+);/)[1]), ["/.github/actions/validate-python-policy"]);
+  // `*` does not cross a directory boundary, and another ecosystem's directories do not count.
+  assert.equal(dependabotActionCoverageIssues(config("    directories: [/, /.github/*]\n"), directories).length, 2);
+  assert.equal(dependabotActionCoverageIssues(config("    directory: /\n").replace("/web", "/.github/actions/*"), directories).length, 2);
+});
+
+test("rejects one action repository pinned at two revisions across workflows and composite actions", () => {
+  const sources = [
+    ".github/workflows/ci.yml",
+    ".github/workflows/reusable-ci.yml",
+    ".github/workflows/reusable-release.yml",
+    ...COMPOSITE_ACTION_DIRECTORIES.map((directory) => `${directory.slice(1)}/action.yml`),
+  ].map((path) => [path, readFileSync(resolve(ROOT, path), "utf8")]);
+  assert.deepEqual(actionPinDriftIssues(sources), []);
+
+  // The shipped setup-tools pin the 2026-12-14 review found one major version behind.
+  const stale = sources.map(([path, content]) => [
+    path,
+    path.endsWith("setup-tools/action.yml")
+      ? content.replace(/jdx\/mise-action@[a-f0-9]{40} # \S+/, "jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0")
+      : content,
+  ]);
+  const [issue, ...rest] = actionPinDriftIssues(stale);
+  assert.deepEqual(rest, []);
+  assert.match(issue, /^jdx\/mise-action is pinned at 2 revisions/);
+  assert.match(issue, /c2a87611a18de5b3828c5652fe268e992400cb5c \(v4\.3\.0\) at \.github\/actions\/setup-tools\/action\.yml:\d+/);
+  assert.match(issue, /\(v5\.\d+\.\d+\) at \.github\/workflows\/ci\.yml:\d+/);
+
+  const a = "a".repeat(40);
+  const b = "b".repeat(40);
+  const one = (lines) => [["x.yml", lines.join("\n")]];
+  // Sub-path actions of one repository share its revision.
+  assert.equal(actionPinDriftIssues(one([`uses: github/codeql-action/init@${a} # v4.1.0`, `uses: github/codeql-action/analyze@${b} # v4.2.0`])).length, 1);
+  assert.deepEqual(actionPinDriftIssues(one([`uses: github/codeql-action/init@${a} # v4.1.0`, `- uses: github/codeql-action/analyze@${a} # v4.1.0`])), []);
+  // Local actions and container digests are not repository pins.
+  assert.deepEqual(actionPinDriftIssues(one(["uses: ./.github/actions/setup-tools", "uses: ./.github/actions/validate-python-policy"])), []);
+  assert.deepEqual(actionPinDriftIssues(one([`uses: docker://ghcr.io/x/y@sha256:${"c".repeat(64)}`, `uses: docker://ghcr.io/x/y@sha256:${"d".repeat(64)}`])), []);
+});
+
 test("rejects unscoped secret inheritance and undeclared workflow inputs", () => {
   const inherited = REUSABLE_CI.replace("permissions:\n", "secrets: inherit\n\npermissions:\n");
   assert.ok(validateWorkflowSource(inherited).some((issue) => issue.includes("unscoped secret inheritance")));
@@ -1437,6 +1634,26 @@ test("rejects loss of always-run coverage retention and upload", () => {
     workflowContractIssues(".github/workflows/reusable-ci.yml", withoutUpload).some(
       (issue) => issue.includes("Upload coverage to Codecov") && issue.includes("always()"),
     ),
+  );
+});
+
+test("Codecov is told the pull request head SHA, passed through env and never interpolated", () => {
+  const noHead = REUSABLE_CI.replace("          CODECOV_EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}\n", "");
+  assert.notEqual(noHead, REUSABLE_CI);
+  assert.ok(
+    workflowContractIssues(".github/workflows/reusable-ci.yml", noHead).some((issue) => issue.includes("CODECOV_EVENT_HEAD_SHA")),
+  );
+  const interpolated = REUSABLE_CI.replace(
+    '/usr/bin/python3.12 "${root}/assets/metadata.py"',
+    '/usr/bin/python3.12 "${root}/assets/metadata.py" ${{ github.event.pull_request.head.sha }}',
+  );
+  assert.notEqual(interpolated, REUSABLE_CI);
+  assert.ok(
+    workflowContractIssues(".github/workflows/reusable-ci.yml", interpolated).some((issue) => issue.includes("not interpolate")),
+  );
+  assert.deepEqual(
+    workflowContractIssues(".github/workflows/reusable-ci.yml", REUSABLE_CI).filter((issue) => issue.includes("Codecov CLI")),
+    [],
   );
 });
 
@@ -1545,7 +1762,7 @@ test("rejects repository, artifact, and image identity drift", () => {
     ],
     [
       REUSABLE_RELEASE.replace(
-        "\n          name: ${{ steps.identity.outputs.artifact-name }}\n",
+        "\n          name: ${{ needs.identity.outputs.artifact-name }}\n",
         "\n          name: synthetic-artifact\n",
       ),
       "artifact identity",
@@ -1558,20 +1775,16 @@ test("rejects repository, artifact, and image identity drift", () => {
       "artifact variant naming",
     ],
     [
-      REUSABLE_RELEASE.replace("/${{ steps.identity.outputs.image-name }}\n", "/synthetic-image\n"),
-      "image identity",
-    ],
-    [
       REUSABLE_RELEASE.replace(
         "      image-name: ${{ steps.identity.outputs.image-name }}\n",
         "      image-name: synthetic-image\n",
       ),
       "validated image-name job output",
     ],
-    [
-      REUSABLE_RELEASE.replace("/${{ needs.release.outputs.image-name }}\n", "/synthetic-image\n"),
-      "validated image identity in the image job",
-    ],
+    ...["build", "publish-image", "image", "image-index"].map((id) => [
+      replaceInJob(REUSABLE_RELEASE, id, "/${{ needs.identity.outputs.image-name }}\n", "/synthetic-image\n"),
+      `validated image identity in the ${id} job`,
+    ]),
   ];
   for (const [source, expected] of sourceCases) {
     assert.ok(renderReleaseContract(source, scenario).issues.some((issue) => issue.includes(expected)), expected);
@@ -1610,7 +1823,22 @@ test("rejects missing legal, SBOM, and provenance release evidence", () => {
     [REUSABLE_RELEASE.replaceAll("SBOM_PATH", "REMOVED_SBOM"), "sbom"],
     [REUSABLE_RELEASE.replace("Attest release artifacts", "Omit release attestation"), "artifact-provenance"],
     [REUSABLE_RELEASE.replace("provenance: mode=max", "provenance: false"), "image-sbom-provenance"],
-    [REUSABLE_RELEASE.replace("Attest published image", "Omit image attestation"), "image-registry-attestation"],
+    [
+      REUSABLE_RELEASE.replace(
+        "outputs: type=oci,dest=${{ runner.temp }}/image-layout,tar=false\n          labels",
+        "push: true\n          labels",
+      ),
+      "image-sbom-provenance",
+    ],
+    [REUSABLE_RELEASE.replace("Attest published image\n", "Omit image attestation\n"), "image-registry-attestation"],
+    [
+      replaceInJob(REUSABLE_RELEASE, "publish", "sha256sum --check", "sha256sum --quiet"),
+      "checksums",
+    ],
+    [
+      replaceInJob(REUSABLE_RELEASE, "build", "            ${{ inputs.sbom-path }}\n", ""),
+      "sbom",
+    ],
   ];
   for (const [source, evidence] of cases) {
     assert.ok(renderReleaseContract(source, scenario).issues.includes(`missing release evidence: ${evidence}`), evidence);
@@ -1637,7 +1865,7 @@ test("an unconfigured buildkit-cache-mounts leaves the release image build uncha
   assert.equal(rendered.buildkitCacheKeyPrefix, "");
   for (const name of BUILDKIT_CACHE_STEP_NAMES) assert.ok(!rendered.steps.includes(name), name);
   assert.ok(rendered.steps.includes("Set up Docker Buildx"));
-  assert.ok(rendered.steps.includes("Build and publish versioned image"));
+  assert.ok(rendered.steps.includes("Build versioned image as an OCI layout"));
   assert.ok(rendered.steps.includes("Attest published image"));
 });
 
@@ -1658,7 +1886,7 @@ test("configured buildkit-cache-mounts inject and extract every named cache moun
     "buildkit-mounts-cargo-registry-sccache-cache-fixture-container-worker-ubuntu-24-04",
   );
   for (const name of BUILDKIT_CACHE_STEP_NAMES) assert.ok(rendered.steps.includes(name), name);
-  const buildIndex = rendered.steps.indexOf("Build and publish versioned image");
+  const buildIndex = rendered.steps.indexOf("Build versioned image as an OCI layout");
   for (const name of BUILDKIT_CACHE_STEP_NAMES) assert.ok(rendered.steps.indexOf(name) < buildIndex, name);
   assert.ok(rendered.steps.indexOf("Set up Docker Buildx") < rendered.steps.indexOf(BUILDKIT_CACHE_STEP_NAMES[0]));
 
@@ -1719,7 +1947,7 @@ test("rejects a release that drops or ungates its BuildKit cache-mount wiring", 
         "if: inputs.publish-image && inputs.platforms == 'linux/amd64' && inputs.buildkit-cache-mounts != ''",
         "if: inputs.publish-image && inputs.platforms == 'linux/amd64'",
       ),
-      "must be gated on publish-image and a nonempty mapping (release job)",
+      "must be gated on publish-image and a nonempty mapping (build job)",
     ],
     [
       REUSABLE_RELEASE.replaceAll("        if: inputs.buildkit-cache-mounts != ''\n", ""),
@@ -2062,10 +2290,17 @@ const IMAGE_LABELS = {
   "org.opencontainers.image.title": "fixture-container",
 };
 
-function runReleaseImageRuntime(stepName, environment, { inspect, planned, indexDigest = `sha256:${"9".repeat(64)}`, digests, metadata, configs } = {}) {
+// A one-image OCI layout index.json, as BuildKit's `type=oci,tar=false` exporter writes it.
+function layoutIndex(digest) {
+  return { schemaVersion: 2, mediaType: OCI_INDEX, manifests: [{ mediaType: OCI_INDEX, digest, size: 856 }] };
+}
+
+// `layouts` maps a directory name under {layouts} to the index.json written there (a string is written
+// verbatim, `null` writes no index.json). Environment values may name that root as {layouts}.
+function runReleaseImageRuntime(stepName, environment, { inspect, planned, indexDigest = `sha256:${"9".repeat(64)}`, layouts, metadata, configs } = {}) {
   const directory = mkdtempSync(resolve(tmpdir(), "groovemap-release-image-"));
   const bin = resolve(directory, "bin");
-  const digestDirectory = resolve(directory, "image-digests");
+  const layoutRoot = resolve(directory, "image-layouts");
   mkdirSync(bin);
   const files = {
     log: resolve(directory, "docker.log"),
@@ -2104,18 +2339,23 @@ function runReleaseImageRuntime(stepName, environment, { inspect, planned, index
     ].join("\n"),
     { mode: 0o755 },
   );
-  if (digests) {
-    mkdirSync(digestDirectory);
-    for (const [slug, digest] of Object.entries(digests)) writeFileSync(resolve(digestDirectory, slug), `${digest}\n`);
+  if (layouts) {
+    mkdirSync(layoutRoot);
+    for (const [name, index] of Object.entries(layouts)) {
+      mkdirSync(resolve(layoutRoot, name));
+      if (index !== null) {
+        writeFileSync(resolve(layoutRoot, name, "index.json"), typeof index === "string" ? index : JSON.stringify(index));
+      }
+    }
   }
+  const expand = (value) => (typeof value === "string" ? value.replaceAll("{layouts}", layoutRoot) : value);
   try {
     const result = spawnSync("python3", ["-c", inlinePythonForStep(stepName, REUSABLE_RELEASE)], {
       encoding: "utf8",
       env: {
         ...process.env,
-        ...environment,
+        ...Object.fromEntries(Object.entries(environment).map(([key, value]) => [key, expand(value)])),
         PATH: `${bin}:${process.env.PATH}`,
-        DIGEST_DIRECTORY: digestDirectory,
         FAKE_DOCKER_LOG: files.log,
         FAKE_DOCKER_INSPECT: files.inspect,
         FAKE_DOCKER_PLANNED: files.planned,
@@ -2126,6 +2366,7 @@ function runReleaseImageRuntime(stepName, environment, { inspect, planned, index
     });
     return {
       ...result,
+      layoutRoot,
       output: existsSync(files.output) ? readFileSync(files.output, "utf8") : "",
       calls: existsSync(files.log) ? readFileSync(files.log, "utf8").trim().split("\n") : [],
     };
@@ -2134,20 +2375,40 @@ function runReleaseImageRuntime(stepName, environment, { inspect, planned, index
   }
 }
 
-test("the default platforms value keeps the single-job amd64 image publication unchanged", () => {
+test("the default platforms value builds the amd64 image unprivileged and publishes it from a separate job", () => {
   const scenario = fixture("container-release.json");
   const rendered = renderReleaseContract(REUSABLE_RELEASE, scenario);
   assert.deepEqual(rendered.issues, []);
   assert.equal(rendered.inputs.platforms, "linux/amd64");
   assert.equal(rendered.inputs["arm64-runner"], "ubuntu-24.04-arm");
-  assert.deepEqual(rendered.jobs.map((job) => job.id), ["release"]);
+  assert.deepEqual(rendered.jobs.map((job) => job.id), ["identity", "build", "publish", "publish-image"]);
   assert.deepEqual(rendered.imagePlatforms, [{ platform: "linux/amd64", slug: "linux-amd64", runner: "ubuntu-24.04" }]);
-  assert.deepEqual(rendered.steps.slice(-6), [
-    "Log in to GHCR",
+  const [, build, publish, publishImage] = rendered.jobs;
+  assert.deepEqual(build.steps.slice(-6), [
     "Generate version-only image metadata",
     "Set up Docker Buildx",
     "Read reproducible build metadata",
-    "Build and publish versioned image",
+    "Build versioned image as an OCI layout",
+    "Verify image layout",
+    "Hand off the unpublished image",
+  ]);
+  assert.ok(!build.steps.includes("Log in to GHCR"));
+  assert.deepEqual(publish.steps, [
+    "Download unattested release files",
+    "Verify the release handoff",
+    "Verify checksums, notices, SBOM, and artifact set",
+    "Record the attested file set digest",
+    "Attest release artifacts",
+    "Retain repository-named release artifact",
+  ]);
+  assert.equal(publishImage.needs, "[identity, publish]");
+  assert.deepEqual(publishImage.steps, [
+    "Download the unpublished image",
+    "Set up Docker Buildx",
+    "Verify image layout",
+    "Log in to GHCR",
+    "Generate version-only image metadata",
+    "Publish and verify versioned image",
     "Attest published image",
   ]);
   const runtime = runReleaseIdentityRuntime();
@@ -2155,46 +2416,101 @@ test("the default platforms value keeps the single-job amd64 image publication u
   assert.match(runtime.output, /^platform-list=\["linux\/amd64"\]$/m);
 });
 
+test("the GitHub Release job is opt-in, tag-gated, and the only job with contents: write", () => {
+  const releasePath = ".github/workflows/reusable-release.yml";
+  assert.deepEqual(githubReleaseIssues(releasePath, REUSABLE_RELEASE), []);
+  assert.deepEqual(workflowContractIssues(releasePath, REUSABLE_RELEASE), []);
+
+  // A caller that sets nothing is unchanged: the input is false and the job is not rendered.
+  const scenario = fixture("container-release.json");
+  const rendered = renderReleaseContract(REUSABLE_RELEASE, scenario);
+  assert.equal(rendered.inputs["publish-github-release"], false);
+  assert.ok(!rendered.jobs.some((job) => job.id === "github-release"));
+
+  // Opting in renders it after the attested publish job, with the re-verification before the upload.
+  const optedIn = renderReleaseContract(REUSABLE_RELEASE, {
+    ...scenario,
+    inputs: { ...scenario.inputs, "publish-github-release": true },
+  });
+  assert.deepEqual(optedIn.issues, []);
+  const job = optedIn.jobs.find((candidate) => candidate.id === "github-release");
+  assert.equal(job.needs, "[identity, publish]");
+  assert.deepEqual(job.steps, [
+    "Download unattested release files",
+    "Verify the release handoff",
+    "Re-verify checksums, notices, SBOM, and artifact set",
+    "Bind the files to what publish attested",
+    "Collect the verified release files",
+    "Create the GitHub Release if missing and upload the verified files",
+  ]);
+
+  const block = REUSABLE_RELEASE.slice(REUSABLE_RELEASE.indexOf("\n  github-release:\n"), REUSABLE_RELEASE.indexOf("\n  publish-image:\n"));
+  assert.match(block, /^    if: inputs\.publish-github-release && startsWith\(github\.ref, 'refs\/tags\/'\)$/m);
+  assert.match(block, /^    permissions:\n      contents: write\n    steps:/m);
+  assert.match(block, /--clobber/);
+  assert.match(block, /GH_TOKEN: \$\{\{ github\.token \}\}/);
+
+  const mutations = [
+    [REUSABLE_RELEASE.replace("        default: false\n        type: boolean\n      platforms:", "        default: true\n        type: boolean\n      platforms:"), "defaulting to false"],
+    [REUSABLE_RELEASE.replace(" && startsWith(github.ref, 'refs/tags/')\n", "\n"), "tag ref"],
+    [REUSABLE_RELEASE.replace("    permissions:\n      contents: write\n", "    permissions:\n      contents: write\n      packages: write\n"), "exactly contents: write"],
+    [REUSABLE_RELEASE.replace("    permissions:\n      contents: write\n", "    permissions:\n      contents: read\n"), "exactly contents: write"],
+    [REUSABLE_RELEASE.replace("GH_TOKEN: ${{ github.token }}", "GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}"), "never a token passed in"],
+    [REUSABLE_RELEASE.replace("    permissions:\n      attestations: write\n      contents: read\n", "    permissions:\n      attestations: write\n      contents: write\n"), "only github-release may hold contents: write"],
+  ];
+  for (const [source, expected] of mutations) {
+    assert.notEqual(source, REUSABLE_RELEASE, expected);
+    assert.ok(githubReleaseIssues(releasePath, source).some((issue) => issue.includes(expected)), expected);
+  }
+});
+
 test("the linux/arm64 option publishes one attested index from native per-platform builds", () => {
   const scenario = fixture("container-release-arm64.json");
   const rendered = renderReleaseContract(REUSABLE_RELEASE, scenario);
   assert.deepEqual(rendered.issues, []);
-  assert.deepEqual(rendered.jobs.map((job) => job.id), ["release", "image", "image-index"]);
+  assert.deepEqual(rendered.jobs.map((job) => job.id), ["identity", "build", "publish", "image", "image-index"]);
   assert.deepEqual(rendered.imagePlatforms, [
     { platform: "linux/amd64", slug: "linux-amd64", runner: "ubuntu-24.04" },
     { platform: "linux/arm64", slug: "linux-arm64", runner: "ubuntu-24.04-arm" },
   ]);
-  const [release, image, index] = rendered.jobs;
-  assert.equal(release.steps.at(-1), "Retain repository-named release artifact");
-  for (const name of ["Build and publish versioned image", "Attest published image", "Log in to GHCR"]) {
-    assert.ok(!release.steps.includes(name), name);
+  const jobs = Object.fromEntries(rendered.jobs.map((job) => [job.id, job]));
+  const { build, image, "image-index": index } = jobs;
+  assert.equal(build.steps.at(-1), "Hand off unattested release files");
+  for (const name of ["Build versioned image as an OCI layout", "Hand off the unpublished image", "Log in to GHCR"]) {
+    assert.ok(!build.steps.includes(name), name);
   }
-  assert.equal(image.needs, "release");
+  assert.equal(image.needs, "[identity, build]");
   assert.equal(image.steps[0], "Verify native image runner");
   for (const name of BUILDKIT_CACHE_STEP_NAMES) assert.ok(image.steps.includes(name), name);
   assert.ok(!image.steps.includes("Prepare Docker build context"));
+  assert.ok(!image.steps.includes("Log in to GHCR"));
   const prepared = renderReleaseContract(REUSABLE_RELEASE, {
     ...scenario,
     inputs: { ...scenario.inputs, "prepare-image-command": "just prepare-runtime-wheel" },
   });
-  assert.ok(prepared.jobs[1].steps.includes("Prepare Docker build context"));
-  assert.ok(!prepared.jobs[0].steps.includes("Prepare Docker build context"));
+  const preparedJobs = Object.fromEntries(prepared.jobs.map((job) => [job.id, job]));
+  assert.ok(preparedJobs.image.steps.includes("Prepare Docker build context"));
+  assert.ok(!preparedJobs.build.steps.includes("Prepare Docker build context"));
   const order = [
     "Install locked dependencies",
     "Inject BuildKit cache mounts",
-    "Build and push platform image by digest",
-    "Resolve platform manifest digest",
-    "Attest platform image",
-    "Retain platform build digest",
+    "Build platform image as an OCI layout",
+    "Verify image layout",
+    "Hand off the unpublished platform image",
   ];
   assert.deepEqual(order.map((name) => image.steps.indexOf(name)).sort((a, b) => a - b), order.map((name) => image.steps.indexOf(name)));
-  assert.equal(index.needs, "[release, image]");
+  assert.equal(index.needs, "[identity, publish, image]");
   assert.deepEqual(index.steps, [
-    "Download platform build digests",
+    "Download the unpublished linux/amd64 image",
+    "Download the unpublished linux/arm64 image",
+    "Set up Docker Buildx",
+    "Verify linux/amd64 image layout",
+    "Verify linux/arm64 image layout",
     "Log in to GHCR",
     "Generate version-only image metadata",
-    "Set up Docker Buildx",
     "Create and verify multi-platform image index",
+    "Attest linux/amd64 image manifest",
+    "Attest linux/arm64 image manifest",
     "Attest published image index",
   ]);
   assert.deepEqual(rendered.evidence, [
@@ -2242,7 +2558,7 @@ test("platforms accepts only the two supported sets and requires image publicati
     inputs: { ...scenario.inputs, "publish-image": false, "image-variant": "", platforms: "linux/amd64,linux/arm64" },
   });
   assert.ok(withoutImage.issues.includes("a multi-platform platforms value requires publish-image"));
-  assert.deepEqual(withoutImage.jobs.map((job) => job.id), ["release"]);
+  assert.deepEqual(withoutImage.jobs.map((job) => job.id), ["identity", "build", "publish"]);
   const runtime = runReleaseIdentityRuntime({ platforms: "linux/amd64,linux/arm64", publishImage: "false" });
   assert.notEqual(runtime.status, 0);
   assert.match(runtime.stdout, /multi-platform platforms value requires publish-image/);
@@ -2253,7 +2569,14 @@ test("platforms accepts only the two supported sets and requires image publicati
 test("rejects a multi-platform release that drops native builds, provenance, or index verification", () => {
   const scenario = fixture("container-release-arm64.json");
   const cases = [
-    [REUSABLE_RELEASE.replace("- name: Attest platform image", "- name: Omit platform attestation"), "platform-registry-attestation"],
+    [REUSABLE_RELEASE.replace("- name: Attest linux/arm64 image manifest", "- name: Omit platform attestation"), "platform-registry-attestation"],
+    [
+      REUSABLE_RELEASE.replace(
+        "subject-digest: ${{ steps.index.outputs.linux-amd64-digest }}",
+        "subject-digest: ${{ steps.index.outputs.digest }}",
+      ),
+      "platform-registry-attestation",
+    ],
     [REUSABLE_RELEASE.replace("- name: Attest published image index", "- name: Omit index attestation"), "image-registry-attestation"],
     [
       REUSABLE_RELEASE.replace("linux/arm64) expected_architecture=ARM64", "linux/arm64) expected_architecture=X64"),
@@ -2261,16 +2584,12 @@ test("rejects a multi-platform release that drops native builds, provenance, or 
     ],
     [REUSABLE_RELEASE.replace('command + ["--dry-run", *sources]', "command + sources"), "multi-platform-index"],
     [
-      REUSABLE_RELEASE.replace('verify(json.loads(published), platforms, "published")', "pass"),
+      REUSABLE_RELEASE.replace('published_images = verify(json.loads(published), platforms, "published")', "published_images = planned_images"),
       "multi-platform-index",
     ],
+    [REUSABLE_RELEASE.replace("if published_images != planned_images:", "if False:"), "multi-platform-index"],
+    [replaceInJob(REUSABLE_RELEASE, "image", "provenance: mode=max", "provenance: false"), "image-sbom-provenance"],
   ];
-  const platformBuild = REUSABLE_RELEASE.indexOf("- name: Build and push platform image by digest");
-  cases.push([
-    REUSABLE_RELEASE.slice(0, platformBuild)
-      + REUSABLE_RELEASE.slice(platformBuild).replace("provenance: mode=max", "provenance: false"),
-    "image-sbom-provenance",
-  ]);
   for (const [source, evidence] of cases) {
     assert.notEqual(source, REUSABLE_RELEASE, evidence);
     assert.ok(renderReleaseContract(source, scenario).issues.includes(`missing release evidence: ${evidence}`), evidence);
@@ -2284,11 +2603,22 @@ test("rejects a multi-platform release that drops native builds, provenance, or 
     "a multi-platform release must not also publish the single-platform image",
   ));
   assert.ok(workflowContractIssues(".github/workflows/reusable-release.yml", doublePublish).some(
-    (issue) => issue.includes("release image steps must be gated"),
+    (issue) => issue.includes("build image steps must be gated"),
+  ));
+  const publishLeak = REUSABLE_RELEASE.replace(
+    "    needs: [identity, publish]\n    if: inputs.publish-image && inputs.platforms == 'linux/amd64'\n",
+    "    needs: [identity, publish]\n    if: inputs.publish-image\n",
+  );
+  assert.notEqual(publishLeak, REUSABLE_RELEASE);
+  assert.ok(renderReleaseContract(publishLeak, scenario).issues.includes(
+    "a multi-platform release must not also publish the single-platform image",
+  ));
+  assert.ok(workflowContractIssues(".github/workflows/reusable-release.yml", publishLeak).some(
+    (issue) => issue.includes("publish-image must run with exactly"),
   ));
   const singleLeak = REUSABLE_RELEASE.replace(
-    "  image-index:\n    name: Multi-platform image index\n    needs: [release, image]\n    if: inputs.publish-image && inputs.platforms != 'linux/amd64'\n",
-    "  image-index:\n    name: Multi-platform image index\n    needs: [release, image]\n    if: inputs.publish-image\n",
+    "  image-index:\n    name: Multi-platform image index\n    needs: [identity, publish, image]\n    if: inputs.publish-image && inputs.platforms != 'linux/amd64'\n",
+    "  image-index:\n    name: Multi-platform image index\n    needs: [identity, publish, image]\n    if: inputs.publish-image\n",
   );
   assert.notEqual(singleLeak, REUSABLE_RELEASE);
   assert.ok(renderReleaseContract(singleLeak, fixture("container-release.json")).issues.includes(
@@ -2316,7 +2646,10 @@ test("rejects emulated, unmatrixed, or drifting multi-platform image wiring", ()
       ),
       "inputs.arm64-runner || inputs.runner }}",
     ],
-    [REUSABLE_RELEASE.replace("merge-multiple: true", "merge-multiple: false"), "merge-multiple: true"],
+    [
+      REUSABLE_RELEASE.replace("path: ${{ runner.temp }}/image-layouts/linux-arm64\n", "path: ${{ runner.temp }}/image-layouts\n"),
+      "path: ${{ runner.temp }}/image-layouts/linux-arm64",
+    ],
     [
       REUSABLE_RELEASE.replace(
         'runner_slug = re.sub(r"[^a-z0-9]+", "-", os.environ["BUILDKIT_CACHE_RUNNER"].lower()).strip("-")\n          key_prefix',
@@ -2334,32 +2667,67 @@ test("rejects emulated, unmatrixed, or drifting multi-platform image wiring", ()
   }
 });
 
-test("the platform digest resolver selects the attested platform manifest and fails closed", () => {
-  const environment = {
-    IMAGE: "ghcr.io/groovemap-music/fixture-container",
-    BUILD_DIGEST: `sha256:${"7".repeat(64)}`,
-    PLATFORM: "linux/arm64",
-  };
+test("the image layout check selects the attested image manifest from the handed-off layout and fails closed", () => {
+  const build = `sha256:${"7".repeat(64)}`;
+  const environment = { LAYOUT_DIRECTORY: "{layouts}/linux-arm64", PLATFORM: "linux/arm64" };
   const arm64 = syntheticImageIndex(["linux/arm64"]);
-  const resolved = runReleaseImageRuntime("Resolve platform manifest digest", environment, { inspect: arm64 });
+  const layouts = { "linux-arm64": layoutIndex(build) };
+  const resolved = runReleaseImageRuntime("Verify image layout", environment, { inspect: arm64, layouts });
   assert.equal(resolved.status, 0, resolved.stdout + resolved.stderr);
-  assert.match(resolved.output, new RegExp(`^digest=sha256:${"1".repeat(64)}$`, "m"));
-  assert.deepEqual(resolved.calls, [
-    `buildx imagetools inspect --raw ghcr.io/groovemap-music/fixture-container@sha256:${"7".repeat(64)}`,
-  ]);
+  const source = `oci-layout://${resolved.layoutRoot}/linux-arm64@${build}`;
+  assert.equal(resolved.output, `build-digest=${build}\ndigest=sha256:${"1".repeat(64)}\nsource=${source}\n`);
+  assert.deepEqual(resolved.calls, [`buildx imagetools inspect --raw ${source}`]);
+
+  // The single-platform build names no platform and accepts its one image manifest.
+  const single = runReleaseImageRuntime("Verify image layout", { ...environment, PLATFORM: "" }, { inspect: arm64, layouts });
+  assert.equal(single.status, 0, single.stdout + single.stderr);
+  assert.match(single.output, new RegExp(`^digest=sha256:${"1".repeat(64)}$`, "m"));
 
   const failures = [
-    [{ ...environment, BUILD_DIGEST: "" }, arm64, "immutable sha256 digest"],
-    [{ ...environment, PLATFORM: "linux/amd64" }, arm64, "exactly one linux/amd64 image manifest"],
-    [environment, syntheticImageIndex(["linux/arm64"], { attested: [] }), "no BuildKit provenance attestation"],
-    [environment, syntheticImageIndex(MULTI_PLATFORM), "exactly one linux/arm64 image manifest"],
-    [environment, { schemaVersion: 2, mediaType: OCI_MANIFEST }, "index carrying its BuildKit provenance"],
+    [environment, { "linux-arm64": null }, arm64, "has no readable index.json", 0],
+    [environment, { "linux-arm64": "not json" }, arm64, "has no readable index.json", 0],
+    [environment, { "linux-arm64": { ...layoutIndex(build), manifests: [...layoutIndex(build).manifests, ...layoutIndex(build).manifests] } }, arm64, "must hold exactly one image", 0],
+    [environment, { "linux-arm64": layoutIndex("sha256:latest") }, arm64, "does not name an immutable sha256 digest", 0],
+    [{ ...environment, PLATFORM: "linux/amd64" }, layouts, arm64, "exactly one linux/amd64 image manifest", 1],
+    [environment, layouts, syntheticImageIndex(["linux/arm64"], { attested: [] }), "no BuildKit provenance attestation", 1],
+    [environment, layouts, syntheticImageIndex(MULTI_PLATFORM), "exactly one linux/arm64 image manifest", 1],
+    [{ ...environment, PLATFORM: "" }, layouts, syntheticImageIndex(MULTI_PLATFORM), "exactly one image manifest", 1],
+    [environment, layouts, { schemaVersion: 2, mediaType: OCI_MANIFEST }, "index carrying its BuildKit provenance", 1],
   ];
-  for (const [env, inspect, expected] of failures) {
-    const runtime = runReleaseImageRuntime("Resolve platform manifest digest", env, { inspect });
+  for (const [env, layoutFiles, inspect, expected, calls] of failures) {
+    const runtime = runReleaseImageRuntime("Verify image layout", env, { inspect, layouts: layoutFiles });
     assert.notEqual(runtime.status, 0, expected);
     assert.match(runtime.stdout, new RegExp(expected), expected);
     assert.equal(runtime.output, "", expected);
+    assert.equal(runtime.calls.length, calls, expected);
+  }
+});
+
+test("the image publisher pushes exactly the verified layout under the version tag", () => {
+  const image = "ghcr.io/groovemap-music/fixture-container-worker";
+  const build = `sha256:${"7".repeat(64)}`;
+  const source = `oci-layout:///runner/temp/image-layout@${build}`;
+  const environment = { IMAGE: image, IMAGE_TAGS: `${image}:v1.2.3\n`, SOURCE: source, BUILD_DIGEST: build };
+  const published = runReleaseImageRuntime("Publish and verify versioned image", environment, { indexDigest: build });
+  assert.equal(published.status, 0, published.stdout + published.stderr);
+  assert.equal(published.output, `digest=${build}\n`);
+  assert.equal(published.calls.length, 1);
+  assert.match(published.calls[0], new RegExp(`^buildx imagetools create --tag ${image}:v1\\.2\\.3 --metadata-file \\S+ ${source.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}$`));
+
+  const failures = [
+    [environment, { indexDigest: `sha256:${"8".repeat(64)}` }, "differs from the image the build job verified", 1],
+    [environment, { metadata: { "image.name": image } }, "differs from the image the build job verified", 1],
+    [{ ...environment, BUILD_DIGEST: "" }, {}, "did not report an immutable sha256 digest", 0],
+    [{ ...environment, SOURCE: `oci-layout:///runner/temp/image-layout@sha256:${"8".repeat(64)}` }, {}, "did not report an immutable sha256 digest", 0],
+    [{ ...environment, IMAGE_TAGS: `${image}:latest-other\nghcr.io/other/image:v1.2.3` }, {}, "tagged only with its version tag", 0],
+    [{ ...environment, IMAGE_TAGS: "" }, {}, "tagged only with its version tag", 0],
+  ];
+  for (const [env, options, expected, calls] of failures) {
+    const runtime = runReleaseImageRuntime("Publish and verify versioned image", env, { indexDigest: build, ...options });
+    assert.notEqual(runtime.status, 0, expected);
+    assert.match(runtime.stdout, new RegExp(expected), expected);
+    assert.equal(runtime.output, "", expected);
+    assert.equal(runtime.calls.length, calls, expected);
   }
 });
 
@@ -2374,18 +2742,26 @@ test("the index publisher verifies the planned and published index before attest
     IMAGE_SOURCE: "https://github.com/groovemap-music/fixture-container",
     IMAGE_REVISION: "0123456789abcdef0123456789abcdef01234567",
     IMAGE_VERSION: "v1.2.3",
+    LAYOUT_DIRECTORY: "{layouts}",
   };
-  const digests = { "linux-amd64": amd64Build, "linux-arm64": arm64Build };
+  const layouts = { "linux-amd64": layoutIndex(amd64Build), "linux-arm64": layoutIndex(arm64Build) };
   const configs = { [amd64Build]: imageConfig(IMAGE_LABELS), [arm64Build]: imageConfig(IMAGE_LABELS) };
   const complete = syntheticImageIndex(MULTI_PLATFORM);
   const published = runReleaseImageRuntime("Create and verify multi-platform image index", environment, {
     inspect: complete,
     planned: complete,
-    digests,
+    layouts,
     configs,
   });
   assert.equal(published.status, 0, published.stdout + published.stderr);
-  assert.match(published.output, new RegExp(`^digest=sha256:${"9".repeat(64)}$`, "m"));
+  assert.equal(published.output, [
+    `digest=sha256:${"9".repeat(64)}`,
+    `linux-amd64-digest=sha256:${"1".repeat(64)}`,
+    `linux-arm64-digest=sha256:${"2".repeat(64)}`,
+    "",
+  ].join("\n"));
+  const amd64Source = `oci-layout://${published.layoutRoot}/linux-amd64@${amd64Build}`;
+  const arm64Source = `oci-layout://${published.layoutRoot}/linux-arm64@${arm64Build}`;
   const annotations = [
     "--annotation index:org.opencontainers.image.description=Fixture container image description.",
     "--annotation index:org.opencontainers.image.source=https://github.com/groovemap-music/fixture-container",
@@ -2394,24 +2770,28 @@ test("the index publisher verifies the planned and published index before attest
     "--annotation index:org.opencontainers.image.licenses=Apache-2.0",
   ].join(" ");
   const create = `buildx imagetools create ${annotations} --tag ${image}:v1.2.3`;
-  const sources = `${image}@${amd64Build} ${image}@${arm64Build}`;
+  const sources = `${amd64Source} ${arm64Source}`;
   assert.equal(published.calls.length, 5);
-  assert.equal(published.calls[0], `buildx imagetools inspect --format {{json .Image}} ${image}@${amd64Build}`);
-  assert.equal(published.calls[1], `buildx imagetools inspect --format {{json .Image}} ${image}@${arm64Build}`);
+  assert.equal(published.calls[0], `buildx imagetools inspect --format {{json .Image}} ${amd64Source}`);
+  assert.equal(published.calls[1], `buildx imagetools inspect --format {{json .Image}} ${arm64Source}`);
   assert.equal(published.calls[2], `${create} --dry-run ${sources}`);
   assert.match(published.calls[3], new RegExp(`^${create.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")} --metadata-file \\S+ ${sources.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}$`));
   assert.equal(published.calls[4], `buildx imagetools inspect --raw ${image}@sha256:${"9".repeat(64)}`);
 
   const amd64Only = syntheticImageIndex(["linux/amd64"]);
   const unattested = syntheticImageIndex(MULTI_PLATFORM, { attested: ["linux/amd64"] });
+  // The same platforms and attestations, but a different arm64 image than the one that was planned.
+  const swapped = JSON.parse(JSON.stringify(complete).replaceAll("2".repeat(64), "3".repeat(64)));
   const failures = [
-    [environment, { planned: amd64Only, inspect: complete, digests }, "planned index must contain exactly", 3],
-    [environment, { planned: unattested, inspect: complete, digests }, "no BuildKit provenance attestation for linux/arm64", 3],
-    [environment, { planned: complete, inspect: amd64Only, digests }, "published index must contain exactly", 5],
-    [environment, { planned: complete, inspect: complete, digests, indexDigest: "" }, "immutable sha256 digest", 4],
-    [environment, { planned: complete, inspect: complete, digests: { "linux-amd64": amd64Build } }, "expected platform build digests", 0],
-    [environment, { planned: complete, inspect: complete, digests: { ...digests, "linux-arm64": "latest" } }, "linux/arm64 build digest", 0],
-    [{ ...environment, IMAGE_TAGS: `${image}:latest-other\nghcr.io/other/image:v1.2.3` }, { planned: complete, inspect: complete, digests }, "only with the image's version tag", 0],
+    [environment, { planned: amd64Only, inspect: complete, layouts }, "planned index must contain exactly", 3],
+    [environment, { planned: unattested, inspect: complete, layouts }, "no BuildKit provenance attestation for linux/arm64", 3],
+    [environment, { planned: complete, inspect: amd64Only, layouts }, "published index must contain exactly", 5],
+    [environment, { planned: complete, inspect: swapped, layouts }, "references different platform images than the planned one", 5],
+    [environment, { planned: complete, inspect: complete, layouts, indexDigest: "" }, "immutable sha256 digest", 4],
+    [environment, { planned: complete, inspect: complete, layouts: { "linux-amd64": layouts["linux-amd64"] } }, "expected platform image layouts", 0],
+    [environment, { planned: complete, inspect: complete, layouts: { ...layouts, "linux-arm64": layoutIndex("latest") } }, "linux/arm64 image layout does not name an immutable sha256 digest", 0],
+    [environment, { planned: complete, inspect: complete, layouts: { ...layouts, "linux-arm64": null } }, "linux/arm64 image layout does not name an immutable sha256 digest", 0],
+    [{ ...environment, IMAGE_TAGS: `${image}:latest-other\nghcr.io/other/image:v1.2.3` }, { planned: complete, inspect: complete, layouts }, "only with the image's version tag", 0],
   ];
   for (const [env, options, expected, calls] of failures) {
     const runtime = runReleaseImageRuntime("Create and verify multi-platform image index", env, { configs, ...options });
@@ -2433,14 +2813,15 @@ test("the index publisher annotates the index from the platform image labels and
     IMAGE_SOURCE: "https://github.com/groovemap-music/fixture-container",
     IMAGE_REVISION: "0123456789abcdef0123456789abcdef01234567",
     IMAGE_VERSION: "v1.2.3",
+    LAYOUT_DIRECTORY: "{layouts}",
   };
-  const digests = { "linux-amd64": amd64Build, "linux-arm64": arm64Build };
+  const layouts = { "linux-amd64": layoutIndex(amd64Build), "linux-arm64": layoutIndex(arm64Build) };
   const complete = syntheticImageIndex(MULTI_PLATFORM);
   const DESCRIPTION = "org.opencontainers.image.description";
   const run = (amd64, arm64) => runReleaseImageRuntime("Create and verify multi-platform image index", environment, {
     inspect: complete,
     planned: complete,
-    digests,
+    layouts,
     configs: { [amd64Build]: amd64, [arm64Build]: arm64 },
   });
   const without = (labels, key) => Object.fromEntries(Object.entries(labels).filter(([name]) => name !== key));
@@ -2489,13 +2870,14 @@ test("the index publisher reads the index digest from the buildx v0.39.1 metadat
     IMAGE_SOURCE: "https://github.com/groovemap-music/fixture-container",
     IMAGE_REVISION: "0123456789abcdef0123456789abcdef01234567",
     IMAGE_VERSION: "v1.2.3",
+    LAYOUT_DIRECTORY: "{layouts}",
   };
-  const digests = { "linux-amd64": amd64Build, "linux-arm64": arm64Build };
+  const layouts = { "linux-amd64": layoutIndex(amd64Build), "linux-arm64": layoutIndex(arm64Build) };
   const complete = syntheticImageIndex(MULTI_PLATFORM);
   const run = (options) => runReleaseImageRuntime("Create and verify multi-platform image index", environment, {
     inspect: complete,
     planned: complete,
-    digests,
+    layouts,
     configs: { [amd64Build]: imageConfig(IMAGE_LABELS), [arm64Build]: imageConfig(IMAGE_LABELS) },
     ...options,
   });
@@ -2503,14 +2885,14 @@ test("the index publisher reads the index digest from the buildx v0.39.1 metadat
   // The shape buildx v0.39.1 writes: the digest is only under containerimage.descriptor.
   const real = run({ metadata: buildxMetadata(image, indexDigest) });
   assert.equal(real.status, 0, real.stdout + real.stderr);
-  assert.equal(real.output, `digest=${indexDigest}\n`);
+  assert.match(real.output, new RegExp(`^digest=${indexDigest}$`, "m"));
   assert.equal(real.calls.length, 5);
   assert.equal(real.calls[4], `buildx imagetools inspect --raw ${image}@${indexDigest}`);
 
   // Older buildx releases report containerimage.digest, which is still accepted.
   const legacy = run({ metadata: { "containerimage.digest": indexDigest } });
   assert.equal(legacy.status, 0, legacy.stdout + legacy.stderr);
-  assert.equal(legacy.output, `digest=${indexDigest}\n`);
+  assert.match(legacy.output, new RegExp(`^digest=${indexDigest}$`, "m"));
 
   const failures = [
     [{ "image.name": image }, "did not report an immutable sha256 digest"],
@@ -2597,4 +2979,925 @@ test("stages declared test artifacts that exist and rejects symlinks inside them
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
+});
+
+// The step list ci.yml carried until 2026-12-14: hand-copied, on the runner's own Node, and missing
+// the two shared-validator test files the Justfile runs.
+const HAND_COPIED_CI = `name: CI
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@${"b".repeat(40)} # v7.0.1
+      - name: Validate syntax
+        run: |
+          node --check scripts/validate.mjs
+      - name: Run behavior tests
+        run: |
+          node --test scripts/validate.test.mjs
+          python3 scripts/signed-codecov.test.py
+      - name: Validate repository policy
+        run: node scripts/validate.mjs
+`;
+const LIVE_CI = readFileSync(resolve(ROOT, ".github/workflows/ci.yml"), "utf8");
+const LIVE_JUSTFILE = readFileSync(resolve(ROOT, "Justfile"), "utf8");
+
+test("repository CI installs the pinned toolchain and runs the same just check gate as contributors", () => {
+  assert.deepEqual(selfCiIssues(LIVE_CI, LIVE_JUSTFILE), []);
+  const issues = selfCiIssues(HAND_COPIED_CI, LIVE_JUSTFILE);
+  assert.ok(issues.includes("CI must install the .mise.toml toolchain with the pinned jdx/mise-action"), issues.join("\n"));
+  assert.ok(issues.includes("CI must run `just check`"), issues.join("\n"));
+  for (const command of ["node --check scripts/validate.mjs", "python3 scripts/signed-codecov.test.py", "node scripts/validate.mjs"]) {
+    assert.ok(issues.some((issue) => issue.endsWith(`not a hand-copied command: ${command}`)), command);
+  }
+});
+
+test("repository CI rejects a toolchain installed late, a gated or skippable check, and unknown recipes", () => {
+  const mise = LIVE_CI.match(/      - name: Install pinned repository tools\n(?:        .*\n)+/)[0];
+  const checkStep = "      - name: Run repository check\n        run: just check\n";
+  assert.ok(LIVE_CI.includes(mise) && LIVE_CI.includes(checkStep));
+  const late = LIVE_CI.replace(mise, "").replace(checkStep, checkStep + mise);
+  assert.deepEqual(selfCiIssues(late, LIVE_JUSTFILE), ["CI must install the .mise.toml toolchain before it runs `just check`"]);
+  assert.deepEqual(selfCiIssues(LIVE_CI.replace("          install: true\n", "          install: false\n"), LIVE_JUSTFILE), [
+    "CI's jdx/mise-action step must set install: true",
+  ]);
+  assert.deepEqual(selfCiIssues(LIVE_CI.replace(checkStep, checkStep.replace("        run:", "        if: false\n        run:")), LIVE_JUSTFILE), [
+    "CI's `just check` step must not be conditional",
+  ]);
+  assert.deepEqual(selfCiIssues(LIVE_CI.replace(checkStep, checkStep + "        continue-on-error: true\n"), LIVE_JUSTFILE), [
+    "CI must not continue past a failed step",
+  ]);
+  assert.deepEqual(selfCiIssues(LIVE_CI.replace("run: just hygiene --history", "run: just deploy"), LIVE_JUSTFILE), [
+    'CI step "Reject committed bytecode and local home paths" runs a recipe the Justfile does not define: deploy',
+  ]);
+  assert.deepEqual(selfCiIssues(LIVE_CI.replace("run: just check", "run: |\n          just check\n          true"), LIVE_JUSTFILE), [
+    'CI step "Run repository check" must run a Justfile recipe, not a hand-copied command: true',
+  ]);
+});
+
+test("just check runs every behavior test under scripts/", () => {
+  const testFiles = readdirSync(resolve(ROOT, "scripts"))
+    .filter((name) => /\.test\.(?:mjs|py)$/.test(name))
+    .map((name) => `scripts/${name}`);
+  assert.ok(testFiles.includes("scripts/validate-database-fixtures.test.py"));
+  assert.ok(testFiles.includes("scripts/validate-python-policy.test.py"));
+  assert.deepEqual(justfileTestCoverageIssues(LIVE_JUSTFILE, testFiles), []);
+
+  const dropped = LIVE_JUSTFILE.replace(/^.*scripts\/validate-python-policy\.test\.py\n/m, "");
+  assert.deepEqual(justfileTestCoverageIssues(dropped, testFiles), [
+    "Justfile: the test recipe does not run scripts/validate-python-policy.test.py",
+  ]);
+  assert.deepEqual(justfileTestCoverageIssues(LIVE_JUSTFILE.replace(/^check: test lint$/m, "check: lint"), testFiles), [
+    "Justfile: the check recipe must depend on test",
+  ]);
+});
+
+test("a shared validator made a no-op fails its behavior test, so just check fails in CI", () => {
+  const directory = mkdtempSync(resolve(tmpdir(), "noop-validators-"));
+  try {
+    cpSync(resolve(ROOT, "fixtures/database-fixtures"), resolve(directory, "fixtures/database-fixtures"), { recursive: true });
+    for (const [action, testFile] of [
+      ["validate-database-fixtures", "scripts/validate-database-fixtures.test.py"],
+      ["validate-python-policy", "scripts/validate-python-policy.test.py"],
+    ]) {
+      const actionDirectory = resolve(directory, ".github/actions", action);
+      mkdirSync(actionDirectory, { recursive: true });
+      cpSync(resolve(ROOT, ".github/actions", action, "action.yml"), resolve(actionDirectory, "action.yml"));
+      writeFileSync(resolve(actionDirectory, "validate.py"), "import sys\nsys.exit(0)\n");
+      mkdirSync(resolve(directory, "scripts"), { recursive: true });
+      cpSync(resolve(ROOT, testFile), resolve(directory, testFile));
+      const result = spawnSync("python3", ["-B", testFile], { cwd: directory, encoding: "utf8" });
+      assert.notEqual(result.status, 0, `${testFile} must fail against a no-op validator`);
+      assert.match(result.stderr, /AssertionError/, testFile);
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+// --- Shipped gates cannot be switched off (2026-12-14 ship-readiness finding F1) -------------------
+// The judge made 18 one-line edits to the reusable workflows; 14 passed both `node scripts/validate.mjs`
+// and this suite. The cases below run each guard's real program with bad input and replay each edit.
+
+const CI_PATH = ".github/workflows/reusable-ci.yml";
+const RELEASE_PATH = ".github/workflows/reusable-release.yml";
+
+function workflowStep(workflow, jobId, stepName) {
+  const job = parseWorkflowDefinition(workflow).jobs.find((candidate) => candidate.id === jobId);
+  const step = job?.steps.find((candidate) => candidate.name === stepName);
+  assert.ok(step, `${jobId} must contain ${stepName}`);
+  assert.equal(typeof step.run, "string", `${stepName} must run a program`);
+  return step;
+}
+
+// Run one step's program exactly as GitHub's `shell: bash` would, in a scratch working directory.
+function runWorkflowStep(workflow, jobId, stepName, environment, { files = {} } = {}) {
+  const directory = mkdtempSync(resolve(tmpdir(), "groovemap-gate-"));
+  try {
+    for (const [path, content] of Object.entries(files)) {
+      mkdirSync(dirname(resolve(directory, path)), { recursive: true });
+      writeFileSync(resolve(directory, path), content);
+    }
+    return spawnSync("bash", [...GITHUB_BASH, workflowStep(workflow, jobId, stepName).run], {
+      cwd: directory,
+      encoding: "utf8",
+      env: { ...process.env, GITHUB_OUTPUT: resolve(directory, "github-output"), ...environment },
+    });
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+const INTERFACE_STEP = "Validate interface and fail closed";
+const SHA = "0123456789abcdef0123456789abcdef01234567";
+const VALID_INTERFACE = {
+  LANGUAGE: "mixed",
+  RUST_COMPILER_CACHE: "auto",
+  SETUP_COMMAND: "just setup",
+  CHECK_COMMAND: "just check",
+  COVERAGE_COMMAND: "just coverage",
+  AUDIT_COMMAND: "just audit",
+  LICENSE_COMMAND: "just license-check",
+  SECRET_SCAN_COMMAND: "just secret-scan",
+  PACKAGE_COMMAND: "just build",
+  INSTALL_COMMAND: "just install-check",
+  COVERAGE_FILES: "coverage.xml",
+  BROWSER_COVERAGE_MAPPING: "",
+  E2E_SETUP_COMMAND: "",
+  E2E_INSTRUMENT_COMMAND: "",
+  E2E_COMMAND: "",
+  E2E_POST_COMMAND: "",
+  E2E_MATRIX: "false",
+  REQUIRES_PRIVATE_LIBRARY: "false",
+  EVENT_NAME: "pull_request",
+  PRIVATE_LIBRARY_CLIENT_ID: "",
+  PRIVATE_LIBRARY_PRIVATE_KEY: "",
+  PRIVATE_LIBRARY_REVISION: "",
+};
+const PRIVATE_LIBRARY = {
+  REQUIRES_PRIVATE_LIBRARY: "true",
+  PRIVATE_LIBRARY_CLIENT_ID: "synthetic-client",
+  PRIVATE_LIBRARY_PRIVATE_KEY: "synthetic-key-material",
+  PRIVATE_LIBRARY_REVISION: SHA,
+};
+const runInterface = (environment, workflow = REUSABLE_CI) =>
+  runWorkflowStep(workflow, "validate", INTERFACE_STEP, { ...VALID_INTERFACE, ...environment });
+
+test("the CI interface step exits non-zero on a blank required input", () => {
+  const accepted = runInterface({});
+  assert.equal(accepted.status, 0, accepted.stdout + accepted.stderr);
+  for (const name of [
+    "SETUP_COMMAND", "CHECK_COMMAND", "COVERAGE_COMMAND", "AUDIT_COMMAND", "LICENSE_COMMAND",
+    "SECRET_SCAN_COMMAND", "PACKAGE_COMMAND", "INSTALL_COMMAND", "COVERAGE_FILES",
+  ]) {
+    for (const blank of ["", "  \n\t"]) {
+      const rejected = runInterface({ [name]: blank });
+      assert.notEqual(rejected.status, 0, `${name}=${JSON.stringify(blank)}`);
+      assert.match(rejected.stdout, /required validation inputs must not be blank/, name);
+    }
+  }
+  for (const [environment, message] of [
+    [{ LANGUAGE: "go" }, /language must be python, rust, node, or mixed/],
+    [{ RUST_COMPILER_CACHE: "always" }, /rust-compiler-cache must be auto, on, or off/],
+    [{ E2E_COMMAND: "just e2e" }, /e2e-post-command is required/],
+  ]) {
+    const rejected = runInterface(environment);
+    assert.notEqual(rejected.status, 0, JSON.stringify(environment));
+    assert.match(rejected.stdout, message);
+  }
+});
+
+test("a fork pull request stops at the private library with a maintainer message and says so in the summary", () => {
+  const directory = mkdtempSync(resolve(tmpdir(), "groovemap-fork-"));
+  try {
+    const summary = resolve(directory, "summary.md");
+    const fork = { GITHUB_REPOSITORY: "example/public", GITHUB_STEP_SUMMARY: summary, PR_HEAD_REPO: "contributor/public" };
+    const rejected = runInterface({ ...PRIVATE_LIBRARY, PRIVATE_LIBRARY_PRIVATE_KEY: "", ...fork });
+    assert.notEqual(rejected.status, 0);
+    assert.match(rejected.stdout, /fork pull request cannot run the full gate.*maintainer must/);
+    assert.match(readFileSync(summary, "utf8"), /Fork pull request/);
+    // Without the private library the gate has nothing credentialed to skip: it runs, flagged in the summary.
+    const accepted = runInterface(fork);
+    assert.equal(accepted.status, 0, accepted.stdout + accepted.stderr);
+    // Same-repository pull requests, pushes and an absent head repository are never forks.
+    for (const environment of [{ ...fork, PR_HEAD_REPO: "example/public" }, { ...fork, PR_HEAD_REPO: "" }, { ...fork, EVENT_NAME: "push" }]) {
+      const ordinary = runInterface({ ...PRIVATE_LIBRARY, ...environment });
+      assert.equal(ordinary.status, 0, ordinary.stdout + ordinary.stderr);
+      assert.match(ordinary.stdout, /^(?![\s\S]*fork pull request)/);
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("the workflows never use pull_request_target and the fork flag reaches both Codecov uploads", () => {
+  assert.doesNotMatch(REUSABLE_CI, /pull_request_target/);
+  assert.match(REUSABLE_CI, /PR_HEAD_REPO: \$\{\{ github\.event\.pull_request\.head\.repo\.full_name \|\| '' \}\}/);
+  assert.equal(REUSABLE_CI.split("fork-pull-request != 'true' }}").length, 3);
+});
+
+test("both workflows' private-library guards exit non-zero on missing credentials or a mutable revision", () => {
+  const accepted = runInterface(PRIVATE_LIBRARY);
+  assert.equal(accepted.status, 0, accepted.stdout + accepted.stderr);
+  const releaseGuard = "Validate private-library inputs and fail closed";
+  const runGuards = (environment) => [
+    ["reusable-ci validate", runInterface({ ...PRIVATE_LIBRARY, ...environment })],
+    ...["build", "image"].map((job) => [
+      `reusable-release ${job}`,
+      runWorkflowStep(REUSABLE_RELEASE, job, releaseGuard, { ...PRIVATE_LIBRARY, ...environment }),
+    ]),
+  ];
+  for (const [label, result] of runGuards({})) assert.equal(result.status, 0, `${label}: ${result.stdout}`);
+  for (const [environment, message] of [
+    [{ PRIVATE_LIBRARY_CLIENT_ID: "" }, /private-library GitHub App credentials are required/],
+    [{ PRIVATE_LIBRARY_PRIVATE_KEY: "" }, /private-library GitHub App credentials are required/],
+    [{ PRIVATE_LIBRARY_REVISION: "main" }, /private-library-revision must be a full lowercase commit SHA/],
+    [{ PRIVATE_LIBRARY_REVISION: SHA.toUpperCase() }, /private-library-revision must be a full lowercase commit SHA/],
+  ]) {
+    for (const [label, result] of runGuards(environment)) {
+      assert.notEqual(result.status, 0, `${label}: ${JSON.stringify(environment)}`);
+      assert.match(result.stdout, message, label);
+    }
+  }
+});
+
+const IDENTITY_STEP = "Enforce version-tag trigger and repository identity";
+const VALID_IDENTITY = {
+  EVENT_NAME: "push",
+  REF: "refs/tags/v1.2.3",
+  REPOSITORY_NAME: "fixture-container",
+  ACTUAL_REPOSITORY_NAME: "fixture-container",
+  REVISION: SHA,
+  IMAGE_VARIANT: "",
+  ARTIFACT_VARIANT: "",
+  TAG_NAME: "v1.2.3",
+  PUBLISH_IMAGE: "true",
+  PLATFORMS: "linux/amd64",
+};
+const runIdentity = (environment, workflow = REUSABLE_RELEASE) =>
+  runWorkflowStep(workflow, "identity", IDENTITY_STEP, { ...VALID_IDENTITY, ...environment });
+
+test("the release identity step exits non-zero for anything but a pushed version tag of this repository", () => {
+  const accepted = runIdentity({});
+  assert.equal(accepted.status, 0, accepted.stdout + accepted.stderr);
+  for (const [environment, message] of [
+    [{ REF: "refs/heads/main", TAG_NAME: "main" }, /restricted to pushed version tags/],
+    [{ REF: "refs/heads/v1" }, /restricted to pushed version tags/],
+    [{ REF: "refs/tags/latest" }, /restricted to pushed version tags/],
+    [{ REF: "refs/tags/v0-do-not-ship", TAG_NAME: "v0-do-not-ship" }, /restricted to pushed version tags/],
+    [{ REF: "refs/tags/v9junk", TAG_NAME: "v9junk" }, /restricted to pushed version tags/],
+    [{ REF: "refs/tags/v1", TAG_NAME: "v1" }, /restricted to pushed version tags/],
+    [{ REF: "refs/tags/v1.2.3-", TAG_NAME: "v1.2.3-" }, /restricted to pushed version tags/],
+    [{ EVENT_NAME: "workflow_dispatch" }, /restricted to pushed version tags/],
+    [{ EVENT_NAME: "pull_request", REF: "refs/pull/7/merge" }, /restricted to pushed version tags/],
+    [{ ACTUAL_REPOSITORY_NAME: "another-repository" }, /repository-name must exactly match/],
+    [{ REVISION: SHA.slice(0, 12) }, /image revision must be a full lowercase commit SHA/],
+    [{ IMAGE_VARIANT: "Worker" }, /image-variant must be a lowercase OCI name suffix/],
+    [{ PLATFORMS: "linux/arm64" }, /platforms must be linux\/amd64 or linux\/amd64,linux\/arm64/],
+    [{ PLATFORMS: "linux/amd64,linux/arm64", PUBLISH_IMAGE: "false" }, /multi-platform platforms value requires publish-image/],
+  ]) {
+    const rejected = runIdentity(environment);
+    assert.notEqual(rejected.status, 0, JSON.stringify(environment));
+    assert.match(rejected.stdout, message, JSON.stringify(environment));
+  }
+});
+
+test("the release identity step accepts semver tags including a prerelease", () => {
+  for (const tag of ["v1.2.3", "v10.20.30-rc.1"]) {
+    const result = runIdentity({ REF: `refs/tags/${tag}`, TAG_NAME: tag });
+    assert.equal(result.status, 0, tag + result.stdout + result.stderr);
+  }
+});
+
+test("the release refuses a tag whose commit is not on the default branch", () => {
+  const step = workflowStep(REUSABLE_RELEASE, "build", "Require the tagged commit to be on the default branch").run;
+  const directory = mkdtempSync(resolve(tmpdir(), "groovemap-release-ancestry-"));
+  try {
+    const git = (...args) => {
+      const result = spawnSync("git", args, { cwd: resolve(directory, "work"), encoding: "utf8" });
+      assert.equal(result.status, 0, result.stderr);
+      return result.stdout.trim();
+    };
+    const init = (...args) => spawnSync("git", args, { cwd: directory, encoding: "utf8" });
+    init("init", "--bare", "--initial-branch=main", "origin.git");
+    init("clone", resolve(directory, "origin.git"), "work");
+    git("config", "user.email", "t@example.invalid");
+    git("config", "user.name", "t");
+    git("config", "commit.gpgsign", "false");
+    git("commit", "--allow-empty", "-m", "merged");
+    git("branch", "-M", "main");
+    git("push", "origin", "main");
+    const merged = git("rev-parse", "HEAD");
+    git("checkout", "-b", "unreviewed");
+    git("commit", "--allow-empty", "-m", "unreviewed");
+    git("push", "origin", "unreviewed");
+    const unmerged = git("rev-parse", "HEAD");
+    const run = (revision, branch = "main", checkedOut = revision) => {
+      git("checkout", "-q", "--detach", checkedOut);
+      return spawnSync("bash", [...GITHUB_BASH, step], {
+        cwd: resolve(directory, "work"),
+        encoding: "utf8",
+        env: { ...process.env, REVISION: revision, DEFAULT_BRANCH: branch },
+      });
+    };
+    assert.equal(run(merged).status, 0);
+    const rejected = run(unmerged);
+    assert.notEqual(rejected.status, 0);
+    assert.match(rejected.stdout, /reachable from main/);
+    assert.notEqual(run(merged, "").status, 0);
+    const moved = run(merged, "main", unmerged);
+    assert.notEqual(moved.status, 0);
+    assert.match(moved.stdout, /no longer points at the commit/);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+const CHECKSUM_STEP = "Verify checksums, notices, SBOM, and artifact set";
+const sha256 = (content) => createHash("sha256").update(content).digest("hex");
+const RELEASE_FILES = (() => {
+  const artifact = "synthetic release artifact\n";
+  return {
+    "dist/fixture-container.tar.gz": artifact,
+    "dist/THIRD_PARTY_NOTICES.json": "[]\n",
+    "dist/sbom.json": "{\"bomFormat\":\"CycloneDX\"}\n",
+    "dist/SHA256SUMS": `${sha256(artifact)}  fixture-container.tar.gz\n`,
+  };
+})();
+const VALID_CHECKSUM_ENVIRONMENT = {
+  CHECKSUMS_PATH: "dist/SHA256SUMS",
+  NOTICES_PATH: "dist/THIRD_PARTY_NOTICES.json",
+  SBOM_PATH: "dist/sbom.json",
+  ARTIFACT_PATH: "dist/fixture-container.tar.gz",
+};
+const runChecksums = (files, environment = {}, workflow = REUSABLE_RELEASE, job = "build") =>
+  runWorkflowStep(workflow, job, CHECKSUM_STEP, { ...VALID_CHECKSUM_ENVIRONMENT, ...environment }, { files });
+
+test("the release checksum step exits non-zero on a tampered artifact or missing evidence", () => {
+  for (const job of ["build", "publish"]) {
+    const accepted = runChecksums(RELEASE_FILES, {}, REUSABLE_RELEASE, job);
+    assert.equal(accepted.status, 0, job + accepted.stdout + accepted.stderr);
+    const tampered = runChecksums({ ...RELEASE_FILES, "dist/fixture-container.tar.gz": "replaced\n" }, {}, REUSABLE_RELEASE, job);
+    assert.notEqual(tampered.status, 0, job);
+  }
+  const without = (path) => Object.fromEntries(Object.entries(RELEASE_FILES).filter(([name]) => name !== path));
+  for (const [label, files, environment] of [
+    ["tampered artifact", { ...RELEASE_FILES, "dist/fixture-container.tar.gz": "replaced\n" }, {}],
+    ["artifact listed but missing", without("dist/fixture-container.tar.gz"), {}],
+    ["no checksum manifest", without("dist/SHA256SUMS"), {}],
+    ["empty checksum manifest", { ...RELEASE_FILES, "dist/SHA256SUMS": "" }, {}],
+    ["no legal notices", without("dist/THIRD_PARTY_NOTICES.json"), {}],
+    ["empty SBOM", { ...RELEASE_FILES, "dist/sbom.json": "" }, {}],
+    ["blank artifact path", RELEASE_FILES, { ARTIFACT_PATH: " \n" }],
+  ]) {
+    assert.notEqual(runChecksums(files, environment).status, 0, label);
+  }
+});
+
+test("the release checksum step checks content, not just that files exist", () => {
+  const artifact = "synthetic release artifact\n";
+  const wheel = "dist/fixture-1.0-py3-none-any.whl";
+  const sdist = "dist/fixture-1.0.tar.gz";
+  const manifest = (...names) => names.map((name) => `${sha256(artifact)}  ${name.replace("dist/", "")}\n`).join("");
+  const base = {
+    [wheel]: artifact,
+    [sdist]: artifact,
+    "dist/THIRD_PARTY_NOTICES.json": "[]\n",
+    "dist/sbom.json": "{\"bomFormat\":\"CycloneDX\"}\n",
+    "dist/SHA256SUMS": manifest(wheel, sdist),
+  };
+  const environment = { ARTIFACT_PATH: "dist/*.whl\ndist/*.tar.gz" };
+  for (const job of ["build", "publish"]) {
+    const ok = runChecksums(base, environment, REUSABLE_RELEASE, job);
+    assert.equal(ok.status, 0, job + ok.stdout + ok.stderr);
+    for (const [label, files, env] of [
+      ["manifest lists only the SBOM", { ...base, "dist/SHA256SUMS": `${sha256(base["dist/sbom.json"])}  sbom.json\n` }, environment],
+      ["one artifact missing from the manifest", { ...base, "dist/SHA256SUMS": manifest(wheel) }, environment],
+      ["SBOM is not JSON", { ...base, "dist/sbom.json": "not json, not an SBOM\n" }, environment],
+      ["SBOM is not CycloneDX", { ...base, "dist/sbom.json": "{\"bomFormat\":\"SPDX\"}\n" }, environment],
+      ["notice is not JSON", { ...base, "dist/THIRD_PARTY_NOTICES.json": "x\n" }, environment],
+      ["artifact pattern matches nothing", base, { ARTIFACT_PATH: "dist/*.nupkg" }],
+    ]) {
+      assert.notEqual(runChecksums(files, env, REUSABLE_RELEASE, job).status, 0, `${job}: ${label}`);
+    }
+  }
+});
+
+test("every caller-configured gate runs its input verbatim, unconditionally, under fail-fast bash", () => {
+  assert.deepEqual(gateStructureIssues(CI_PATH, REUSABLE_CI), []);
+  assert.deepEqual(gateStructureIssues(RELEASE_PATH, REUSABLE_RELEASE), []);
+  assert.deepEqual(failureSwallowingIssues(CI_PATH, REUSABLE_CI), []);
+  assert.deepEqual(failureSwallowingIssues(RELEASE_PATH, REUSABLE_RELEASE), []);
+  assert.equal(workflowStep(REUSABLE_CI, "validate", "Run dependency audit").run, "${{ inputs.audit-command }}");
+
+  const gate = "      - name: Run dependency audit\n        shell: bash\n";
+  assert.ok(REUSABLE_CI.includes(gate));
+  for (const [edit, expected] of [
+    [gate.replace("bash", "sh"), "Run dependency audit must use shell: bash"],
+    [gate.replace("        shell: bash\n", "        shell: bash\n        if: inputs.language != 'node'\n"), "Run dependency audit must run without a condition"],
+    [gate + "        timeout-minutes: 5\n", null],
+  ]) {
+    const issues = gateStructureIssues(CI_PATH, REUSABLE_CI.replace(gate, edit));
+    if (expected === null) assert.deepEqual(issues, []);
+    else assert.ok(issues.some((issue) => issue.endsWith(expected)), `${expected}\n${issues.join("\n")}`);
+  }
+  for (const run of ["just audit", "${{ inputs.audit-command }} || true", "${{ inputs.audit-command }}; true", "${{ inputs.check-command }}"]) {
+    const issues = gateStructureIssues(CI_PATH, REUSABLE_CI.replace("run: ${{ inputs.audit-command }}", `run: ${run}`));
+    assert.ok(issues.some((issue) => issue.includes("Run dependency audit must run exactly ${{ inputs.audit-command }}")), run);
+  }
+});
+
+test("only the declared credential cleanup may swallow a failure, and only declared zizmor findings are suppressed", () => {
+  const cleanup = '        run: if git config --global --get-regexp insteadof >/dev/null; then git config --global --remove-section "url.https://x-access-token:${APP_TOKEN}@github.com/groovemap-music/python-libraries"; fi';
+  assert.ok(REUSABLE_CI.includes(cleanup));
+  assert.ok(!cleanup.includes("||"));
+  const moved = REUSABLE_CI.replace(cleanup, `${cleanup} || true`).replace(
+    "run: ${{ inputs.license-command }}",
+    "run: |\n          ${{ inputs.license-command }} || :",
+  );
+  assert.ok(failureSwallowingIssues(CI_PATH, moved).some((issue) => issue.endsWith("must not swallow a failure: ${{ inputs.license-command }} || :")));
+  const renamed = REUSABLE_CI.replaceAll(cleanup, `${cleanup} || true`).replace(
+    "      - name: Remove private Git credentials\n        if: always() && inputs.requires-private-library\n",
+    "      - name: Tidy up\n        if: always() && inputs.requires-private-library\n",
+  );
+  assert.notEqual(renamed, REUSABLE_CI);
+  assert.ok(failureSwallowingIssues(CI_PATH, renamed).some((issue) => issue.includes("must not swallow a failure")));
+  for (const swallow of ["set +e", "just audit || exit 0", "just audit || true # tolerated"]) {
+    const issues = failureSwallowingIssues(CI_PATH, REUSABLE_CI.replace("run: ${{ inputs.audit-command }}", `run: |\n          ${swallow}`));
+    assert.ok(issues.some((issue) => issue.includes("must not swallow a failure")), swallow);
+  }
+
+  const suppression = "        # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data\n";
+  assert.ok(REUSABLE_CI.includes(`${suppression}        run: \${{ inputs.audit-command }}\n`));
+  for (const source of [
+    REUSABLE_CI.replace("        run: |\n          set -euo pipefail\n", `${suppression}        run: |\n          set -euo pipefail\n`),
+    REUSABLE_CI.replace(suppression, suppression.replace("template-injection", "artipacked")),
+    REUSABLE_CI.replace(suppression, "        # zizmor: ignore[template-injection]\n"),
+  ]) {
+    assert.notEqual(source, REUSABLE_CI);
+    assert.ok(failureSwallowingIssues(CI_PATH, source).some((issue) => issue.includes("undeclared zizmor suppression")));
+  }
+});
+
+test("the private-library token is read-only, rewrites only python-libraries, and its cleanup cannot fail silently", () => {
+  const rewrite = 'url."https://x-access-token:${APP_TOKEN}@github.com/groovemap-music/python-libraries".insteadOf "https://github.com/groovemap-music/python-libraries"';
+  for (const [name, source, count] of [["ci", REUSABLE_CI, 2], ["release", readFileSync(resolve(ROOT, ".github/workflows/reusable-release.yml"), "utf8"), 2]]) {
+    assert.equal(source.split("create-github-app-token@").length - 1, count, name);
+    assert.equal(source.split("          permission-contents: read\n").length - 1, count, `${name} mints contents:read only`);
+    assert.equal(source.split(rewrite).length - 1, count, `${name} rewrites only python-libraries`);
+    assert.ok(!source.includes('insteadOf "https://github.com/"'), `${name} must not rewrite all of github.com`);
+    assert.ok(!/remove-section[^\n]*\|\|/.test(source), `${name} cleanup must not swallow failure`);
+  }
+});
+
+test("just check lints every workflow offline with pinned actionlint, shellcheck, and zizmor", () => {
+  const mise = readFileSync(resolve(ROOT, ".mise.toml"), "utf8");
+  assert.deepEqual(workflowLintIssues(LIVE_JUSTFILE, mise), []);
+  assert.deepEqual(workflowLintIssues(LIVE_JUSTFILE.replace(/^check: test lint$/m, "check: test"), mise), [
+    "Justfile: the check recipe must depend on lint",
+  ]);
+  for (const [from, to] of [
+    ["zizmor --offline --no-progress .github", "zizmor --no-progress .github"],
+    ["zizmor --offline --no-progress .github", "-zizmor --offline --no-progress .github"],
+    ['actionlint -shellcheck="$(command -v shellcheck)" -pyflakes=', "actionlint -shellcheck= -pyflakes="],
+    ["for tool in actionlint shellcheck zizmor;", "for tool in actionlint zizmor;"],
+  ]) {
+    assert.ok(LIVE_JUSTFILE.includes(from), from);
+    const issues = workflowLintIssues(LIVE_JUSTFILE.replace(from, to), mise);
+    assert.ok(issues.some((issue) => issue.startsWith("Justfile: the lint recipe must run exactly")), to);
+  }
+  for (const tool of ["actionlint", "shellcheck", "zizmor"]) {
+    assert.deepEqual(workflowLintIssues(LIVE_JUSTFILE, mise.replace(new RegExp(`^${tool} = .*$`, "m"), `${tool} = "latest"`)), [
+      `.mise.toml: ${tool} must be pinned to an exact version`,
+    ]);
+  }
+});
+
+// Each edit from the finding, applied to the live workflow. `static` edits must be reported by the
+// repository validator; `runtime` edits must turn a guard's rejection of bad input into a pass, which
+// the runtime cases above then fail on.
+const replaceOnce = (source, from, to) => {
+  assert.equal(source.split(from).length, 2, `mutation anchor must occur exactly once: ${from}`);
+  return source.replace(from, to);
+};
+const MUTATIONS = [
+  ["M1 continue-on-error on the check step", CI_PATH, (s) => replaceOnce(s,
+    "      - name: Run format, lint, type, test, and contract checks\n",
+    "      - name: Run format, lint, type, test, and contract checks\n        continue-on-error: true\n"), { static: true }],
+  ["M2 audit command || true", CI_PATH, (s) => replaceOnce(s,
+    "run: ${{ inputs.audit-command }}\n", "run: ${{ inputs.audit-command }} || true\n"), { static: true }],
+  ["M3 hygiene script || true", CI_PATH, (s) => replaceOnce(s,
+    '"${hygiene_source}/publication-hygiene.py" ${hygiene_range[@]+"${hygiene_range[@]}"}\n',
+    '"${hygiene_source}/publication-hygiene.py" ${hygiene_range[@]+"${hygiene_range[@]}"} || true\n'), { static: true }],
+  ["M5 continue-on-error on the validate job", CI_PATH, (s) => replaceOnce(s,
+    "  validate:\n    name: Required validation\n",
+    "  validate:\n    name: Required validation\n    continue-on-error: true\n"), { static: true }],
+  ["M7 tag guard || became &&", RELEASE_PATH, (s) => replaceOnce(s,
+    '"${EVENT_NAME}" != "push" || ! "${REF}"', '"${EVENT_NAME}" != "push" && ! "${REF}"'),
+    { runtime: (workflow) => runIdentity({ REF: "refs/heads/main", TAG_NAME: "main" }, workflow) }],
+  ["M8 checksum check || true", RELEASE_PATH, (s) => replaceInJob(s, "build",
+    'sha256sum --check "${checksum_file}")\n', 'sha256sum --check "${checksum_file}" || true)\n'),
+    { static: true, runtime: (workflow) => runChecksums({ ...RELEASE_FILES, "dist/fixture-container.tar.gz": "replaced\n" }, {}, workflow) }],
+  ["M9 secret scan if: false", CI_PATH, (s) => replaceOnce(s,
+    "      - name: Scan repository and history for secrets\n",
+    "      - name: Scan repository and history for secrets\n        if: false\n"), { static: true }],
+  ["M10 fail_ci_if_error: false on both uploads", CI_PATH, (s) => {
+    const failCi = /fail_ci_if_error: \$\{\{ [^\n]*fork-pull-request != 'true' \}\}/g;
+    assert.equal(s.match(failCi).length, 2);
+    return s.replace(failCi, "fail_ci_if_error: false");
+  }, { static: true }],
+  ["M11 missing private-library credentials no longer exit 1", CI_PATH, (s) => replaceOnce(s,
+    "no reduced gate is available\"\n              exit 1\n", "no reduced gate is available\"\n"),
+    { runtime: (workflow) => runInterface({ ...PRIVATE_LIBRARY, PRIVATE_LIBRARY_PRIVATE_KEY: "" }, workflow) }],
+  ["M12 blank required input no longer exit 1", CI_PATH, (s) => replaceOnce(s,
+    "must not be blank\"\n              exit 1\n", "must not be blank\"\n"),
+    { runtime: (workflow) => runInterface({ AUDIT_COMMAND: " " }, workflow) }],
+  ["M13 Validate tagged source deleted", RELEASE_PATH, (s) => {
+    const deleted = s.replace(/      - name: Validate tagged source\n(?:        .*\n)+\n/, "");
+    assert.notEqual(deleted, s);
+    return deleted;
+  }, { static: true }],
+  ["M14 attest release artifacts if: false", RELEASE_PATH, (s) => replaceOnce(s,
+    "      - name: Attest release artifacts\n", "      - name: Attest release artifacts\n        if: false\n"), { static: true }],
+  ["M17 if: always() removed from Required result", CI_PATH, (s) => replaceOnce(s,
+    "    name: Required result\n    if: always()\n", "    name: Required result\n"), { static: true }],
+  ["M18 package step body replaced by 'true'", CI_PATH, (s) => replaceOnce(s,
+    "run: ${{ inputs.package-command }}\n", "run: 'true'\n"), { static: true }],
+];
+
+test("each edit that switched a shipped gate off is now rejected", () => {
+  const live = { [CI_PATH]: REUSABLE_CI, [RELEASE_PATH]: REUSABLE_RELEASE };
+  assert.equal(MUTATIONS.length, 14);
+  for (const [label, path, mutate, { static: reported = false, runtime }] of MUTATIONS) {
+    const mutated = mutate(live[path]);
+    assert.notEqual(mutated, live[path], label);
+    const issues = workflowContractIssues(path, mutated);
+    if (reported) assert.notDeepEqual(issues, [], `${label} must be reported by the validator`);
+    else assert.ok(runtime, `${label} needs a static or runtime check`);
+    if (runtime) {
+      const guarded = runtime(live[path]);
+      const disabled = runtime(mutated);
+      assert.notEqual(guarded.status, 0, `${label}: the live guard must reject the bad input`);
+      assert.equal(disabled.status, 0, `${label}: the edit must let the bad input through, or this case proves nothing`);
+    }
+  }
+});
+
+// --- Caller code never runs with signing or publishing rights (2026-12-14 ship-readiness finding F5) ---
+// One release job used to install dependencies, run the caller's checks and release command, then
+// attest and push, all holding attestations, id-token, and packages write. A compromised dependency
+// could push to GHCR or attest bytes it chose. The build jobs now hold contents: read and hand off
+// files and OCI layouts; only jobs that run no caller code hold the publishing scopes.
+
+const PUBLISHING_SCOPES = "    permissions:\n      attestations: write\n      contents: read\n      id-token: write\n      packages: write\n";
+const READ_ONLY = "    permissions:\n      contents: read\n";
+
+// The workflow as it stood before the split: one top-level grant that every job inherited.
+function inheritedGrant(workflow) {
+  const stripped = workflow.replace(/^    permissions:(?: \{\})?\n(?:      [a-z-]+: [a-z]+\n)*/gm, "");
+  return stripped.replace(
+    "permissions: {}\n\njobs:",
+    "permissions:\n  attestations: write\n  contents: read\n  id-token: write\n  packages: write\n\njobs:",
+  );
+}
+
+test("no release job that runs caller commands holds a signing or publishing scope", () => {
+  const live = parseWorkflowDefinition(REUSABLE_RELEASE);
+  assert.deepEqual(live.permissions, {});
+  const permissions = Object.fromEntries(live.jobs.map((job) => [job.id, job.permissions]));
+  assert.deepEqual(permissions, {
+    identity: {},
+    build: { contents: "read" },
+    publish: { attestations: "write", contents: "read", "id-token": "write" },
+    "github-release": { contents: "write" },
+    "publish-image": { attestations: "write", contents: "read", "id-token": "write", packages: "write" },
+    image: { contents: "read" },
+    "image-index": { attestations: "write", contents: "read", "id-token": "write", packages: "write" },
+  });
+  for (const job of live.jobs) {
+    const runsCallerCode = job.steps.some((step) => /inputs\.[a-z0-9-]+-command/.test(step.run ?? ""));
+    const writes = Object.values(job.permissions).includes("write");
+    assert.ok(!(runsCallerCode && writes), `${job.id} must not both run caller commands and hold write access`);
+  }
+  assert.deepEqual(privilegeIssues(RELEASE_PATH, REUSABLE_RELEASE, { requireJobPermissions: true }), []);
+  assert.deepEqual(privilegeIssues(CI_PATH, REUSABLE_CI), []);
+
+  // The finding's shape: every job inherits the publishing scopes, so the caller's code runs with them.
+  const inherited = inheritedGrant(REUSABLE_RELEASE);
+  assert.notEqual(inherited, REUSABLE_RELEASE);
+  const issues = workflowContractIssues(RELEASE_PATH, inherited);
+  for (const expected of [
+    "the workflow must default to permissions: {} so every job states its own",
+    "job build must declare its own permissions",
+    "job build runs caller commands, so it must not hold write access: attestations, id-token, packages",
+    "job image runs caller commands, so it must not hold write access: attestations, id-token, packages",
+  ]) {
+    assert.ok(issues.includes(`${RELEASE_PATH}: ${expected}`), `${expected}\n${issues.join("\n")}`);
+  }
+
+  const cases = [
+    // The build job regains the publishing scopes.
+    [replaceInJob(REUSABLE_RELEASE, "build", READ_ONLY, PUBLISHING_SCOPES), "job build runs caller commands, so it must not hold write access"],
+    [replaceInJob(REUSABLE_RELEASE, "image", READ_ONLY, "    permissions: write-all\n"), "job image runs caller commands, so it must not hold write access: write-all"],
+    // A publishing job runs a caller command, installs the caller's tools, or builds the caller's image.
+    [
+      replaceInJob(REUSABLE_RELEASE, "publish", "      - name: Attest release artifacts\n",
+        "      - name: Regenerate release artifacts\n        shell: bash\n        run: ${{ inputs.release-command }}\n\n      - name: Attest release artifacts\n"),
+      "job publish runs caller commands, so it must not hold write access",
+    ],
+    [
+      replaceInJob(REUSABLE_RELEASE, "publish-image", "      - name: Log in to GHCR\n",
+        "      - name: Set up pinned repository tools\n        uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0\n\n      - name: Log in to GHCR\n"),
+      "job publish-image holds write access, so it must not run jdx/mise-action",
+    ],
+    [
+      replaceInJob(REUSABLE_RELEASE, "image-index", "      - name: Log in to GHCR\n",
+        "      - name: Check out tagged source\n        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n        with:\n          persist-credentials: false\n\n      - name: Log in to GHCR\n"),
+      "job image-index holds write access, so it must not run actions/checkout",
+    ],
+    // A publishing job trusts a name or digest that a job running caller code computed.
+    [
+      replaceInJob(REUSABLE_RELEASE, "publish-image", "${{ needs.identity.outputs.image-name }}\n          tags:", "${{ needs.build.outputs.image-name }}\n          tags:"),
+      "job publish-image holds write access, so it must not trust outputs of build, which runs caller commands",
+    ],
+    // A job without its own block falls back to the workflow default.
+    [replaceInJob(REUSABLE_RELEASE, "publish", "    permissions:\n      attestations: write\n", "    perms:\n      attestations: write\n"), "job publish must declare its own permissions"],
+  ];
+  for (const [source, expected] of cases) {
+    assert.notEqual(source, REUSABLE_RELEASE, expected);
+    const found = workflowContractIssues(RELEASE_PATH, source);
+    assert.ok(found.some((issue) => issue.includes(expected)), `${expected}\n${found.join("\n")}`);
+  }
+
+  // Reusable CI inherits contents: read; granting it a write scope is caught the same way.
+  const ciWrite = REUSABLE_CI.replace("permissions:\n  contents: read\n", "permissions:\n  contents: read\n  id-token: write\n");
+  assert.notEqual(ciWrite, REUSABLE_CI);
+  assert.ok(privilegeIssues(CI_PATH, ciWrite).includes(`${CI_PATH}: job validate runs caller commands, so it must not hold write access: id-token`));
+});
+
+test("every checkout keeps the job token off disk", () => {
+  const ci = readFileSync(resolve(ROOT, ".github/workflows/ci.yml"), "utf8");
+  for (const [path, workflow] of [[CI_PATH, REUSABLE_CI], [RELEASE_PATH, REUSABLE_RELEASE], [".github/workflows/ci.yml", ci]]) {
+    assert.deepEqual(checkoutCredentialIssues(path, workflow), [], path);
+    const persisted = workflow.replace("          persist-credentials: false\n", "");
+    assert.notEqual(persisted, workflow, path);
+    assert.equal(checkoutCredentialIssues(path, persisted).length, 1, path);
+    assert.match(checkoutCredentialIssues(path, persisted)[0], /must set persist-credentials: false$/);
+    const enabled = workflow.replace("          persist-credentials: false\n", "          persist-credentials: true\n");
+    assert.equal(checkoutCredentialIssues(path, enabled).length, 1, path);
+  }
+  const unnamed = REUSABLE_RELEASE.replace(
+    "      - name: Check out tagged source\n        uses: actions/checkout@",
+    "      - uses: actions/checkout@",
+  );
+  assert.notEqual(unnamed, REUSABLE_RELEASE);
+  assert.ok(checkoutCredentialIssues(RELEASE_PATH, unnamed).includes(`${RELEASE_PATH}: every actions/checkout step must be a named step`));
+});
+
+test("the publishing jobs verify the handoff with the build jobs' programs and push only what was verified", () => {
+  assert.deepEqual(releaseHandoffIssues(RELEASE_PATH, REUSABLE_RELEASE), []);
+  const cases = [
+    [replaceInJob(REUSABLE_RELEASE, "publish", 'test -s "${SBOM_PATH}"\n', ""), "must verify release files with the same program"],
+    [replaceInJob(REUSABLE_RELEASE, "build", "            groovemap-release-handoff.txt\n", ""), "must hand off its release files under the groovemap-release-handoff.txt root"],
+    [replaceInJob(REUSABLE_RELEASE, "build", "          retention-days: 1\n", "          retention-days: 30\n"), "must hand off its release files under the groovemap-release-handoff.txt root"],
+    [replaceInJob(REUSABLE_RELEASE, "build", "            ${{ inputs.notices-path }}\n", ""), "must hand off every file in inputs.notices-path"],
+    [replaceInJob(REUSABLE_RELEASE, "publish", "          path: ${{ github.workspace }}\n", "          path: ${{ runner.temp }}/release\n"), "must restore the handed-off release files into the workspace"],
+    [replaceInJob(REUSABLE_RELEASE, "publish", '!= "${expected}"', '== "${expected}"'), "must check the release handoff marker before attesting"],
+    [
+      replaceInJob(REUSABLE_RELEASE, "image-index", "              fail(f\"the {subject} image manifest has no BuildKit provenance attestation\")\n", "              pass\n"),
+      "every image layout check must run the same program",
+    ],
+    [REUSABLE_RELEASE.replace("      - name: Verify linux/arm64 image layout\n", "      - name: Inspect linux/arm64 image layout\n"), "image-index is missing the image layout check: Verify linux/arm64 image layout"],
+    [replaceInJob(REUSABLE_RELEASE, "publish-image", "          path: ${{ runner.temp }}/image-layout\n", "          path: ${{ runner.temp }}/other\n"), "must download the image layout the build job handed off"],
+    [replaceInJob(REUSABLE_RELEASE, "publish-image", "if digest != build_digest:", "if not digest:"), "must push exactly the verified image layout"],
+  ];
+  for (const [source, expected] of cases) {
+    assert.notEqual(source, REUSABLE_RELEASE, expected);
+    const issues = workflowContractIssues(RELEASE_PATH, source);
+    assert.ok(issues.some((issue) => issue.includes(expected)), `${expected}\n${issues.join("\n")}`);
+  }
+});
+
+test("the release refuses release paths that the handoff could not restore inside the workspace", () => {
+  const step = "Require workspace-relative release paths";
+  const valid = {
+    ARTIFACT_PATH: "dist/*.whl\ndist/SHA256SUMS\n  dist/fixture.tar.gz  \n",
+    CHECKSUMS_PATH: "dist/SHA256SUMS",
+    NOTICES_PATH: "dist/THIRD_PARTY_NOTICES.json",
+    SBOM_PATH: "dist/sbom.json",
+  };
+  const accepted = runWorkflowStep(REUSABLE_RELEASE, "identity", step, valid);
+  assert.equal(accepted.status, 0, accepted.stdout + accepted.stderr);
+  for (const [environment, message] of [
+    [{ ARTIFACT_PATH: "/home/runner/dist/app.whl" }, /relative to the workspace/],
+    [{ ARTIFACT_PATH: "dist/app.whl\n../outside/app.whl" }, /relative to the workspace/],
+    [{ ARTIFACT_PATH: "dist/../../escape" }, /relative to the workspace/],
+    [{ ARTIFACT_PATH: "~/dist/app.whl" }, /relative to the workspace/],
+    [{ ARTIFACT_PATH: "dist\\app.whl" }, /relative to the workspace/],
+    [{ CHECKSUMS_PATH: "/tmp/SHA256SUMS" }, /relative to the workspace/],
+    [{ SBOM_PATH: "dist/../../sbom.json" }, /relative to the workspace/],
+    [{ ARTIFACT_PATH: " \n\t" }, /artifact-path must name at least one release file/],
+    [{ NOTICES_PATH: " " }, /must not be blank/],
+  ]) {
+    const rejected = runWorkflowStep(REUSABLE_RELEASE, "identity", step, { ...valid, ...environment });
+    assert.notEqual(rejected.status, 0, JSON.stringify(environment));
+    assert.match(rejected.stdout, message, JSON.stringify(environment));
+  }
+});
+
+test("the publish job attests only the handoff this release's build job wrote", () => {
+  const mark = workflowStep(REUSABLE_RELEASE, "build", "Mark the release handoff root").run;
+  const verify = workflowStep(REUSABLE_RELEASE, "publish", "Verify the release handoff").run;
+  const identity = { ARTIFACT_NAME: "fixture-container-v1.2.3", REVISION: SHA };
+  const directory = mkdtempSync(resolve(tmpdir(), "groovemap-release-handoff-"));
+  const run = (program, environment) => spawnSync("bash", [...GITHUB_BASH, program], {
+    cwd: directory,
+    encoding: "utf8",
+    env: { ...process.env, ...identity, ...environment },
+  });
+  const marker = resolve(directory, "groovemap-release-handoff.txt");
+  try {
+    assert.equal(run(mark, {}).status, 0);
+    assert.equal(readFileSync(marker, "utf8"), `artifact-name=fixture-container-v1.2.3\nrevision=${SHA}\n`);
+    const again = run(mark, {});
+    assert.notEqual(again.status, 0, "a caller file at the marker path must not be overwritten");
+    assert.match(again.stdout, /already exists in the workspace/);
+
+    for (const environment of [{ REVISION: "f".repeat(40) }, { ARTIFACT_NAME: "fixture-container-v1.2.4" }]) {
+      const rejected = run(verify, environment);
+      assert.notEqual(rejected.status, 0, JSON.stringify(environment));
+      assert.match(rejected.stdout, /not this release's build output/);
+      assert.ok(existsSync(marker));
+    }
+    const accepted = run(verify, {});
+    assert.equal(accepted.status, 0, accepted.stdout + accepted.stderr);
+    assert.ok(!existsSync(marker), "the marker must not reach the retained artifact");
+    const missing = run(verify, {});
+    assert.notEqual(missing.status, 0);
+    assert.match(missing.stdout, /not this release's build output/);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+const INTERFACES = readFileSync(resolve(ROOT, "docs/interfaces.md"), "utf8");
+const CHANGELOG = readFileSync(resolve(ROOT, "CHANGELOG.md"), "utf8");
+const WORKFLOW_SOURCES = { "reusable-ci.yml": REUSABLE_CI, "reusable-release.yml": REUSABLE_RELEASE };
+
+test("the interface guide's input and secret tables match each reusable workflow's declarations", () => {
+  for (const [workflow, source] of Object.entries(WORKFLOW_SOURCES)) {
+    assert.deepEqual(interfaceTableIssues(INTERFACES, workflow, source), [], workflow);
+  }
+  const ci = (documentation, source = REUSABLE_CI) => interfaceTableIssues(documentation, "reusable-ci.yml", source);
+
+  const dropped = replaceOnce(INTERFACES, "| `coverage-flags` | string | no | `unit` | Codecov flags for the generic upload |\n", "");
+  assert.deepEqual(ci(dropped), ["inputs table for reusable-ci.yml: workflow input coverage-flags is missing from the table"]);
+
+  const wrongDefault = replaceOnce(INTERFACES, "| `coverage-flags` | string | no | `unit` |", "| `coverage-flags` | string | no | `e2e` |");
+  assert.match(ci(wrongDefault).join("\n"), /coverage-flags must read string \| no \| `unit`/);
+
+  const wrongRequired = replaceOnce(INTERFACES, "| `upload-codecov` | boolean | no | `false` |", "| `upload-codecov` | boolean | yes | `false` |");
+  assert.match(ci(wrongRequired).join("\n"), /upload-codecov must read boolean \| no \| `false`/);
+
+  const undeclared = replaceOnce(INTERFACES, "| `runner` | string | no | `ubuntu-24.04` | runner label for every job |\n",
+    "| `runner` | string | no | `ubuntu-24.04` | runner label for every job |\n| `retired-input` | string | no | empty | gone |\n");
+  assert.deepEqual(ci(undeclared), ["inputs table for reusable-ci.yml: retired-input is not declared by the workflow"]);
+
+  // A new workflow input fails until the table lists it.
+  const widened = replaceOnce(REUSABLE_CI, "      runner:\n", "      new-input:\n        description: New.\n        required: false\n        default: \"\"\n        type: string\n      runner:\n");
+  assert.deepEqual(ci(INTERFACES, widened), ["inputs table for reusable-ci.yml: workflow input new-input is missing from the table"]);
+
+  const secretDropped = replaceOnce(INTERFACES, "| `CODECOV_TOKEN` | no | Codecov upload token, with `upload-codecov` |\n", "");
+  assert.deepEqual(ci(secretDropped), ["secrets table for reusable-ci.yml: workflow secret CODECOV_TOKEN is missing from the table"]);
+});
+
+test("the interface guide opens with minimal Python, Rust and Node callers pinned to a released commit", () => {
+  const live = minimalCallerIssues(INTERFACES, REUSABLE_CI, CHANGELOG);
+  assert.deepEqual(live.issues, []);
+  assert.equal(live.pins.length, 1);
+  const [sha, version] = live.pins[0].split(" # ");
+  // The tag is present in a full clone, which CI checks out; a shallow local clone cannot confirm it.
+  const tagged = spawnSync("git", ["rev-parse", "--verify", "--quiet", `refs/tags/${version}^{commit}`], { cwd: ROOT, encoding: "utf8" });
+  if (tagged.status === 0) assert.equal(tagged.stdout.trim(), sha, `${version} must point to the documented SHA`);
+
+  const issues = (documentation) => minimalCallerIssues(documentation, REUSABLE_CI, CHANGELOG).issues;
+  const pythonCaller = INTERFACES.slice(INTERFACES.indexOf("<!-- minimal-caller: python -->"), INTERFACES.indexOf("<!-- minimal-caller: rust -->"));
+
+  const placeholder = INTERFACES.replace(pythonCaller, pythonCaller.replace(`@${sha} # ${version}`, "@<40-character-sha> # vX.Y.Z"));
+  assert.match(issues(placeholder).join("\n"), /minimal python caller: pin must be a full lowercase commit SHA/);
+  assert.match(issues(placeholder).join("\n"), /minimal callers must share one pin/);
+
+  const unreleased = INTERFACES.replaceAll(`# ${version}`, "# v9.9.9");
+  assert.ok(issues(unreleased).includes("minimal python caller: v9.9.9 is not a released version in CHANGELOG.md"));
+
+  const optional = INTERFACES.replace(pythonCaller, pythonCaller.replace("      coverage-files: coverage.xml\n", "      coverage-files: coverage.xml\n      upload-codecov: true\n"));
+  assert.deepEqual(issues(optional), ["minimal python caller: supplies optional input upload-codecov; a minimal caller supplies only required inputs"]);
+
+  const missing = INTERFACES.replace(pythonCaller, pythonCaller.replace("      audit-command: just audit\n", ""));
+  assert.ok(issues(missing).includes("minimal python caller: does not supply required input audit-command"));
+
+  const undocumentedRecipe = INTERFACES.replace(pythonCaller, pythonCaller.replace("just secret-scan", "just gitleaks"));
+  assert.deepEqual(issues(undocumentedRecipe), ["minimal python caller: secret-scan-command runs gitleaks, which is not a shared Justfile capability"]);
+
+  const badCoverage = INTERFACES.replace(pythonCaller, pythonCaller.replace("coverage-files: coverage.xml", "coverage-files: ../coverage.xml"));
+  assert.ok(issues(badCoverage).some((issue) => issue.startsWith("minimal python caller: ") && /coverage/.test(issue)));
+
+  // The guide must open with them, not bury them after the prose.
+  const buried = INTERFACES.replace("## Quick start\n", "## Background\n\nProse.\n\n## Quick start\n");
+  assert.ok(issues(buried).includes("the interface guide must open with a ## Quick start section"));
+  assert.ok(issues(buried).includes("minimal python caller: must be in the Quick start section"));
+
+  const removed = INTERFACES.replace("<!-- minimal-caller: node -->", "");
+  assert.ok(issues(removed).includes("minimal node caller: missing <!-- minimal-caller: node --> followed by a yaml block"));
+});
+
+test("every complete caller in the documentation is accepted by the workflow it calls", () => {
+  assert.deepEqual(documentedCallerIssues("docs/interfaces.md", INTERFACES, WORKFLOW_SOURCES), []);
+  const renamed = replaceOnce(INTERFACES, "      coverage-flags: python,javascript,e2e,explorer\n", "      codecov-flags: python,javascript,e2e,explorer\n");
+  assert.match(documentedCallerIssues("docs/interfaces.md", renamed, WORKFLOW_SOURCES).join("\n"), /reusable-ci\.yml caller: undeclared workflow input: codecov-flags/);
+  const release = replaceOnce(INTERFACES, "      repository-name: catalog-api\n", "      repository: catalog-api\n");
+  const releaseIssues = documentedCallerIssues("docs/interfaces.md", release, WORKFLOW_SOURCES).join("\n");
+  assert.match(releaseIssues, /reusable-release\.yml caller: undeclared workflow input: repository/);
+  assert.match(releaseIssues, /required workflow input is missing or blank: repository-name/);
+
+  assert.deepEqual(parseCallerInputs("jobs:\n  ci:\n    with:\n      a: x # note\n      b: true\n      c: |\n        one\n        two\n      d: >-\n        [1,\n        2]\n").inputs,
+    { a: "x", b: true, c: "one\ntwo\n", d: "[1, 2]" });
+});
+
+test("every automation uses: line in the documentation pins @<sha> # vX.Y.Z", () => {
+  assert.deepEqual(documentedPinIssues("docs/interfaces.md", INTERFACES), []);
+  for (const line of [
+    "- uses: groovemap-music/automation/.github/actions/validate-database-fixtures@<full-commit-sha>",
+    "    uses: groovemap-music/automation/.github/workflows/reusable-release.yml@0123456789abcdef0123456789abcdef01234567",
+    "    uses: groovemap-music/automation/.github/workflows/reusable-ci.yml@v0.1.0",
+  ]) {
+    assert.deepEqual(documentedPinIssues("x.md", line), ["x.md:1: automation uses: must pin @<40-character sha> # vX.Y.Z"], line);
+  }
+  assert.deepEqual(documentedPinIssues("x.md", "uses: groovemap-music/automation/.github/workflows/reusable-ci.yml@<40-character-sha> # vX.Y.Z"), []);
+});
+
+test("every docs page is listed in the documentation index", () => {
+  const index = readFileSync(resolve(ROOT, "docs/README.md"), "utf8");
+  const pages = readdirSync(resolve(ROOT, "docs")).filter((name) => name.endsWith(".md")).sort();
+  assert.ok(pages.includes("signed-codecov-cli.md"));
+  assert.deepEqual(docsIndexIssues(index, pages, extractLinks), []);
+  const withoutCodecov = index.split("\n").filter((line) => !line.includes("(signed-codecov-cli.md)")).join("\n");
+  assert.deepEqual(docsIndexIssues(withoutCodecov, pages, extractLinks), [
+    "docs/README.md: docs/signed-codecov-cli.md is missing from the documentation index",
+  ]);
+});
+
+test("the publication-hygiene documentation states the step's one network access", () => {
+  const step = parseWorkflowDefinition(REUSABLE_CI).jobs.find((job) => job.id === "validate")
+    .steps.find((candidate) => candidate.name === "Reject committed bytecode and local home paths");
+  assert.match(step.raw, /fetch --quiet --depth=1 --no-tags \\\n\s*"https:\/\/github\.com\/\$\{HYGIENE_SOURCE_REPOSITORY\}\.git" "\$\{HYGIENE_SOURCE_SHA\}"/);
+  assert.match(step.raw, /HYGIENE_SOURCE_SHA: \$\{\{ job\.workflow_sha \}\}/);
+  const section = INTERFACES.slice(INTERFACES.indexOf("### Publication hygiene"), INTERFACES.indexOf("### Run publication hygiene locally"));
+  assert.doesNotMatch(section, /no network access/);
+  assert.match(section, /Its one network access is an\nunauthenticated fetch of the scanning script/);
+  assert.match(section, /`job\.workflow_sha`/);
+});
+
+test("reusable CI interface step rejects every event outside the supported allow-list", () => {
+  const step = parseWorkflowDefinition(REUSABLE_CI)
+    .jobs.find((job) => job.id === "validate")
+    .steps.find((candidate) => candidate.name === INTERFACE_STEP);
+  assert.ok(step.raw.includes("EVENT_NAME: ${{ github.event_name }}"));
+  const allowed = /case "\$\{EVENT_NAME\}" in\n\s+([a-z_|]+\)) ;;/.exec(step.raw);
+  assert.ok(allowed, "event allow-list case is missing");
+  assert.deepEqual(
+    allowed[1].slice(0, -1).split("|").sort(),
+    ["merge_group", "pull_request", "push", "schedule", "workflow_dispatch"],
+  );
+  for (const event of ["pull_request", "push", "merge_group", "workflow_dispatch", "schedule"]) {
+    assert.equal(runInterface({ EVENT_NAME: event }).status, 0, event);
+  }
+  for (const event of ["pull_request_target", "workflow_run", "issue_comment", ""]) {
+    const rejected = runInterface({ EVENT_NAME: event });
+    assert.notEqual(rejected.status, 0, event);
+    assert.match(rejected.stdout, /::error::reusable CI does not run on the .* event/);
+    assert.ok(rejected.stdout.includes(`the ${event} event`), event);
+  }
+});
+
+test("reusable CI exposes timeout-minutes (number, default 45) and no caller-command job hard-codes a limit", () => {
+  const workflow = REUSABLE_CI;
+  assert.match(workflow, /^      timeout-minutes:\n(?:        .*\n)*?        default: 45\n        type: number$/m);
+  const definition = parseWorkflowDefinition(REUSABLE_CI);
+  for (const id of ["validate", "browser-e2e"]) {
+    const job = definition.jobs.find((candidate) => candidate.id === id);
+    assert.match(job.raw, /^    timeout-minutes: \$\{\{ inputs\.timeout-minutes >= 1 && inputs\.timeout-minutes <= 120 && inputs\.timeout-minutes \|\| 45 \}\}$/m, id);
+  }
+  assert.doesNotMatch(workflow, /^    timeout-minutes: 45$/m);
+  const validate = definition.jobs.find((candidate) => candidate.id === "validate");
+  assert.match(validate.raw, /steps:\n      - name: Validate timeout-minutes\n/);
+  assert.match(validate.raw, /timeout-minutes must be a whole number from 1 to 120/);
 });

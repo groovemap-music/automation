@@ -1,6 +1,7 @@
 version: 2
 updates:
   - package-ecosystem: github-actions
+    # `directory: /` alone reads .github/workflows and a root action.yml, never the composite actions.
     directories:
       - /
       - /.github/actions/*
@@ -9,6 +10,9 @@ updates:
       day: monday
     labels: [dependencies, github-actions]
     open-pull-requests-limit: 5
+    # Let a new action release age a week before it is proposed, so a compromised one can be pulled.
+    cooldown:
+      default-days: 7
     groups:
       actions-security:
         applies-to: security-updates

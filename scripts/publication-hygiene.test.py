@@ -89,18 +89,90 @@ class ClassificationTests(unittest.TestCase):
         self.assertEqual(hygiene.classify_content(("file://" + MAC_PATH).encode()), ["home-path-macos"])
         self.assertEqual(hygiene.classify_content(f'"{WINDOWS_PATH.replace(chr(92), chr(92) * 2)}"'.encode()), ["home-path-windows"])
 
+    def test_paths_in_flags_assignments_json_and_log_lines(self):
+        # Each shape passed as clean before the lookbehind, separator and end-of-name rules were fixed.
+        mac, linux = "/" + "Us" + "ers", "/" + "ho" + "me"
+        for shape, sample, label in (
+            ("compiler flag", f"CFLAGS=-I{mac}/{NAME}/include -O2\n", "home-path-macos"),
+            ("linker flag", f"LDFLAGS=-L{linux}/{NAME}/lib\n", "home-path-linux"),
+            ("name ends the value", f"HOME={mac}/{NAME}\n", "home-path-macos"),
+            ("name ends the file", f"HOME={linux}/{NAME}", "home-path-linux"),
+            ("name before a quote", f'cwd = "{mac}/{NAME}"\n', "home-path-macos"),
+            ("name ends a sentence", f"It lives in {linux}/{NAME}.\n", "home-path-linux"),
+            ("JSON escaped slashes", '{"cwd": "' + f"{mac}/{NAME}/app".replace("/", "\\/") + '"}\n', "home-path-macos"),
+            ("JSON in JSON", '"{\\"cwd\\": \\"' + f"{linux}/{NAME}".replace("/", "\\\\/") + '\\"}"\n', "home-path-linux"),
+            ("glued to a word", f"error at{mac}/{NAME}/app/main.py:3\n", "home-path-macos"),
+            ("relative-looking prefix", f"docs{linux}/{NAME}/x\n", "home-path-linux"),
+            ("Windows compiler flag", f"-IC:\\{'Us' + 'ers'}\\{NAME}\\include", "home-path-windows"),
+            ("Windows name ends the value", f"USERPROFILE=C:\\{'Us' + 'ers'}\\{NAME}\n", "home-path-windows"),
+        ):
+            with self.subTest(shape=shape):
+                self.assertEqual(hygiene.classify_content(sample.encode()), [label])
+
+    def test_web_url_paths_are_not_home_paths_but_file_urls_are(self):
+        mac, linux = "/" + "Us" + "ers", "/" + "ho" + "me"
+        for sample in (
+            f"https://example.invalid{linux}/{NAME}/page\n",
+            f"see <http://example.invalid:8080{mac}/{NAME}>\n",
+            '"' + f"https://example.invalid{linux}/about".replace("/", "\\/") + '"\n',
+        ):
+            with self.subTest(sample=sample):
+                self.assertEqual(hygiene.classify_content(sample.encode()), [])
+        self.assertEqual(hygiene.classify_content(f"file://{linux}/{NAME}\n".encode()), ["home-path-linux"])
+        query = f"https://example.invalid/open?path={mac}/{NAME}/x\n"
+        self.assertEqual(hygiene.classify_content(query.encode()), ["home-path-macos"], "a query value is not a URL path")
+        both = f"https://example.invalid{linux}/a then {linux}/{NAME}/x\n"
+        self.assertEqual(hygiene.classify_content(both.encode()), ["home-path-linux"], "a URL does not hide a later leak")
+
+    def test_utf16_and_utf32_text_is_decoded_before_scanning(self):
+        for encoding in ("utf-16", "utf-16-le", "utf-16-be", "utf-32"):
+            for label, path in (("home-path-macos", MAC_PATH), ("home-path-linux", LINUX_PATH), ("home-path-windows", WINDOWS_PATH)):
+                with self.subTest(encoding=encoding, label=label):
+                    self.assertEqual(hygiene.classify_content(f"see {path} for details\r\n".encode(encoding)), [label])
+        clean = "./" + "ho" + "me/guide/index.md and https://example.invalid/" + "Us" + "ers/" + NAME + "\n"
+        self.assertEqual(hygiene.classify_content(clean.encode("utf-16")), [], "decoded text keeps the text rules")
+
+    def test_a_byte_order_mark_does_not_hide_the_raw_bytes(self):
+        for bom in (b"\xff\xfe", b"\xfe\xff", b"\xff\xfe\x00\x00"):
+            with self.subTest(bom=bom):
+                self.assertEqual(hygiene.classify_content(bom + f"see {LINUX_PATH}\n".encode()), ["home-path-linux"])
+
+    def test_only_web_url_paths_are_exempt(self):
+        mac, linux = "/" + "Us" + "ers", "/" + "ho" + "me"
+        for scheme in ("ssh", "sftp", "smb", "nfs", "vscode", "ftp", "x-unknown"):
+            with self.subTest(scheme=scheme):
+                self.assertEqual(hygiene.classify_content(f"{scheme}://host{linux}/{NAME}/x\n".encode()), ["home-path-linux"])
+                self.assertEqual(hygiene.classify_content(f"{scheme}://host{mac}/{NAME}\n".encode()), ["home-path-macos"])
+        for scheme in ("http", "https", "HTTPS"):
+            with self.subTest(scheme=scheme):
+                self.assertEqual(hygiene.classify_content(f"{scheme}://host{linux}/{NAME}/x\n".encode()), [])
+
+    def test_binary_content_embeds_two_byte_paths_at_either_alignment(self):
+        for encoding in ("utf-16-le", "utf-16-be"):
+            for padding in (b"\x00\x01", b"\x00\x01\x02"):
+                with self.subTest(encoding=encoding, odd=len(padding) % 2 == 1):
+                    data = padding + LINUX_PATH.encode(encoding) + b"\x00\x00"
+                    self.assertEqual(hygiene.classify_content(data), ["home-path-linux"])
+
+    def test_binary_content_matches_a_name_at_the_end_of_a_string(self):
+        path = "/".join(["", "Us" + "ers", NAME])
+        self.assertEqual(hygiene.classify_content(b"\x00\x01z\x41" + path.encode() + b"\x00"), ["home-path-macos"])
+
     def test_binary_content_matches_without_a_leading_delimiter(self):
         self.assertEqual(hygiene.classify_content(b"\x00\x01z\x41" + MAC_PATH.encode() + b"\x00"), ["home-path-macos"])
 
     def test_relative_paths_placeholders_and_dots_are_not_home_paths(self):
         for sample in (
-            "docs/" + "ho" + "me/guide/index.md",
+            "./" + "ho" + "me/guide/index.md",
+            "../" + "ho" + "me/" + NAME + "/x",
+            "~/" + "Us" + "ers/" + NAME + "/x",
             "/".join(["", "ho" + "me", "<name>", "x"]),
             "/".join(["", "Us" + "ers", "$USER", "x"]),
             "/".join(["", "ho" + "me", "{user}", "x"]),
             "/".join(["", "ho" + "me", "..", "x"]),
+            "/".join(["", "ho" + "me", ".."]),
             "/".join(["", "ho" + "me"]) + "/",
-            "/".join(["", "ho" + "me", NAME]),
+            "/".join(["", "ho" + "me"]) + " directory",
             "plain prose with no paths",
         ):
             with self.subTest(sample=sample):
@@ -117,6 +189,9 @@ class ClassificationTests(unittest.TestCase):
                 f"C:\\{'Us' + 'ers'}\\{account}\\project\\x.py",
                 f"C:/{'Us' + 'ers'}/{account}/project/x.py",
                 f"C:\\\\{'Us' + 'ers'}\\\\{account}\\\\x",
+                f"/{'Us' + 'ers'}/{account}",
+                f"/{'ho' + 'me'}/{account}.",
+                f"C:\\{'Us' + 'ers'}\\{account} and more",
             ):
                 for data in (f"see {path}\n".encode(), b"\x00\x01z\x41" + path.encode() + b"\x00"):
                     with self.subTest(path=path, binary=b"\0" in data):
@@ -361,9 +436,9 @@ class HistoryTests(unittest.TestCase):
 
 class AllowlistTests(unittest.TestCase):
     def test_default_allowlist_is_empty_and_optional(self):
-        self.assertEqual(hygiene.load_allowlist("/nonexistent/allowlist", required=False), set())
+        self.assertEqual(hygiene.load_allowlist("/nonexistent/allowlist", required=False), hygiene.Allowlist())
         shipped = (ROOT / hygiene.ALLOWLIST_NAME).read_text(encoding="utf-8")
-        self.assertEqual(hygiene.load_allowlist(str(ROOT / hygiene.ALLOWLIST_NAME), required=True), set(), shipped)
+        self.assertEqual(hygiene.load_allowlist(str(ROOT / hygiene.ALLOWLIST_NAME), required=True), hygiene.Allowlist(), shipped)
 
     def test_an_exact_path_is_exempt_in_the_worktree_and_in_history(self):
         repo = Repository(self)
@@ -394,6 +469,66 @@ class AllowlistTests(unittest.TestCase):
                 result = check(repo.path)
                 self.assertEqual(result.returncode, 2)
                 self.assertIn("exact repository-relative path", result.stderr)
+
+    def service_account_repository(self):
+        repo = Repository(self)
+        home = "/".join(["", "ho" + "me", "service-account"])
+        repo.commit("image", {"Dockerfile": f"FROM scratch\nENV HOME={home} \\\n    APP={home}/app\n", "notes.txt": f"{LINUX_PATH}\n"})
+        return repo
+
+    def test_a_declared_service_account_is_exempt_by_name_not_by_file(self):
+        repo = self.service_account_repository()
+        result = check(repo.path, "--history")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("home-path-linux in worktree: Dockerfile", result.stderr)
+        self.assertIn("account: <name>", result.stderr)
+        (repo.path / hygiene.ALLOWLIST_NAME).write_text("# reviewed: the image's service user\naccount: service-account\n", encoding="utf-8")
+        result = check(repo.path, "--history")
+        self.assertEqual(result.returncode, 1, "a person's home path in another file still fails")
+        self.assertNotIn("Dockerfile", result.stderr)
+        self.assertIn("home-path-linux in worktree: notes.txt", result.stderr)
+        git(repo.path, "rm", "--quiet", "notes.txt")
+        git(repo.path, "commit", "--quiet", "-m", "remove")
+        result = check(repo.path)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("allowlist entries: 0; declared accounts: 1", result.stdout)
+
+    def test_a_declared_account_does_not_hide_a_person_in_the_same_file(self):
+        repo = Repository(self)
+        home = "/".join(["", "ho" + "me", "service-account"])
+        repo.commit("image", {"Dockerfile": f"ENV HOME={home}\nCOPY {LINUX_PATH} /app\n"})
+        (repo.path / hygiene.ALLOWLIST_NAME).write_text("account: service-account\n", encoding="utf-8")
+        result = check(repo.path)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("home-path-linux in worktree: Dockerfile", result.stderr)
+
+    def test_a_declared_account_is_exact_and_a_whole_segment(self):
+        accounts = frozenset({"service-account"})
+        for prefix, label in (("/" + "ho" + "me/", "home-path-linux"), ("/" + "Us" + "ers/", "home-path-macos"), ("C:\\" + "Us" + "ers\\", "home-path-windows")):
+            with self.subTest(prefix=prefix):
+                self.assertEqual(hygiene.classify_content(f"{prefix}service-account/x".encode(), accounts), [])
+                self.assertEqual(hygiene.classify_content(f"{prefix}service-account".encode(), accounts), [])
+                for near in ("service-accounts", "Service-account", "service-account.d", "service"):
+                    self.assertEqual(hygiene.classify_content(f"{prefix}{near}/x".encode(), accounts), [label], near)
+        self.assertEqual(hygiene.classify_content(b"\x00" + ("/" + "ho" + "me/service-account").encode() + b"\x00", accounts), [])
+        windows = "C:\\" + "Us" + "ers\\"
+        self.assertEqual(hygiene.classify_content(f"{windows}service-account and more".encode(), accounts), ["home-path-windows"],
+                         "a declared Windows account ends where a Windows profile name ends")
+        self.assertEqual(hygiene.classify_content(f"{windows}service-account Smith\\x".encode(), accounts), ["home-path-windows"])
+        self.assertEqual(hygiene.classify_content(f'"{windows}service-account"'.encode(), accounts), [])
+
+    def test_malformed_account_declarations_are_rejected(self):
+        repo = Repository(self)
+        repo.commit("clean", {"README.md": "synthetic\n"})
+        for entry in ("account:", "account: two names", "account: a/b", "account: ..", "account: $USER"):
+            with self.subTest(entry=entry):
+                (repo.path / hygiene.ALLOWLIST_NAME).write_text(entry + "\n", encoding="utf-8")
+                result = check(repo.path)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("must declare one account name", result.stderr)
+        (repo.path / hygiene.ALLOWLIST_NAME).write_text("account:service-account\naccount:  other_name \n", encoding="utf-8")
+        allowlist = hygiene.load_allowlist(str(repo.path / hygiene.ALLOWLIST_NAME), required=True)
+        self.assertEqual(allowlist, hygiene.Allowlist(frozenset(), frozenset({"service-account", "other_name"})))
 
     def test_an_explicit_allowlist_must_exist(self):
         repo = Repository(self)
@@ -490,6 +625,119 @@ def hygiene_cache(repo):
 
 def outcome(result):
     return result.returncode, result.stdout, result.stderr
+
+
+class PullRequestAllowlistTests(unittest.TestCase):
+    """A pull request reads the allowlist from its base commit, so it cannot exempt its own findings."""
+
+    def base_repo(self, allowlist=None, **files):
+        repo = Repository(self)
+        content = {"README.md": "synthetic\n", **files}
+        if allowlist is not None:
+            content[hygiene.ALLOWLIST_NAME] = allowlist
+        base = repo.commit("base", content)
+        git(repo.path, "checkout", "--quiet", "-b", "topic")
+        return repo, base
+
+    def review(self, repo, base, *extra):
+        return check(repo.path, "--base", base, "--head", "HEAD", "--allowlist-base", base, *extra)
+
+    def test_a_pull_request_that_adds_a_leak_and_its_allowlist_entry_fails(self):
+        repo, base = self.base_repo()
+        repo.commit("leak and exemption", {"notes.txt": f"{MAC_PATH}\n", hygiene.ALLOWLIST_NAME: "notes.txt\n"})
+        self.assertEqual(check(repo.path, "--base", base, "--head", "HEAD").returncode, 0, "the tree's own file still exempts it")
+        result = self.review(repo, base)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("in worktree: notes.txt (exempted only by an allowlist entry this pull request adds)", result.stderr)
+        self.assertIn("::warning title=Publication hygiene allowlist::this pull request adds allowlist entry notes.txt", result.stdout)
+        self.assertNotIn(NAME, result.stdout + result.stderr)
+
+    def test_a_leak_changed_in_the_range_fails_even_when_the_entry_was_added_in_a_later_commit(self):
+        repo, base = self.base_repo(notes_old="synthetic\n")
+        repo.commit("leak", {"notes.txt": f"{MAC_PATH}\n"})
+        repo.commit("exempt", {hygiene.ALLOWLIST_NAME: "notes.txt\n"})
+        repo.commit("hide", remove=("notes.txt",))
+        result = self.review(repo, base)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("notes.txt (exempted only by an allowlist entry this pull request adds)", result.stderr)
+
+    def test_an_added_account_does_not_exempt_a_file_the_pull_request_changes(self):
+        repo, base = self.base_repo()
+        repo.commit("account", {"Dockerfile": "ENV HOME=" + LINUX_PATH.rsplit("/", 2)[0] + "\n", hygiene.ALLOWLIST_NAME: f"account: {NAME}\n"})
+        result = self.review(repo, base)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("account: " + NAME, result.stdout)
+
+    def test_an_entry_for_an_existing_reviewed_leak_only_warns(self):
+        repo, base = self.base_repo(**{"docs/example.md": f"{MAC_PATH}\n"})
+        repo.commit("exempt", {hygiene.ALLOWLIST_NAME: "docs/example.md\n"})
+        self.assertEqual(check(repo.path, "--base", base, "--head", "HEAD").returncode, 0)
+        strict = check(repo.path, "--base", base, "--head", "HEAD", "--allowlist", str(repo.path / "missing"))
+        self.assertEqual(strict.returncode, 2)
+        result = self.review(repo, base)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("this pull request adds allowlist entry docs/example.md", result.stdout)
+        self.assertIn("docs/example.md exists before this pull request", result.stdout)
+        self.assertIn("allowlist read from base", result.stdout)
+        self.assertNotIn(NAME, result.stdout + result.stderr)
+
+    def test_entries_already_on_the_base_apply_and_do_not_warn(self):
+        repo, base = self.base_repo(allowlist="docs/example.md\n", **{"docs/example.md": f"{MAC_PATH}\n"})
+        repo.commit("edit the exempt file", {"docs/example.md": f"{MAC_PATH}\nmore\n"})
+        result = self.review(repo, base)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("::warning", result.stdout)
+        self.assertIn("allowlist entries: 1", result.stdout)
+
+    def test_a_removed_entry_stops_applying_only_after_it_is_reviewed(self):
+        repo, base = self.base_repo(allowlist="docs/example.md\n", **{"docs/example.md": f"{MAC_PATH}\n"})
+        repo.commit("drop the entry", {hygiene.ALLOWLIST_NAME: ""})
+        self.assertEqual(self.review(repo, base).returncode, 0, "the base file is the reviewed one")
+        self.assertEqual(check(repo.path, "--base", base, "--head", "HEAD").returncode, 1)
+
+    def test_a_base_without_the_file_is_an_empty_allowlist(self):
+        repo, base = self.base_repo()
+        repo.commit("no change", {"docs/a.md": "synthetic\n"})
+        result = self.review(repo, base)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"has no {hygiene.ALLOWLIST_NAME}", result.stdout)
+        self.assertIn("allowlist entries: 0", result.stdout)
+        repo.commit("leak", {"notes.txt": f"{MAC_PATH}\n"})
+        self.assertEqual(self.review(repo, base).returncode, 1)
+
+    def test_an_unresolvable_base_fails_closed_and_a_zero_base_is_empty(self):
+        repo, base = self.base_repo()
+        repo.commit("allow", {hygiene.ALLOWLIST_NAME: "notes.txt\n", "notes.txt": f"{MAC_PATH}\n"})
+        missing = check(repo.path, "--base", base, "--head", "HEAD", "--allowlist-base", "1" * 40)
+        self.assertEqual(missing.returncode, 2)
+        self.assertIn("allowlist base revision is not a commit", missing.stderr)
+        zeros = check(repo.path, "--base", "0" * 40, "--head", "HEAD", "--allowlist-base", "0" * 40)
+        self.assertEqual(zeros.returncode, 1)
+        self.assertIn("exempted only by an allowlist entry this pull request adds", zeros.stderr)
+
+    def test_push_mode_reads_the_trees_own_allowlist(self):
+        repo, base = self.base_repo()
+        head = repo.commit("reviewed exemption", {"notes.txt": f"{MAC_PATH}\n", hygiene.ALLOWLIST_NAME: "notes.txt\n"})
+        result = check(repo.path, "--base", base, "--head", head)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("::warning", result.stdout)
+        self.assertIn("allowlist entries: 1", result.stdout)
+
+    def test_the_option_needs_a_range_and_excludes_other_allowlist_sources(self):
+        repo, base = self.base_repo()
+        for args in (("--allowlist-base", base), ("--history", "--allowlist-base", base), ("--base", base, "--allowlist-base", base, "--allowlist", "x")):
+            with self.subTest(args):
+                self.assertEqual(check(repo.path, *args).returncode, 2)
+
+    def test_the_hosted_step_applies_the_base_allowlist_on_pull_requests_only(self):
+        automation = Automation(self)
+        repo, base = self.base_repo()
+        head = repo.commit("leak and exemption", {"notes.txt": f"{MAC_PATH}\n", hygiene.ALLOWLIST_NAME: "notes.txt\n"})
+        pull = run_step(automation, repo, EVENT="pull_request", PR_BASE=base, PR_HEAD=head)
+        self.assertEqual(pull.returncode, 1, pull.stderr)
+        self.assertIn("exempted only by an allowlist entry this pull request adds", pull.stderr)
+        push = run_step(automation, repo, EVENT="push", PUSH_BEFORE=base, PUSH_AFTER=head)
+        self.assertEqual(push.returncode, 0, push.stderr)
 
 
 class LocalRecipeTests(unittest.TestCase):
@@ -701,6 +949,29 @@ class WorkflowStepTests(unittest.TestCase):
         ):
             self.assertIn(expected, block)
         self.assertNotIn("if:", block, "every caller runs the check")
+
+
+class EvidenceTests(unittest.TestCase):
+    def test_each_reported_leak_shape_fails_a_history_scan(self):
+        mac, linux = "/" + "Us" + "ers", "/" + "ho" + "me"
+        shapes = {
+            "path in prose": (f"see {mac}/{NAME}/project/file.txt\n".encode(), "home-path-macos"),
+            "compiler flag": (f"CFLAGS=-I{mac}/{NAME}/include -O2\n".encode(), "home-path-macos"),
+            "linker flag": (f"LDFLAGS=-L{linux}/{NAME}/lib\n".encode(), "home-path-linux"),
+            "name ends the value": (f"HOME={mac}/{NAME}\n".encode(), "home-path-macos"),
+            "JSON escaped slashes": (('{"cwd": "' + f"{mac}/{NAME}/app".replace("/", "\\/") + '"}\n').encode(), "home-path-macos"),
+            "glued to a word": (f"error at{mac}/{NAME}/app/main.py:3\n".encode(), "home-path-macos"),
+            "UTF-16 text": (f"see {mac}/{NAME}/project/file.txt\n".encode("utf-16"), "home-path-macos"),
+        }
+        for shape, (content, label) in shapes.items():
+            with self.subTest(shape=shape):
+                repo = Repository(self)
+                sha = repo.commit("leak", {"leak.txt": content})
+                repo.commit("remove", remove=("leak.txt",))
+                result = check(repo.path, "--history")
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(f"{label} in {sha[:12]}: leak.txt", result.stderr)
+                self.assertNotIn(NAME, result.stdout + result.stderr)
 
 
 class CommandLineTests(unittest.TestCase):

@@ -6,10 +6,11 @@ default:
 setup:
     mise install
 
-check: test
+check: test lint
     node --check scripts/validate.mjs
     node --check scripts/validate.test.mjs
     node --check scripts/workflow-contract.mjs
+    node --check scripts/interface-docs.mjs
     PYTHONPYCACHEPREFIX=.build/pycache python3 -m py_compile .github/actions/validate-database-fixtures/validate.py
     PYTHONPYCACHEPREFIX=.build/pycache python3 -m py_compile .github/actions/validate-python-policy/validate.py
     PYTHONPYCACHEPREFIX=.build/pycache python3 -m py_compile scripts/publication-hygiene.py
@@ -23,6 +24,14 @@ test:
     PYTHONPYCACHEPREFIX=.build/pycache python3 scripts/validate-python-policy.test.py
     PYTHONPYCACHEPREFIX=.build/pycache python3 scripts/signed-codecov.test.py
     PYTHONPYCACHEPREFIX=.build/pycache python3 scripts/publication-hygiene.test.py
+    PYTHONPYCACHEPREFIX=.build/pycache python3 scripts/shared-scripts.test.py
+
+# Lint every workflow and composite action offline with the .mise.toml-pinned linters. actionlint
+# silently skips its shell checks when shellcheck is missing, so a missing linter fails here instead.
+lint:
+    for tool in actionlint shellcheck zizmor; do command -v "$tool" >/dev/null || { echo "$tool is required; run just setup" >&2; exit 1; }; done
+    actionlint -shellcheck="$(command -v shellcheck)" -pyflakes=
+    zizmor --offline --no-progress .github
 
 # Preview the next version from conventional commits; changes nothing.
 # Commitizen comes from mise (.mise.toml), so the recipe runs it through `mise exec` and needs no mise activation.
@@ -37,3 +46,4 @@ bump:
 # Reject tracked bytecode and absolute user-home paths in the worktree and in every commit.
 hygiene *args:
     python3 -B scripts/publication-hygiene.py {{args}}
+

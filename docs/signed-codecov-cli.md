@@ -27,8 +27,11 @@ Click 8.5.0; release 11.3.1 instead excludes the security fix for its Click depe
 Click's changed default handling loses automatic SHA and other metadata fallbacks. The workflow
 therefore supplies supported action overrides from the actual checked-out Git HEAD and GitHub
 event: branch, repository, git service, run ID/URL and actual PR number. Unit and browser files,
-flags, tokens, `disable_search` and `fail_ci_if_error` retain their existing meaning. Browser jobs
-receive the same actual checkout SHA as the validation job; it is not inferred from an unrelated
+flags, tokens, `disable_search` and `fail_ci_if_error` retain their existing meaning. On
+`pull_request` events the commit is the pull request's head SHA (passed through an environment
+variable and checked to be a parent of the checked-out merge commit), not the temporary merge
+commit; other events use the checked-out HEAD. On a fork pull request the branch is `owner:branch`, Codecov's tokenless-upload convention for forks. Browser jobs
+receive the same SHA as the validation job; it is not inferred from an unrelated
 workflow SHA. Tokenless fixtures demonstrate parsing and coverage collection only; required
 consumer PR and pushed-main jobs must prove actual signed uploads.
 

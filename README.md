@@ -13,7 +13,7 @@ not change it.
 
 ## Development
 
-Install the pinned tools, then run the complete credential-free gate:
+Use a full clone (not `--depth`; in a shallow one run `git fetch --unshallow`). Install the pinned tools, which include Python 3.14.7, then run the complete credential-free gate:
 
 ```bash
 mise install
@@ -22,9 +22,13 @@ just check
 
 `just check` uses only Node.js and Python standard-library APIs. It validates syntax, runs behavior
 tests, checks Markdown links, verifies legal and governance files, enforces immutable action
-references, checks Dependabot coverage, and scans the current tree for common private-material
+references, checks that Dependabot covers every workflow and composite action and that each action
+is pinned at one revision everywhere, and scans the current tree for common private-material
 patterns. It does not access organization secrets, call GitHub APIs, publish artifacts, or change
 external state.
+
+CI runs the same `just check` on the same pinned tools, so a green local run and a green CI run
+mean the same thing.
 
 Python callers can also pin the credential-free
 [`validate-database-fixtures`](docs/interfaces.md#composite-actions) composite action to reject new
@@ -33,10 +37,19 @@ unspecced Neo4j and PostgreSQL pytest fixtures before running their repository-o
 ## Using it from a caller repository
 
 Add a workflow that calls a reusable workflow at a full commit revision, and pass your own
-`just` recipes as inputs. Copy a complete, working caller from the
-[interface guide](docs/interfaces.md): [pull-request CI](docs/interfaces.md#pull-request-ci) and
-[tag release](docs/interfaces.md#tag-release). Your repository must expose the recipes named in the
-[Justfile capability contract](docs/justfile-contract.md).
+`just` recipes as inputs. The [quick start](docs/interfaces.md#quick-start) opens the interface
+guide with a minimal Python, Rust and Node caller pinned to `v0.1.0`, followed by a table of every
+input of [pull-request CI](docs/interfaces.md#reusable-ci-inputs) and
+[tag release](docs/interfaces.md#tag-release-inputs). Your repository must expose the recipes named
+in the [Justfile capability contract](docs/justfile-contract.md).
+
+### Moving your pin
+
+Reviewed revisions of `main` are tagged `vMAJOR.MINOR.PATCH`; each tag names one commit and carries
+that version's notes from [CHANGELOG.md](CHANGELOG.md). Keep pinning the full SHA, which
+`git rev-parse <tag>^{commit}` gives you. Before moving a pin, read every version between the one
+your pin contains and the one you move to, and do each **Caller action required** in the same
+change.
 
 ## Release image build caching
 

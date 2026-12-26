@@ -13,7 +13,9 @@ repository-neutral, explicit, and testable.
 6. Add a note under `## Unreleased` / `### Release notes` in [CHANGELOG.md](CHANGELOG.md) for a change
    callers notice. When a caller that changes nothing else would now fail, end the note's title with
    `(breaking)`, give it a paragraph starting **Caller action required.**, and mark the commit
-   breaking with `!` before its colon or a `BREAKING CHANGE:` footer.
+   breaking with `!` before its colon or a `BREAKING CHANGE:` footer. `just check` fails a commit
+   marked breaking that does not add that paragraph in the same commit, a breaking entry without
+   one, and a malformed or out-of-order version heading (`scripts/changelog.py`).
 
 Pull requests from a fork run with no secrets. The gate that needs the private library fails with a
 message for the maintainer, and Codecov receives a tokenless upload under `owner:branch`; see [Fork

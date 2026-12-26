@@ -29,6 +29,18 @@ It performs five deterministic groups of checks:
 4. `just lint`: `actionlint` with `shellcheck`, then `zizmor --offline`, over every workflow,
    composite action, and the Dependabot configuration. All three are pinned in `.mise.toml`; the
    recipe fails when one is missing, because actionlint otherwise skips its shell checks silently.
+5. `scripts/changelog.py check`, against the full local history and tags: `CHANGELOG.md` starts with
+   `# Changelog`, an optional `## Unreleased` comes first, and every other level-2 heading is
+   `## vX.Y.Z (YYYY-MM-DD)` with strictly descending versions, the newest equal to `.cz.toml`'s
+   `version`; every `(breaking)` entry, and no other, has a **Caller action required** paragraph;
+   and every non-merge commit marked breaking (`!` or a `BREAKING CHANGE:` footer) after the
+   revision in `.changelog-start` adds one in the same commit. That revision is the published
+   v0.1.0 release commit; commits at or before it are not checked, and the rule is not weakened for
+   later ones. Each local `vX.Y.Z` tag in `HEAD`'s history must be annotated with its name as the
+   message, have a section, and point at a commit whose `CHANGELOG.md` and `.cz.toml` name that
+   version as the newest. The check only reads: a prepared release commit that is not tagged yet
+   passes, as does a checkout with no tags, and no recipe creates, moves or pushes a tag. A shallow
+   clone exits `2` rather than passing on partial history.
 
 ## Gates that cannot be switched off
 
@@ -114,6 +126,10 @@ database doubles pass, an unrelated HTTP double is ignored, a line-scoped exempt
 reason, and permissive Neo4j/PostgreSQL fixtures fail with repository-local paths. Probe cases cover module-level aliases, same-file helpers, `db`-named fixtures,
 and unspecced versus autospecced `patch(...)` of a driver; the guard is a heuristic. The checker
 parses Python source only; it does not import database drivers or open a connection.
+
+The changelog check has its own behavior test, `scripts/changelog.test.py`, which builds throwaway
+repositories: the structure rules, breaking commits against the start revision, a release commit as
+`just bump` leaves it, and tags before and after tagging.
 
 The release-note-preserving bump has its own behavior test,
 `scripts/bump-keeping-release-notes.test.py`. It runs the wrapper against a stand-in that rewrites a

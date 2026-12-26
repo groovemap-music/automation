@@ -45,8 +45,8 @@ in the [Justfile capability contract](docs/justfile-contract.md).
 
 ### Moving your pin
 
-Reviewed revisions of `main` are tagged `vMAJOR.MINOR.PATCH`; each tag names one commit and carries
-that version's notes from [CHANGELOG.md](CHANGELOG.md). Keep pinning the full SHA, which
+Reviewed revisions of `main` are tagged `vMAJOR.MINOR.PATCH`; each tag names one commit, and
+[CHANGELOG.md](CHANGELOG.md) holds that version's notes. Keep pinning the full SHA, which
 `git rev-parse <tag>^{commit}` gives you. Before moving a pin, read every version between the one
 your pin contains and the one you move to, and do each **Caller action required** in the same
 change.

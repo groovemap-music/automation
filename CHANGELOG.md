@@ -1,8 +1,12 @@
 # Changelog
 
-## Unreleased
+## v0.2.0 (2026-12-25)
 
 ### Release notes
+
+Moving a caller's pin from v0.1.0 to v0.2.0: do each **Caller action required** paragraph below in
+the same change, and read the `BREAKING CHANGE` entry in the commit list. Entries without one need no
+caller change.
 
 #### One way to consume a shared script: fetch it at the pinned revision
 
@@ -252,6 +256,44 @@ and each key a valid PEP 508 name; an exception older than 7 days is a warning.
   runner's `/usr/bin/python3.12`.
 
 No caller action.
+
+### BREAKING CHANGE
+
+- a caller whose Dockerfile sets `ENV HOME=/home/<service>`
+now fails publication hygiene. Add one line `account: <service>` to
+.publication-hygiene-allowlist before moving the pin; see CHANGELOG.md.
+
+### Feat
+
+- **release**: add opt-in publish-github-release job
+- **ci**: add a timeout-minutes input to reusable CI
+
+### Fix
+
+- **changelog**: restore the changelog checker that merge 48bace8 dropped
+- **hygiene**: declare docs example account guide as reviewed
+- **docs**: consume every shared script by fetching it at the pinned revision
+- **ci**: run Codecov cleanup only when preparation started and name the interpreter requirement
+- **ci**: handle fork pull requests explicitly and document them
+- **ci**: send fork pull request branches to Codecov as owner:branch
+- **hygiene**: read a pull request's allowlist from its base commit
+- **release**: bind the GitHub Release upload to the attested file set
+- **dev**: pin Python and require full history for local checks
+- **ci**: pin the head-SHA metadata asset and test its selection
+- **ci**: report the pull request head commit to Codecov
+- **ci**: reject reusable CI runs on unsupported events
+- **guard**: follow aliases and helpers in the database-fixture check
+- **release**: run commitizen through mise exec in bump recipes
+- **workflows**: limit the private-library Git rewrite to python-libraries and fail on cleanup errors
+- **actions**: keep setup-tools on the workflows' mise-action pin
+- **hygiene**: catch home paths in flags, assignments, JSON, log lines and UTF-16
+- **release**: run the verification interpreter isolated from the workspace
+- **release**: verify checksum coverage and SBOM/notice content, not just existence
+- **release**: build without publishing rights, publish without caller code
+- **release**: assert the checkout is the commit that triggered the release
+- **release**: require a semver tag on a default-branch commit
+- **ci**: fail when a declared coverage report was not produced
+- **validate**: reject edits that switch the shipped gates off
 
 ## v0.1.0 (2026-12-16)
 

@@ -1,0 +1,4 @@
+# Breaking commits after this revision must add a "Caller action required" paragraph to CHANGELOG.md
+# in the same commit (scripts/changelog.py). It is the published v0.1.0 release commit: earlier
+# changes are described by the published v0.1.0 notes, and commits after it get the full rule.
+8e00573c94eac5e4f9a5cad6b989b51f6572fde5

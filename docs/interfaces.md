@@ -233,8 +233,12 @@ tags or pushes without the operator's approval.
 3. Run `just bump` to write the new version into `.cz.toml` and the entry into `CHANGELOG.md`. It
    does not commit, tag, or push. Commit the result as `chore(release): prepare vX.Y.Z` in a pull
    request, and run `just check`.
-4. After the pull request merges and the operator approves, create the annotated tag on the merge
-   commit (`git tag -a vX.Y.Z -m vX.Y.Z <commit>`) and push it. The tag is never moved or reused.
+4. After the pull request merges and CI is green on the merge commit, the dispatcher or the operator
+   creates the annotated tag on that commit (`git tag -a vX.Y.Z -m vX.Y.Z <commit>`), and the
+   operator approves pushing it. The tag is never moved or reused, and no recipe creates it.
+   `just check` (`scripts/changelog.py`) accepts the release commit before it is tagged and, once the
+   tag exists locally, requires it to be annotated, named as the message, and on a commit whose
+   changelog and `.cz.toml` name that version.
 5. Open the caller pin pull requests, or let Dependabot open them.
 
 `just setup` installs Commitizen through mise (`pipx:commitizen`, run by uv); this repository has no

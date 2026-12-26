@@ -34,4 +34,4 @@ inputs, outputs, required secrets, job identity, or failure behavior must update
 contract tests. A change that makes an unchanged caller fail is marked breaking in its commit (`!`
 or a `BREAKING CHANGE:` footer) and adds a `(breaking)` entry with a **Caller action required**
 paragraph to `CHANGELOG.md` in the same commit; `just check` enforces both halves. Tagging a version
-is an operator action, described in [CONTRIBUTING.md](../CONTRIBUTING.md#versions-and-tags). Publication and repository visibility are separate operator-controlled actions.
+is an operator action, described in [Release procedure](interfaces.md#release-procedure). Publication and repository visibility are separate operator-controlled actions.

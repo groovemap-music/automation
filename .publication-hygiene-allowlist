@@ -2,4 +2,10 @@
 # ignored. A listed path is skipped in the worktree and in every scanned commit, so each entry
 # needs a reviewer and a reason in the commit that adds it. A line `account: <name>` instead
 # declares a service account that is not a person; that name is exempt as a whole path segment in
-# every file, and nothing else is. This file is empty by default.
+# every file, and nothing else is. Paths stay empty unless reviewed; the only entry is an account.
+
+# reviewed (gm-automation-3oqj): "guide" is the relative documentation example `docs/home/guide/`,
+# which the stricter scanner reads as a home path for an account named guide. It appears in
+# published history (docs/interfaces.md, old versions) and names no person. Rewriting history is not
+# an option, so the name is declared rather than the path being allowlisted.
+account: guide

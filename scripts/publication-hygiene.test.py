@@ -435,10 +435,17 @@ class HistoryTests(unittest.TestCase):
 
 
 class AllowlistTests(unittest.TestCase):
-    def test_default_allowlist_is_empty_and_optional(self):
+    def test_default_allowlist_is_optional_and_ships_only_the_reviewed_docs_account(self):
         self.assertEqual(hygiene.load_allowlist("/nonexistent/allowlist", required=False), hygiene.Allowlist())
-        shipped = (ROOT / hygiene.ALLOWLIST_NAME).read_text(encoding="utf-8")
-        self.assertEqual(hygiene.load_allowlist(str(ROOT / hygiene.ALLOWLIST_NAME), required=True), hygiene.Allowlist(), shipped)
+        shipped = hygiene.load_allowlist(str(ROOT / hygiene.ALLOWLIST_NAME), required=True)
+        self.assertEqual(shipped, hygiene.Allowlist(frozenset(), frozenset({"guide"})), "no reviewed path, only the docs account")
+
+    def test_the_shipped_account_exempts_the_docs_example_and_no_path_is_allowlisted(self):
+        shipped = hygiene.load_allowlist(str(ROOT / hygiene.ALLOWLIST_NAME), required=True)
+        self.assertEqual(hygiene.classify_content(b"see `docs/home/guide/` for the layout\n", shipped.accounts), [])
+        self.assertEqual(hygiene.classify_content(b"/home/guide/project/module.py\n", shipped.accounts), [])
+        self.assertEqual(hygiene.classify_content(("/" + "ho" + "me/" + NAME + "/x\n").encode(), shipped.accounts), ["home-path-linux"])
+        self.assertNotIn("docs/interfaces.md", shipped.paths)
 
     def test_an_exact_path_is_exempt_in_the_worktree_and_in_history(self):
         repo = Repository(self)

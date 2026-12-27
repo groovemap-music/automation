@@ -66,7 +66,11 @@ def check_pin(guide, text, root):
     ).stdout.strip()
     quick = text.split("\n## ", 2)
     section = quick[1] if len(quick) > 1 and quick[1].startswith("Quick start") else ""
-    pins = [m for m in (USES_PIN.search(line) for line in section.splitlines()) if m]
+    pins = [
+        m
+        for m in (USES_PIN.search(line) for line in section.splitlines() if "groovemap-music/automation/" in line)
+        if m
+    ]
     if not pins:
         return [f"{guide}: the Quick start has no pinned `@<sha> # vX.Y.Z` caller"]
     errors = []

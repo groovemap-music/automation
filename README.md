@@ -43,6 +43,16 @@ input of [pull-request CI](docs/interfaces.md#reusable-ci-inputs) and
 [tag release](docs/interfaces.md#tag-release-inputs). Your repository must expose the recipes named
 in the [Justfile capability contract](docs/justfile-contract.md).
 
+### The gate needs reviewed workflows
+
+On `pull_request` the caller's workflow file comes from the pull request, so an edited command, a
+dropped job or a pin to a look-alike commit still gives a green `Required result`. The gate means
+something only when two repository settings hold: a repository ruleset requires the caller-owned
+`Automation pin` job, and review of `.github/workflows/` is required (for example with `CODEOWNERS`).
+The quick start holds the copyable
+[Automation pin job](docs/interfaces.md#stop-a-pull-request-from-switching-the-gate-off), the
+settings, and what the control stops and what it leaves open.
+
 ### Moving your pin
 
 Reviewed revisions of `main` are tagged `vMAJOR.MINOR.PATCH`; each tag names one commit, and

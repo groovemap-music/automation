@@ -1,5 +1,67 @@
 # Changelog
 
+## v0.3.0 (2026-12-26)
+
+### Release notes
+
+Moving a caller's pin to v0.3.0: do each **Caller action required** paragraph below in the same change.
+A caller that still pins v0.1.0 also needs the home-directory paragraph at the end, which is the v0.2.0
+change, repeated here because it is the one that catches a container image.
+
+#### A caller that grants too few permissions fails pull-request CI (breaking)
+
+`validate` now runs `scripts/caller-permissions.py` for every caller. For each job in
+`.github/workflows/*.yml` that calls `groovemap-music/automation/.github/workflows/<file>@<sha>`, it
+fetches `<file>` at the commit that job pins and fails when the calling job grants less than the highest
+level that any job of that file requests for a scope. GitHub would otherwise end the tagged run in `startup_failure`,
+with no job and no log, which is how operations-toolkit v0.1.0 found out. The check names the file and
+line, the missing permission and the job that asks for it.
+
+**Caller action required.** Declare `permissions` on each calling job, in the job itself, to cover what
+the pinned workflow asks for. `reusable-release.yml` asks for `attestations: write`, `contents: write`, `id-token: write` and
+`packages: write` in its jobs, whether or not you publish an image or a GitHub Release, so grant them. The check refuses, rather than
+guesses, in three cases, each reported with its file and line:
+
+- a calling job with no `permissions` in the job or the workflow, because that depends on the
+  repository's default token settings;
+- an inline job (a job written as one line, such as `build: {uses: ...}`) or an empty job;
+- a folded or literal `uses:` or `permissions:` value, such as `uses: >-`. Write the value on one line.
+
+#### Commit-and-path allowlist entries
+
+`.publication-hygiene-allowlist` takes a third kind of line: a full 40-character lower-case commit hash,
+one space, and one exact repository-relative path, as in `<commit> docs/example.md`. It hides findings
+for that path in that commit only. The worktree and every other commit are still scanned, so a leak that
+a later commit adds to the same file still fails.
+
+Prefer it to a path entry when the finding sits in published history that cannot be rewritten and the
+file is still in use. A path entry stops checking the whole file in every commit and in the worktree, so
+keep path entries for files that are never scanned meaningfully. A short or upper-case hash, a glob, a
+trailing space or a `..` path is refused with exit status 2. A full `--history` scan fails on an entry
+that matched nothing, such as a mistyped hash or a finding that has since been removed, so delete the
+entry once the history is clean; a `--base` range scan never reports one. Existing entries parse
+unchanged, except a path that starts with seven or more hex digits and a space, which is now read as a
+commit exception.
+
+#### Container home directories are scanned for v0.1.0 callers
+
+Since v0.2.0 the publication-hygiene scan fails on a container home directory, such as
+`ENV HOME=/home/<service>` in a `Dockerfile`. A caller that moves from v0.1.0 to v0.3.0 without reading
+v0.2.0 must do the **Caller action required** from that release: declare each service account in
+`.publication-hygiene-allowlist` with one line, `account: <service>`, before moving the pin. The name is
+exempt as a whole path segment, with exactly that case, in every file. A person's home path still fails,
+in the same file too. Do not list the `Dockerfile` path instead, because a path entry stops checking the
+whole file.
+
+### Feat
+
+- **ci**: fail a caller that grants a shared workflow fewer permissions than it requests
+- **publication-hygiene**: allow a commit-and-path exception for published findings
+
+### Fix
+
+- **ci**: read every spelling of a caller job, or fail naming the line
+
 ## v0.2.0 (2026-12-25)
 
 ### Release notes

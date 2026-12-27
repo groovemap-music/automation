@@ -1,8 +1,65 @@
 # Changelog
 
-## Unreleased
+## v0.4.0 (2026-12-27)
 
 ### Release notes
+
+#### Moving the pin to this release
+
+Do these steps in order, in one caller repository. A caller on v0.3.0 starts at step 2, and skips steps
+1 and 3 when nothing applies to it. A caller on v0.1.0 does all of them.
+
+1. **Publication hygiene, only if a service home path is found.** If the scan finds a container home
+   such as `ENV HOME=/home/<service>` in a `Dockerfile`, land `.publication-hygiene-allowlist` with
+   the line `account: <service>` first, in its own pull request. On a `pull_request` event the list
+   is read from the base commit, and a pull request that adds an entry together with the file it
+   would exempt fails, so the entry must be on the base branch before the pin moves.
+2. **Grant the release caller its permissions.** Every job that calls `reusable-release.yml` grants
+   `attestations: write`, `contents: write`, `id-token: write` and `packages: write`. `contents:
+   write` is needed even with `publish-github-release` off, because the called `github-release` job
+   declares it, GitHub judges that job even when its `if:` skips it, and a called workflow cannot hold
+   more than its caller grants; without it GitHub refuses the call with `startup_failure`. Only the
+   `github-release` job holds `contents: write`; it runs no caller code. `scripts/caller-permissions.py`
+   in `validate` fails a caller that grants less.
+3. **Check declared coverage and checksum files.** A declared coverage report must exist, be
+   non-empty, and be well-formed (a `.info` or `.lcov` report needs a closed `SF:` record), and a
+   checksum file must contain only well-formed lines. See *Caller checks are stricter about coverage
+   and checksums* below.
+4. **Replace `setup-tools` if you use it** with `jdx/mise-action` (see below).
+5. **Move the pin.** Move every `groovemap-music/automation/...@<sha> # vX.Y.Z` line in the repository
+   to the v0.4.0 commit, workflows and actions together. The shared scripts (`just
+   automation-script --fetch`) are fetched at the revision `reusable-ci.yml` is pinned to, so they
+   move with it: run `just setup` after the change. A vendored copy of a shared script does not move;
+   replace it with the recipe. A caller that fetches the bump wrapper needs this pin for the fix in
+   *The release-notes bump no longer repeats the previous release*.
+6. **Read the breaking entries of every release you skip**, and do what each says in the same change.
+   A caller on v0.1.0 skips these:
+
+- v0.2.0: [Publication hygiene catches more home-path leaks (breaking)](#publication-hygiene-catches-more-home-path-leaks-breaking)
+- v0.2.0: [Release checksums, SBOM and notices are checked for content (breaking)](#release-checksums-sbom-and-notices-are-checked-for-content-breaking)
+- v0.2.0: [Release jobs that run caller code hold no write scope (breaking)](#release-jobs-that-run-caller-code-hold-no-write-scope-breaking)
+- v0.2.0: [Releases need a semantic-version tag on the default branch (breaking)](#releases-need-a-semantic-version-tag-on-the-default-branch-breaking)
+- v0.2.0: [Every declared coverage report must exist (breaking)](#every-declared-coverage-report-must-exist-breaking)
+- v0.2.0: [Checkouts no longer keep the job token (breaking)](#checkouts-no-longer-keep-the-job-token-breaking)
+- v0.2.0: [The multi-platform image index needs a description label (breaking)](#the-multi-platform-image-index-needs-a-description-label-breaking)
+- v0.2.0: [Reusable CI requires the fleet uv version (breaking)](#reusable-ci-requires-the-fleet-uv-version-breaking)
+- v0.2.0: [The Python policy enforces Python 3.14 (breaking)](#the-python-policy-enforces-python-314-breaking)
+- v0.2.0: [Reusable CI rejects committed bytecode and home paths (breaking)](#reusable-ci-rejects-committed-bytecode-and-home-paths-breaking)
+- v0.2.0: [The Python policy requires a 7-day exclude-newer window (breaking)](#the-python-policy-requires-a-7-day-exclude-newer-window-breaking)
+- v0.3.0: [A caller that grants too few permissions fails pull-request CI (breaking)](#a-caller-that-grants-too-few-permissions-fails-pull-request-ci-breaking)
+
+   A caller on v0.3.0 skips none. Both also read this release's breaking entry, `setup-tools` is
+   removed.
+
+#### `setup-tools` is removed (breaking)
+
+`.github/actions/setup-tools` is gone. No workflow in this repository used it: the reusable
+workflows and `ci.yml` call `jdx/mise-action` directly. No GrooveMap repository referenced it either.
+
+**Caller action required.** A workflow that uses
+`groovemap-music/automation/.github/actions/setup-tools@<sha>` replaces that step with
+`jdx/mise-action` at the revision `reusable-ci.yml` pins, with `install: true` and `cache: true`,
+before moving the pin.
 
 #### Optional pre-publish image test
 
@@ -15,16 +72,6 @@ the config, so it loads on the Docker 28 classic image store of `ubuntu-24.04` a
 `ubuntu-24.04-arm`. A failing command stops the release before the image or index is pushed, and a
 passing one publishes the same digests it tested. No caller action: a release without the input is
 unchanged.
-
-#### `setup-tools` is removed (breaking)
-
-`.github/actions/setup-tools` is gone. No workflow in this repository used it: the reusable
-workflows and `ci.yml` call `jdx/mise-action` directly. No GrooveMap repository referenced it either.
-
-**Caller action required.** A workflow that uses
-`groovemap-music/automation/.github/actions/setup-tools@<sha>` replaces that step with
-`jdx/mise-action` at the revision `reusable-ci.yml` pins, with `install: true` and `cache: true`,
-before moving the pin.
 
 #### The GitHub Release job's guards cannot be switched off
 
@@ -62,6 +109,90 @@ block appeared twice. The wrapper now sets the notes aside before the bump and m
 under the new version; earlier release blocks stay byte-identical. **Caller action required**: a
 repository that fetches the wrapper moves its pin to the revision that carries this fix. Until then,
 keep a version number out of every heading under `Unreleased`.
+
+#### Caller checks are stricter about coverage and checksums
+
+`sha256sum --check` in the release now runs with `--strict`, so a malformed line in a checksum file
+fails, and the coverage check counts only lines that hold a full SHA-256 and a file name. A declared
+coverage report must be non-empty, and well-formed when it is XML. A declared `.info` or `.lcov`
+report must be UTF-8 and hold at least one `SF:` record closed by `end_of_record`. Other extensions
+keep the size check. **Caller action required**: a caller whose release or CI declares a report or
+checksum file that fails these checks must fix the file before moving the pin.
+
+#### The caller-permission check reads fewer files and more spellings
+
+`scripts/caller-permissions.py` no longer parses a workflow file that cannot name an automation
+reusable workflow, so valid YAML it could not read no longer fails an unrelated caller. A file that
+can still gets checked, including quoted, escaped, mixed-case and line-continued references, quoted
+keys with escapes, anchors, aliases, merge keys and multi-line lists. An unreadable calling file
+fails with its real reason. No caller action.
+
+#### Browser coverage names the validate job when its commit metadata is missing
+
+`browser-codecov` takes its commit, branch and build from `validate`'s outputs. When `validate`
+stopped before recording them, the upload failed with Codecov's `Missing option --sha`, which hid the
+real failure. A guard step now fails first and names the `validate` job and the empty fields. No
+caller action.
+
+#### Pinned helper downloads retry transient failures
+
+The download of pinned helper files retried twice within seconds, so a short `raw.githubusercontent.com`
+503 burst failed a release run. It now retries 429, 5xx, timeouts and refused connections with doubling
+waits for about two minutes. A 404 or a checksum mismatch still fails at once. No caller action.
+
+#### The single-platform image publisher writes a staging tag first
+
+With `publish-image` and the default `platforms`, the publish job now pushes the verified image to
+`<image>:staging-<12 hex digits>` (the first 12 hex digits of the image digest, for example
+`staging-0123456789ab`) before it writes the version tag, compares the digest the registry reports with
+the verified one, and writes the version tag only on a match. A mismatch fails the job before any
+version tag exists. The staging tag is a second tag, not a second package version. Nothing should pull
+it: use the version tag or the digest. The workflow never deletes it. After a successful release the
+staging tag and the version tag are on the same digest, so GHCR lists them as one package version, and
+**deleting that version deletes the released image**. Never delete a package version that also carries
+a version tag. Only a version whose tags are all `staging-...`, left by a failed release, is safe to
+delete. A registry cleanup rule that matches `staging-` tags and deletes package versions would delete
+released images. Limit any such rule to versions whose tags are all `staging-...`, and do not delete
+untagged versions either, because a tagged image index may point to them. No caller action.
+
+#### The guide ships a tested `Automation pin` job, and its examples pass the current release
+
+The [interface guide](docs/interfaces.md) gives a copyable, caller-owned `Automation pin` job that
+fails any line naming the shared repository unless it is exactly the accepted pinned form, with
+behaviour tests in `scripts/automation-pin.test.py`, and says the status check is reported as
+`<caller job id> / Required result`. Every YAML caller example in the guide now declares the
+permissions `caller-permissions.py` requires, and `scripts/guide-callers.py` in `just check` fails
+when one does not or when the quick start does not pin the newest local tag. No caller action.
+
+### BREAKING CHANGE
+
+- .github/actions/setup-tools is gone; call jdx/mise-action at
+the pinned revision instead.
+
+### Feat
+
+- **release**: test each platform image before publication
+
+### Fix
+
+- **release**: restore the changelog on every failed or interrupted bump
+- **release**: keep version-numbered notes headings from repeating the previous release
+- **ci**: name the validate job when browser coverage has no commit metadata
+- **hygiene**: scan loopback URLs and percent-encoded paths, and fix the self-exempt hint
+- **fixtures**: see pytest-mock and bare connection-named database fixtures
+- **release**: guard every github-release step and test the digest binding
+- **docs**: narrow the Automation pin match and name the required check
+- **ci**: require a closed SF record in declared LCOV coverage reports
+- **ci**: refuse malformed checksum lines and empty coverage reports
+- **ci**: decode escapes in quoted workflow keys before reading them
+- **ci**: skip workflow files that never call automation in the caller permission check
+- **docs**: name release step 5 in the quick-start pin error
+- **docs**: make every caller example pass the current release
+- **ci**: retry transient failures when downloading pinned helper files
+
+### Refactor
+
+- **actions**: remove the unused setup-tools composite action
 
 ## v0.3.0 (2026-12-26)
 

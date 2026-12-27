@@ -542,8 +542,15 @@ python3 scripts/publication-hygiene.py --repo <path> --history
 Exit status is 0 when clean, 1 for findings and 2 when the check could not run.
 
 A caller may keep a reviewed allowlist at `.publication-hygiene-allowlist` in its repository root.
-Blank lines and `#` comment lines are ignored, and every other line is one of two kinds:
+Blank lines and `#` comment lines are ignored, and every other line is one of three kinds:
 
+- `<commit> <path>`: a full 40-character lower-case commit hash, a space, and one exact path. It
+  suppresses findings for that path in that commit only. The worktree and every other commit are
+  still scanned for the path, so a leak added later to a file that is still in use still fails. A
+  short or upper-case hash, a path with a glob or a trailing space, and a line that is not this shape
+  are refused with exit status 2. In a full `--history` scan, an entry that suppressed nothing (a
+  mistyped hash or path, or a finding that no longer exists) fails the run and is named, so a stale
+  entry is noticed and removed; a `--base` range scan never reports one.
 - one exact repository-relative path: no globs, no absolute or parent-traversing paths. A listed
   path is skipped in the worktree and in every scanned commit, for every class.
 - `account: <name>`: a service account that is not a person, such as the user a container image
@@ -554,7 +561,10 @@ Blank lines and `#` comment lines are ignored, and every other line is one of tw
   whitespace, a separator or a placeholder character, and may not be only dots.
 
 Prefer `account:` to a path entry when the finding is a service account, because a path entry
-stops checking the whole file. The file is empty by default.
+stops checking the whole file. Prefer `<commit> <path>` to a path entry when the finding sits in
+published history that cannot be rewritten and the file is still in use. Use a bare path only for a
+file that is never scanned meaningfully, such as a fixture that must contain a home path. The file is
+empty by default.
 
 A pull request cannot exempt its own findings. On `pull_request` events the step passes
 `--allowlist-base <base sha>` (the base commit comes from `github.event.pull_request.base.sha`

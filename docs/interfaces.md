@@ -1346,11 +1346,12 @@ lock by relaxing the check.
 
 ## Composite actions
 
-`.github/actions/setup-tools` has no inputs or outputs; it installs the caller's `.mise.toml`
-toolchain using the pinned mise action and its cache. Dependabot updates its pin together with the
-workflows' pin of the same action, and `just check` fails if the two ever differ. `.github/actions/validate-python-policy` also
-has no inputs or outputs and applies GrooveMap's shared Python configuration policy with Python
-standard-library code.
+`.github/actions/validate-python-policy` has no inputs or outputs and applies GrooveMap's shared
+Python configuration policy with Python standard-library code.
+
+There is no `setup-tools` action any more: no workflow here or in a caller used it. The reusable
+workflows install the caller's `.mise.toml` toolchain with `jdx/mise-action` at the pinned revision,
+and a caller that wants the same in its own workflow calls that action directly.
 
 The action enforces the Python 3.14 contract from the organization's Python support policy:
 `project.requires-python` equivalent to `>=3.14,<3.15`, Ruff `target-version = "py314"` and Mypy

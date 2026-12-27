@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Release notes
+
+#### `setup-tools` is removed (breaking)
+
+`.github/actions/setup-tools` is gone. No workflow in this repository used it: the reusable
+workflows and `ci.yml` call `jdx/mise-action` directly. No GrooveMap repository referenced it either.
+
+**Caller action required.** A workflow that uses
+`groovemap-music/automation/.github/actions/setup-tools@<sha>` replaces that step with
+`jdx/mise-action` at the revision `reusable-ci.yml` pins, with `install: true` and `cache: true`,
+before moving the pin.
+
 ## v0.3.0 (2026-12-26)
 
 ### Release notes

@@ -29,7 +29,6 @@ const ACTIONS_ALLOWLIST_PATH = "policy/actions-allowlist.json";
 const GITHUB_OWNED_OWNERS = new Set(["actions", "github"]);
 const REQUIRED_FILES = [
   ".github/CODEOWNERS",
-  ".github/actions/setup-tools/action.yml",
   ".github/actions/validate-database-fixtures/action.yml",
   ".github/actions/validate-database-fixtures/validate.py",
   ".github/actions/validate-python-policy/action.yml",

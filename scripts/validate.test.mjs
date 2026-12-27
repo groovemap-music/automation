@@ -433,7 +433,7 @@ test("admits only references the organization allowlist snapshot permits", () =>
   assert.equal(validateActionAllowlist(`github/codeql-action/analyze@${REVISION}`, ALLOWLIST), null);
   assert.equal(validateActionAllowlist(`groovemap-music/automation/.github/workflows/reusable-ci.yml@${REVISION}`, ALLOWLIST), null);
   assert.equal(validateActionAllowlist(`groovemap-music/.github/.github/workflows/stale.yml@${REVISION}`, ALLOWLIST), null);
-  assert.equal(validateActionAllowlist("./.github/actions/setup-tools", ALLOWLIST), null);
+  assert.equal(validateActionAllowlist("./.github/actions/validate-python-policy", ALLOWLIST), null);
   assert.equal(validateActionAllowlist(`docker://ghcr.io/example/tool@sha256:${"b".repeat(64)}`, ALLOWLIST), null);
   assert.match(validateActionAllowlist(`unknown-owner/exfiltrate@${REVISION}`, ALLOWLIST), /not in the organization Actions allowlist/);
 
@@ -459,7 +459,9 @@ test("every reusable workflow and composite action reference is allowlisted", ()
     REUSABLE_CI,
     REUSABLE_RELEASE,
     readFileSync(resolve(ROOT, ".github/workflows/ci.yml"), "utf8"),
-    readFileSync(resolve(ROOT, ".github/actions/setup-tools/action.yml"), "utf8"),
+    ...readdirSync(resolve(ROOT, ".github/actions"))
+      .filter((name) => existsSync(resolve(ROOT, ".github/actions", name, "action.yml")))
+      .map((name) => readFileSync(resolve(ROOT, ".github/actions", name, "action.yml"), "utf8")),
   ];
   const references = sources.flatMap((source) => source.split("\n")).filter((line) => line.includes("uses:"));
   assert.ok(references.length > 0, "the workflows must declare action references");
@@ -1555,15 +1557,15 @@ const COMPOSITE_ACTION_DIRECTORIES = readdirSync(resolve(ROOT, ".github/actions"
   .map((name) => `/.github/actions/${name}`);
 
 test("Dependabot github-actions updates cover every composite action directory", () => {
-  assert.ok(COMPOSITE_ACTION_DIRECTORIES.includes("/.github/actions/setup-tools"));
+  assert.ok(COMPOSITE_ACTION_DIRECTORIES.includes("/.github/actions/validate-python-policy"));
   assert.deepEqual(dependabotActionCoverageIssues(DEPENDABOT, COMPOSITE_ACTION_DIRECTORIES), []);
 
-  // The configuration that left setup-tools on mise-action v4.3.0 while every workflow moved to v5.
+  // The configuration that once left a composite action on mise-action v4.3.0 while every workflow moved to v5.
   const rootOnly = DEPENDABOT.replace(/^    directories:.*$/m, "    directory: /");
   assert.notEqual(rootOnly, DEPENDABOT);
   const issues = dependabotActionCoverageIssues(rootOnly, COMPOSITE_ACTION_DIRECTORIES);
   assert.equal(issues.length, COMPOSITE_ACTION_DIRECTORIES.length);
-  assert.ok(issues.some((issue) => issue.includes("/.github/actions/setup-tools")));
+  assert.ok(issues.some((issue) => issue.includes("/.github/actions/validate-python-policy")));
 
   const withoutRoot = DEPENDABOT.replace(/^    directories:.*$/m, '    directories: ["/.github/actions/*"]');
   assert.deepEqual(dependabotActionCoverageIssues(withoutRoot, COMPOSITE_ACTION_DIRECTORIES).map((issue) => issue.match(/cover (\S+);/)[1]), ["/"]);
@@ -1573,12 +1575,12 @@ test("reads Dependabot directories from directory, inline lists, block lists and
   const config = (body) => `version: 2\nupdates:\n  - package-ecosystem: npm\n    directory: /web\n  - package-ecosystem: github-actions\n${body}    schedule:\n      interval: weekly\n`;
   assert.deepEqual(dependabotActionsDirectories(config("    directory: /\n")), ["/"]);
   assert.deepEqual(dependabotActionsDirectories(config("    directories: ['/', \"/.github/actions/*\"]\n")), ["/", "/.github/actions/*"]);
-  assert.deepEqual(dependabotActionsDirectories(config("    directories:\n      - /\n      - /.github/actions/setup-tools # one\n")), ["/", "/.github/actions/setup-tools"]);
+  assert.deepEqual(dependabotActionsDirectories(config("    directories:\n      - /\n      - /.github/actions/validate-database-fixtures # one\n")), ["/", "/.github/actions/validate-database-fixtures"]);
 
-  const directories = ["/.github/actions/setup-tools", "/.github/actions/validate-python-policy"];
+  const directories = ["/.github/actions/validate-database-fixtures", "/.github/actions/validate-python-policy"];
   assert.deepEqual(dependabotActionCoverageIssues(config("    directories: [/, /.github/actions/**]\n"), directories), []);
   assert.deepEqual(dependabotActionCoverageIssues(config("    directories: [/, /.github/actions/*/]\n"), directories), []);
-  const one = dependabotActionCoverageIssues(config("    directories:\n      - /\n      - /.github/actions/setup-tools\n"), directories);
+  const one = dependabotActionCoverageIssues(config("    directories:\n      - /\n      - /.github/actions/validate-database-fixtures\n"), directories);
   assert.deepEqual(one.map((issue) => issue.match(/cover (\S+);/)[1]), ["/.github/actions/validate-python-policy"]);
   // `*` does not cross a directory boundary, and another ecosystem's directories do not count.
   assert.equal(dependabotActionCoverageIssues(config("    directories: [/, /.github/*]\n"), directories).length, 2);
@@ -1594,17 +1596,17 @@ test("rejects one action repository pinned at two revisions across workflows and
   ].map((path) => [path, readFileSync(resolve(ROOT, path), "utf8")]);
   assert.deepEqual(actionPinDriftIssues(sources), []);
 
-  // The shipped setup-tools pin the 2026-12-14 review found one major version behind.
+  // The 2026-12-14 review found a composite action's mise pin one major version behind the workflows'.
   const stale = sources.map(([path, content]) => [
     path,
-    path.endsWith("setup-tools/action.yml")
+    path.endsWith("reusable-release.yml")
       ? content.replace(/jdx\/mise-action@[a-f0-9]{40} # \S+/, "jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0")
       : content,
   ]);
   const [issue, ...rest] = actionPinDriftIssues(stale);
   assert.deepEqual(rest, []);
   assert.match(issue, /^jdx\/mise-action is pinned at 2 revisions/);
-  assert.match(issue, /c2a87611a18de5b3828c5652fe268e992400cb5c \(v4\.3\.0\) at \.github\/actions\/setup-tools\/action\.yml:\d+/);
+  assert.match(issue, /c2a87611a18de5b3828c5652fe268e992400cb5c \(v4\.3\.0\) at \.github\/workflows\/reusable-release\.yml:\d+/);
   assert.match(issue, /\(v5\.\d+\.\d+\) at \.github\/workflows\/ci\.yml:\d+/);
 
   const a = "a".repeat(40);
@@ -1614,7 +1616,7 @@ test("rejects one action repository pinned at two revisions across workflows and
   assert.equal(actionPinDriftIssues(one([`uses: github/codeql-action/init@${a} # v4.1.0`, `uses: github/codeql-action/analyze@${b} # v4.2.0`])).length, 1);
   assert.deepEqual(actionPinDriftIssues(one([`uses: github/codeql-action/init@${a} # v4.1.0`, `- uses: github/codeql-action/analyze@${a} # v4.1.0`])), []);
   // Local actions and container digests are not repository pins.
-  assert.deepEqual(actionPinDriftIssues(one(["uses: ./.github/actions/setup-tools", "uses: ./.github/actions/validate-python-policy"])), []);
+  assert.deepEqual(actionPinDriftIssues(one(["uses: ./.github/actions/validate-database-fixtures", "uses: ./.github/actions/validate-python-policy"])), []);
   assert.deepEqual(actionPinDriftIssues(one([`uses: docker://ghcr.io/x/y@sha256:${"c".repeat(64)}`, `uses: docker://ghcr.io/x/y@sha256:${"d".repeat(64)}`])), []);
 });
 
@@ -2194,7 +2196,7 @@ test("rejects an unpinned, unversioned, or ungated Rust compiler cache", () => {
   const unversioned = "        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba";
   assert.match(validateActionPin(unversioned), /released version in a trailing comment/);
   assert.match(validateActionPin("        uses: mozilla-actions/sccache-action@v0.0.11 # v0.0.11"), /immutable digest/);
-  assert.equal(validateActionPin("        uses: ./.github/actions/setup-tools"), null);
+  assert.equal(validateActionPin("        uses: ./.github/actions/validate-python-policy"), null);
 
   const gate = "        if: (inputs.language == 'rust' && inputs.rust-compiler-cache != 'off')"
     + " || (inputs.language == 'mixed' && inputs.rust-compiler-cache == 'on')\n";

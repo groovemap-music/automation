@@ -32,6 +32,7 @@ test:
     PYTHONPYCACHEPREFIX=.build/pycache python3 scripts/caller-permissions.test.py
     PYTHONPYCACHEPREFIX=.build/pycache python3 scripts/changelog.test.py
     PYTHONPYCACHEPREFIX=.build/pycache python3 scripts/guide-callers.test.py
+    PYTHONPYCACHEPREFIX=.build/pycache python3 scripts/pin-check.test.py
     PYTHONPYCACHEPREFIX=.build/pycache python3 scripts/shared-scripts.test.py
     PYTHONPYCACHEPREFIX=.build/pycache python3 scripts/download-retry.test.py
 

@@ -240,23 +240,81 @@ class Behavior(Stand):
         self.assertIn("not a full commit SHA", err)
 
     def test_unreadable_yaml_fails_closed_with_the_line(self):
+        call = "groovemap-music/automation/.github/workflows/reusable-release.yml@" + self.shas["v1"]
         for label, text, fragment in (
-            ("anchor", "permissions: &p\n  contents: read\njobs: {}\n", ":1"),
-            ("quoted key", "'permissions':\n  contents: read\n", ":1"),
-            ("tab", "permissions:\n\tcontents: read\n", ":2"),
-            ("bad level", "permissions:\n  contents: reed\njobs:\n  a:\n    uses: groovemap-music/automation/.github/workflows/reusable-release.yml@" + self.shas["v1"] + "\n", ":2"),
-            ("inline job", "permissions:\n  contents: read\njobs:\n  release: {uses: groovemap-music/automation/.github/workflows/reusable-release.yml@" + self.shas["v1"] + "}\n", ":4"),
-            ("inline jobs", "permissions:\n  contents: read\njobs: {release: {uses: x}}\n", ":3"),
-            ("folded uses", "permissions:\n  contents: read\njobs:\n  release:\n    uses: >-\n      groovemap-music/automation/.github/workflows/reusable-release.yml@" + self.shas["v1"] + "\n", ":5"),
-            ("folded permissions", "jobs:\n  release:\n    permissions: |\n      contents: read\n    uses: groovemap-music/automation/.github/workflows/reusable-release.yml@" + self.shas["v1"] + "\n", ":3"),
-            ("odd shorthand", "permissions: everything\njobs:\n  a:\n    uses: groovemap-music/automation/.github/workflows/reusable-release.yml@" + self.shas["v1"] + "\n", ":"),
+            ("tab", f"permissions:\n\tcontents: read\njobs:\n  a:\n    uses: {call}\n", ":2"),
+            ("bad level", f"permissions:\n  contents: reed\njobs:\n  a:\n    uses: {call}\n", ":2"),
+            ("inline job", f"permissions:\n  contents: read\njobs:\n  release: {{uses: {call}}}\n", ":4"),
+            ("inline jobs", f"permissions:\n  contents: read\njobs: {{release: {{uses: '{call}'}}}}\n", ":3"),
+            ("folded uses", f"permissions:\n  contents: read\njobs:\n  release:\n    uses: >-\n      {call}\n", ":5"),
+            ("folded permissions", f"jobs:\n  release:\n    permissions: |\n      contents: read\n    uses: {call}\n", ":3"),
+            ("odd shorthand", f"permissions: everything\njobs:\n  a:\n    uses: {call}\n", ":"),
+            ("tag", f"permissions: !!map\n  contents: read\njobs:\n  a:\n    uses: {call}\n", ":1"),
+            ("undefined alias", f"permissions: *p\njobs:\n  a:\n    uses: {call}\n", ":1"),
         ):
             with self.subTest(label):
                 code, err = self.run_check(odd=text)
                 self.assertEqual(code, 1, err)
                 self.assertIn(f"odd.yml{fragment}", err)
-                self.assertIn("fails closed", err)
+                self.assertIn("calls an automation workflow", err)
+                self.assertNotIn("startup_failure that", err)
 
+    def test_files_that_never_call_automation_are_never_read(self):
+        for label, text in (
+            ("quoted on", '"on":\n  push:\n'),
+            ("anchor", "x: &a\n  b: 1\ny: *a\n"),
+            ("multi-line list", "on:\n  push:\n    branches:\n      - main\n      - [a,\n        b]\n"),
+            ("tab", "a:\n\tb: 1\n"),
+            ("inline jobs", "jobs: {a: {uses: someone/else/.github/workflows/w.yml@main}}\n"),
+            ("comment only", "# groovemap-music/automation/.github/workflows/reusable-release.yml@main\n{{{ not yaml\n"),
+            ("not yaml at all", "\x00 [ : :\n"),
+        ):
+            with self.subTest(label):
+                self.assertEqual(self.run_check(other=text)[0], 0)
+
+    def test_every_accepted_spelling_of_a_call_is_still_checked(self):
+        sha = self.shas["v2"]
+        path = "groovemap-music/automation/.github/workflows/reusable-release.yml"
+        spellings = {
+            "plain": f"{path}@{sha}",
+            "single quoted": f"'{path}@{sha}'",
+            "double quoted": f'"{path}@{sha}"',
+            "mixed case": f"GrooveMap-Music/AUTOMATION/.github/workflows/reusable-release.yml@{sha}",
+            "hex escape": f'"groovemap\\x2dmusic/automation/.github/workflows/reusable-release.yml@{sha}"',
+            "unicode escape": f'"\\u0067roovemap-music/automation/.github/workflows/reusable-release.yml@{sha}"',
+            "line continuation": f'"groovemap-music/\\\n      automation/.github/workflows/reusable-release.yml@{sha}"',
+            "extra spaces": f"   {path}@{sha}   ",
+        }
+        for label, uses in spellings.items():
+            with self.subTest(label):
+                text = f"permissions:\n  contents: read\njobs:\n  release:\n    uses: {uses}\n"
+                code, err = self.run_check(spelled=text)
+                self.assertNotEqual(code, 0, f"{label} was skipped silently")
+                self.assertIn("spelled.yml", err)
+
+    def test_calling_files_read_quoted_keys_anchors_and_multi_line_lists(self):
+        call = "uses: groovemap-music/automation/.github/workflows/reusable-release.yml@" + self.shas["v2"]
+        text = (
+            '"on":\n  push:\n    tags:\n      - "v*"\n      - [a,\n        b]\n'
+            "permissions: &grant\n  contents: write\n  packages: write\n"
+            f"jobs:\n  release:\n    needs:\n      - x\n    {call}\n"
+            f"  second:\n    permissions: *grant\n    {call}\n"
+            f"  third:\n    <<: &base\n      permissions:\n        contents: write\n        packages: write\n    {call}\n"
+        )
+        self.assertEqual(self.run_check(anchored=text), (0, ""))
+        short = text.replace("contents: write\n  packages", "contents: read\n  packages", 1)
+        code, err = self.run_check(anchored=short)
+        self.assertEqual(code, 1)
+        self.assertIn("missing contents: write", err)
+        self.assertIn("job 'release'", err)
+        self.assertIn("job 'second'", err)
+
+    def test_a_quoted_key_is_read_not_refused(self):
+        call = "groovemap-music/automation/.github/workflows/reusable-release.yml@" + self.shas["v1"]
+        text = f"'permissions':\n  contents: read\njobs:\n  r:\n    uses: {call}\n"
+        code, err = self.run_check(quoted=text)
+        self.assertEqual(code, 1)
+        self.assertIn("missing attestations: write", err)
 
 if __name__ == "__main__":
     unittest.main()

@@ -12,7 +12,8 @@ the calling job grants (its own `permissions`, else the workflow-level `permissi
 every job of the called workflow, including jobs an `if:` would skip, so the check does too.
 
 The workflow files are read with a small parser for the YAML subset these files use, because the
-runner's Python has no YAML library. Anything it cannot read fails the check; it never guesses.
+runner's Python has no YAML library. A file that cannot name an automation workflow is not read at all. A file that can, and that the parser
+cannot read, fails the check and says why; it never guesses.
 """
 
 from __future__ import annotations
@@ -61,6 +62,69 @@ def unquote(value):
     return value
 
 
+SIMPLE_ESCAPES = {"0": "\0", "a": "\a", "b": "\b", "t": "\t", "n": "\n", "v": "\v", "f": "\f", "r": "\r", "e": "\x1b",
+                  " ": " ", '"': '"', "/": "/", "\\": "\\", "N": "\x85", "_": "\xa0", "L": "\u2028", "P": "\u2029"}
+
+
+def decode_quoted(raw, line=None):
+    """The value of a complete quoted YAML scalar: escapes decoded, line breaks folded."""
+    quote, body = raw[0], raw[1:-1]
+    if quote == "'":
+        return re.sub(r"[ \t]*\n[ \t]*", " ", body).replace("''", "'")
+    out, index = [], 0
+    while index < len(body):
+        char = body[index]
+        if char == "\\":
+            index += 1
+            code = body[index] if index < len(body) else ""
+            if code == "\n":
+                index += 1
+                while index < len(body) and body[index] in " \t":
+                    index += 1
+                continue
+            if code in "xuU":
+                width = {"x": 2, "u": 4, "U": 8}[code]
+                digits = body[index + 1 : index + 1 + width]
+                try:
+                    out.append(chr(int(digits, 16)))
+                except ValueError:
+                    raise Unreadable(f"the escape \\{code}{digits} is not valid", line) from None
+                index += 1 + width
+                continue
+            if code not in SIMPLE_ESCAPES:
+                raise Unreadable(f"the escape \\{code} is not valid", line)
+            out.append(SIMPLE_ESCAPES[code])
+            index += 1
+            continue
+        if char == "\n":
+            while out and out[-1] in " \t":
+                out.pop()
+            out.append(" ")
+            index += 1
+            while index < len(body) and body[index] in " \t":
+                index += 1
+            continue
+        out.append(char)
+        index += 1
+    return "".join(out)
+
+
+def closed(raw):
+    quote = raw[0]
+    index = 1
+    while index < len(raw):
+        if quote == '"' and raw[index] == "\\":
+            index += 2
+            continue
+        if raw[index] == quote:
+            if quote == "'" and raw[index + 1 : index + 2] == "'":
+                index += 2
+                continue
+            return index == len(raw) - 1
+        index += 1
+    return False
+
+
 def strip_comment(line):
     quote = None
     for index, char in enumerate(line):
@@ -101,7 +165,12 @@ def parse_flow_mapping(value):
     return result
 
 
-def parse_block(lines, index, indent):
+KEY = re.compile(r"""^(?:"((?:[^"\\]|\\.)*)"|'((?:[^']|'')*)'|([^\s:'"&*!?{\[|>%@`#-][^:]*?))\s*:(?:\s+(.*))?$""")
+ANCHOR = re.compile(r"^&([^\s,\[\]{}]+)\s*(.*)$")
+ALIAS = re.compile(r"^\*([^\s,\[\]{}]+)$")
+
+
+def parse_block(lines, index, indent, anchors):
     """Parse a block mapping at `indent`. Lists and block scalars are skipped, not read."""
     result = {}
     while index < len(lines) and lines[index][0] >= indent:
@@ -110,27 +179,57 @@ def parse_block(lines, index, indent):
             raise Unreadable(f"unexpected indentation at {text!r}", number)
         if text.startswith("- "):
             raise Unreadable(f"unexpected list item {text!r}", number)
-        match = re.match(r"^([^\s:'\"&*!?{\[|>%@`-][^:]*?)\s*:(?:\s+(.*))?$", text)
+        match = KEY.match(text)
         if not match:
-            raise Unreadable(f"cannot read the line {text!r} (quoted keys, anchors and other YAML forms are not read)", number)
-        key, value = match.group(1), (match.group(2) or "").strip()
-        if re.match(r"^[&*!]|^<<", value) or key == "<<":
-            raise Unreadable(f"anchors, aliases and tags are not read: {text!r}", number)
+            raise Unreadable(f"cannot read the line {text!r} (this form of YAML is not read)", number)
+        double, single, plain, value = match.groups()
+        key = double if double is not None else single.replace("''", "'") if single is not None else plain
+        value = (value or "").strip()
+        anchor = None
+        found = ANCHOR.match(value)
+        if found:
+            anchor, value = found.group(1), found.group(2).strip()
+        if value.startswith("!") or (value.startswith("*") and not ALIAS.match(value)):
+            raise Unreadable(f"tags are not read: {text!r}", number)
         index += 1
-        if value == "":
+        if ALIAS.match(value):
+            name = ALIAS.match(value).group(1)
+            if name not in anchors:
+                raise Unreadable(f"the alias *{name} has no anchor above it", number)
+            item = anchors[name]
+            while index < len(lines) and lines[index][0] > indent:
+                index += 1
+        elif value == "":
             following = lines[index] if index < len(lines) else None
             if following and following[0] > indent and not following[1].startswith("- "):
-                result[key], index = parse_block(lines, index, following[0])
-                continue
-            while index < len(lines) and (lines[index][0] > indent or (lines[index][0] == indent and lines[index][1].startswith("- "))):
+                item, index = parse_block(lines, index, following[0], anchors)
+            else:
+                while index < len(lines) and (lines[index][0] > indent or (lines[index][0] == indent and lines[index][1].startswith("- "))):
+                    index += 1
+                item = None
+        else:
+            if key == "uses" and value[0] in "'\"" and not closed(value):
+                parts = [value]
+                while index < len(lines) and lines[index][0] > indent and not closed("".join(parts)):
+                    parts.append("\n" + lines[index][1])
+                    index += 1
+                value = "".join(parts)
+                if not closed(value):
+                    raise Unreadable(f"the quoted value for 'uses' is never closed: {text!r}", number)
+            while index < len(lines) and lines[index][0] > indent:
                 index += 1
-            result[key] = None
+            if key in ("uses", "permissions") and BLOCK_SCALAR.match(value):
+                raise Unreadable(f"a folded or literal value for {key!r} is not read: {text!r}", number)
+            item = Text("" if BLOCK_SCALAR.match(value) else value, number)
+        if anchor:
+            anchors[anchor] = item
+        if key == "<<":
+            if not isinstance(item, dict):
+                raise Unreadable(f"a merge key must name a mapping: {text!r}", number)
+            for merged, merged_value in item.items():
+                result.setdefault(merged, merged_value)
             continue
-        while index < len(lines) and lines[index][0] > indent:
-            index += 1
-        if key in ("uses", "permissions") and BLOCK_SCALAR.match(value):
-            raise Unreadable(f"a folded or literal value for {key!r} is not read: {text!r}", number)
-        result[key] = Text("" if BLOCK_SCALAR.match(value) else value, number)
+        result[key] = item
     return result, index
 
 
@@ -138,7 +237,7 @@ def parse_workflow(text):
     lines = logical_lines(text)
     if not lines:
         return {}
-    mapping, index = parse_block(lines, 0, lines[0][0])
+    mapping, index = parse_block(lines, 0, lines[0][0], {})
     if index != len(lines):
         raise Unreadable(f"cannot read the line {lines[index][1]!r}", lines[index][2])
     return mapping
@@ -241,10 +340,37 @@ def fetch(url, sha, path, cache, local=None):
     return cache[key]
 
 
+ESCAPE = re.compile(r"\\(?:x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8}))")
+CALLS = "groovemap-music/automation/.github/workflows/"
+
+
+def may_call_automation(text):
+    """True when the file could call an automation reusable workflow, however the reference is written.
+
+    This is deliberately wider than a real call: it undoes YAML escapes and drops quotes, whitespace and
+    line-continuation backslashes, so a reference split or escaped inside a quoted scalar is still seen. A file
+    that fails this test cannot name an automation workflow, so it is none of this check's business.
+    """
+
+    def decode(found):
+        try:
+            return chr(int(next(group for group in found.groups() if group), 16))
+        except ValueError:
+            return ""
+
+    flat = ESCAPE.sub(decode, "\n".join(strip_comment(line) for line in text.splitlines()))
+    flat = re.sub(r"\\\r?\n", "", flat)
+    flat = re.sub(r"[\s'\"\\]", "", flat).lower()
+    return CALLS in flat
+
+
 def check_file(path, url, cache, local=None):
     errors = []
+    source = path.read_text(encoding="utf-8", errors="replace")
+    if not may_call_automation(source):
+        return errors
     try:
-        workflow = parse_workflow(path.read_text(encoding="utf-8"))
+        workflow = parse_workflow(source)
     except Unreadable as error:
         raise Unreadable(f"{path}{f':{error.line}' if error.line else ''}: {error}") from None
     try:
@@ -253,7 +379,14 @@ def check_file(path, url, cache, local=None):
         raise Unreadable(f"{path}{f':{error.line}' if error.line else ''}: {error}") from None
     for name, job in jobs.items():
         uses = job.get("uses")
-        match = USES.match(unquote(uses)) if uses else None
+        if uses and uses[:1] in ("'", '"') and closed(uses):
+            try:
+                reference = decode_quoted(uses, uses.line)
+            except Unreadable as error:
+                raise Unreadable(f"{path}:{error.line}: {error}") from None
+        else:
+            reference = unquote(uses) if uses else ""
+        match = USES.match(reference.strip()) if uses else None
         if not match:
             continue
         called, sha = match.groups()
@@ -301,7 +434,7 @@ def main(argv=None):
             print(f"ERROR could not compare permissions, because the pinned workflow could not be fetched: {error}", file=sys.stderr)
             return 2
         except Unreadable as error:
-            errors.append(f"{error} (this check reads a YAML subset and fails closed)")
+            errors.append(f"{error} (this file calls an automation workflow, and this check could not read it; it fails closed)")
     for error in errors:
         print(f"ERROR {error}", file=sys.stderr)
     if errors:

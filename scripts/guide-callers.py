@@ -74,7 +74,7 @@ def check_pin(guide, text, root):
         if (sha, version) != (commit, tag):
             errors.append(
                 f"{guide}: the Quick start pins {version} ({sha[:12]}) but the newest tag is {tag} ({commit[:12]}); "
-                f"move every quick-start pin to `@{commit} # {tag}` (release step 6)"
+                f"move every quick-start pin to `@{commit} # {tag}` (release step 5)"
             )
     return errors
 

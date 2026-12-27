@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 SCRIPT = Path(__file__).resolve().with_name("bump_keeping_release_notes.py")
@@ -22,17 +23,40 @@ PREAMBLE = "# Changelog\n\nAll notable changes.\n\n"
 PREVIOUS = "## v0.1.0 (2026-01-01)\n\n### Release notes\n\nOld notes.\n\n### Feat\n\n- first\n"
 GENERATED = "## v0.2.0 (2026-02-01)\n\n### Fix\n\n- **deps**: move the pin\n\n"
 
-# Like `cz bump --changelog`: everything from `Unreleased` up to the latest version is replaced by
-# the section generated from commits, and the changelog is written before the bump can still fail.
+# Like `cz bump --changelog`: it scans the file top-down the way Commitizen's changelog formats do, so
+# a heading that merely holds a version number, even inside the notes, counts as the latest version.
+# Everything from `Unreleased` up to that heading is replaced by the section generated from commits,
+# and the changelog is written before the bump can still fail.
 FAKE_CZ = """
 import re, sys
 from pathlib import Path
 path, generated, status = Path(sys.argv[1]), sys.argv[2], int(sys.argv[3])
-text = path.read_text(encoding="utf-8")
-latest = re.search(r"^## v", text, re.M).start()
-unreleased = re.search(r"^##+ .*unreleased", text[:latest], re.M | re.I)
-head = text[: unreleased.start() if unreleased else latest]
-path.write_text(head + generated + text[latest:], encoding="utf-8")
+lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+start = end = latest = level = None
+for index, line in enumerate(lines):
+    text = line.strip().lower()
+    title = re.match(r"^(#+) (.*)$", text)
+    if "unreleased" in text and title:
+        start, level = index, len(title.group(1))
+        continue
+    if level and title and len(title.group(1)) == level:
+        end = index
+    if title and re.search(r"v?\\d+\\.\\d+", title.group(2)):
+        latest = index
+        break
+if start is not None and end is None:
+    end = latest
+out = []
+for index, line in enumerate(lines):
+    if index == start:
+        skip = True
+    elif index == end:
+        skip = False
+    if index == latest:
+        out.append(generated)
+    if not (start is not None and start <= index < end):
+        out.append(line)
+path.write_text("".join(out), encoding="utf-8")
 raise SystemExit(status)
 """
 
@@ -184,6 +208,16 @@ class BumpKeepingReleaseNotesTest(unittest.TestCase):
             "### Release notes\n\nIntro.\n\nDetail.\n\n",
         )
 
+    def test_a_version_in_a_notes_heading_does_not_repeat_the_previous_release(self) -> None:
+        notes = "### Release notes\n\nIntro.\n\n#### Container homes are scanned for v0.1.0 callers\n\nBody.\n\n"
+        self.assert_bumped(f"## Unreleased\n\n{notes}", notes)
+        code, after, _ = self.run_bump(f"{PREAMBLE}## Unreleased\n\n{notes}{PREVIOUS}")
+        self.assertEqual((code, after.count("## v0.1.0"), after.count("Old notes."), after.count("Body.")), (0, 1, 1, 1))
+
+    def test_a_word_unreleased_in_a_notes_heading_keeps_the_notes_once(self) -> None:
+        notes = "### Release notes\n\n#### Notes on unreleased builds\n\nBody.\n\n"
+        self.assert_bumped(f"## Unreleased\n\n{notes}", notes)
+
     def test_fenced_headings_are_text(self) -> None:
         notes = "### Release notes\n\nRun:\n\n```sh\n## not a heading\n### nor this\n```\n\n"
         self.assert_bumped(f"## Unreleased\n\n{notes}", notes)
@@ -197,6 +231,44 @@ class BumpKeepingReleaseNotesTest(unittest.TestCase):
         before = f"{PREAMBLE}## Unreleased\n\nKeep me.\n\n{PREVIOUS}"
         code, after, _ = self.run_bump(before, status=17)
         self.assertEqual((code, after), (17, before))
+
+    def write_changelog(self, before: str) -> Path:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        changelog = Path(directory.name) / "CHANGELOG.md"
+        changelog.write_bytes(before.encode("utf-8"))
+        return changelog
+
+    def test_a_missing_command_restores_the_changelog_with_a_one_line_error(self) -> None:
+        before = f"{PREAMBLE}## Unreleased\n\nKeep me.\n\n{PREVIOUS}"
+        changelog = self.write_changelog(before)
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            code = bump.main(("definitely-not-a-command-cz",), changelog)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(changelog.read_bytes(), before.encode("utf-8"))
+        self.assertEqual(len(stderr.getvalue().splitlines()), 1)
+        self.assertIn("definitely-not-a-command-cz", stderr.getvalue())
+
+    def test_an_interrupted_bump_restores_the_changelog_and_reraises(self) -> None:
+        before = f"{PREAMBLE}## Unreleased\n\nKeep me.\n\n{PREVIOUS}"
+        changelog = self.write_changelog(before)
+
+        def interrupted(*_args: object, **_kwargs: object) -> None:
+            self.assertNotIn(b"Keep me.", changelog.read_bytes())  # the notes were set aside for the run
+            raise KeyboardInterrupt
+
+        with mock.patch.object(bump.subprocess, "run", side_effect=interrupted), self.assertRaises(KeyboardInterrupt):
+            bump.main(("cz",), changelog)
+        self.assertEqual(changelog.read_bytes(), before.encode("utf-8"))
+
+    def test_an_unexpected_error_in_the_merge_restores_the_changelog_and_reraises(self) -> None:
+        before = f"{PREAMBLE}## Unreleased\n\nKeep me.\n\n{PREVIOUS}"
+        changelog = self.write_changelog(before)
+        command = (sys.executable, "-c", FAKE_CZ, str(changelog), GENERATED, "0")
+        with mock.patch.object(bump, "keep_release_notes", side_effect=RuntimeError("boom")), self.assertRaises(RuntimeError):
+            bump.main(command, changelog)
+        self.assertEqual(changelog.read_bytes(), before.encode("utf-8"))
 
     def test_a_bump_without_one_new_version_heading_restores_and_fails(self) -> None:
         before = f"{PREAMBLE}## Unreleased\n\nKeep me.\n\n{PREVIOUS}"

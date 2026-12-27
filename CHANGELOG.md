@@ -1,5 +1,46 @@
 # Changelog
 
+## Unreleased
+
+### Release notes
+
+#### `setup-tools` is removed (breaking)
+
+`.github/actions/setup-tools` is gone. No workflow in this repository used it: the reusable
+workflows and `ci.yml` call `jdx/mise-action` directly. No GrooveMap repository referenced it either.
+
+**Caller action required.** A workflow that uses
+`groovemap-music/automation/.github/actions/setup-tools@<sha>` replaces that step with
+`jdx/mise-action` at the revision `reusable-ci.yml` pins, with `install: true` and `cache: true`,
+before moving the pin.
+
+#### The GitHub Release job's guards cannot be switched off
+
+`just check` now fails when a step of the opt-in `github-release` job, or the `publish` step that
+records the attested file-set digest, gets a condition. It also fails when `github-release` stops
+running `publish`'s handoff and checksum programs. A behaviour test runs the digest binding against
+a wrong, an empty and a changed file set. No caller action.
+
+#### The database-fixture guard sees pytest-mock and bare connection names
+
+`validate-database-fixtures` accepted `mocker.MagicMock()` in a `neo4j_driver` fixture,
+`mocker.patch('psycopg.connect')`, an unspecced fixture named `session`, and
+`patch.object(neo4j.GraphDatabase, 'driver')`. A `mocker` fixture now resolves like `unittest.mock`.
+A fixture named only `session`, `driver`, `pool`, `connection`, `conn`, `cursor`, `transaction` or
+`tx` (mock-style affixes aside) is a database boundary unless its source names another transport,
+such as RabbitMQ. `patch.object` needs a third argument to count as a replacement. Callers may see
+new findings; no GrooveMap repository's `tests` directory gains one. Fix them with
+`mocker.create_autospec(...)` or `mocker.patch(..., autospec=True)`.
+
+#### Publication hygiene scans loopback URLs and percent-encoded paths
+
+A home path in an `http` or `https` URL on this machine (`localhost`, `*.localhost`, `127.x.x.x`,
+`0.0.0.0`, `[::1]`, `[::]`) now fails, as dev servers serve files under their real path. Web pages on
+other hosts still pass. Text with percent escapes is also scanned decoded, so `%2Fhome%2F<name>`
+fails. When a pull request adds both a finding and the allowlist entry that would exempt it, the
+hint now says to land the entry in its own reviewed pull request first. A scan of the tracked trees
+and full histories of all 21 GrooveMap repositories found no new finding. No caller action.
+
 ## v0.3.0 (2026-12-26)
 
 ### Release notes

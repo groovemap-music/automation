@@ -147,6 +147,60 @@ class ClassificationTests(unittest.TestCase):
             with self.subTest(scheme=scheme):
                 self.assertEqual(hygiene.classify_content(f"{scheme}://host{linux}/{NAME}/x\n".encode()), [])
 
+    def test_a_url_on_this_machine_is_a_file_path(self):
+        # The 2026-12-26 re-judge (F8): a dev server serves the developer's own files under their real path.
+        mac, linux = "/" + "Us" + "ers", "/" + "ho" + "me"
+        for host in ("localhost", "localhost:5173", "LOCALHOST", "app.localhost:3000", "127.0.0.1:8000", "127.1.2.3",
+                     "[::1]:3000", "[::]", "0.0.0.0:8080", "user@localhost"):
+            for scheme in ("http", "https"):
+                with self.subTest(host=host, scheme=scheme):
+                    self.assertEqual(hygiene.classify_content(f"{scheme}://{host}/@fs{mac}/{NAME}/app/main.ts\n".encode()), ["home-path-macos"])
+                    self.assertEqual(hygiene.classify_content(f"{scheme}://{host}{linux}/{NAME}\n".encode()), ["home-path-linux"])
+        escaped = '"' + f"http://localhost:5173{linux}/{NAME}/x".replace("/", "\\/") + '"\n'
+        self.assertEqual(hygiene.classify_content(escaped.encode()), ["home-path-linux"])
+        # Other hosts keep the web-page exemption, including ones that only start like a loopback name.
+        for host in ("example.invalid", "localhost.example.invalid", "127.0.0.1.example.invalid", "notlocalhost"):
+            with self.subTest(host=host):
+                self.assertEqual(hygiene.classify_content(f"https://{host}{mac}/{NAME}/page\n".encode()), [])
+
+    def test_percent_encoded_paths_are_decoded_before_scanning(self):
+        mac, linux, users = "/" + "Us" + "ers", "/" + "ho" + "me", "Us" + "ers"
+        for sample, label in (
+            (f"see {mac}/{NAME}/x".replace("/", "%2F"), "home-path-macos"),
+            (f"see {linux}/{NAME}/x".replace("/", "%2f"), "home-path-linux"),
+            (f"path={linux}/{NAME}".replace("/", "%252F"), "home-path-linux"),
+            (f"C%3A%5C{users}%5C{NAME}%5Cproject", "home-path-windows"),
+            (f"file%3A%2F%2F{mac}/{NAME}".replace("/", "%2F"), "home-path-macos"),
+            (f"https://example.invalid/open?path={mac}/{NAME}/x".replace("?path=/", "?path=%2F").replace(f"{NAME}/", f"{NAME}%2F"), "home-path-macos"),
+            (f"http://localhost:5173/@fs{mac}/{NAME}".replace("/@fs/", "/@fs%2F"), "home-path-macos"),
+        ):
+            with self.subTest(sample=sample):
+                # Only the decoded view holds the home path; the raw text never spells it out.
+                for prefix in (mac, linux, "\\" + users):
+                    self.assertNotIn(prefix, sample)
+                self.assertEqual(hygiene.classify_content(sample.encode()), [label])
+        # A UTF-16 file and a binary file are decoded the same way.
+        encoded = f"see {mac}/{NAME}/x".replace("/", "%2F")
+        self.assertEqual(hygiene.classify_content(encoded.encode("utf-16")), ["home-path-macos"])
+        self.assertEqual(hygiene.classify_content(b"\x00\x01" + encoded.encode() + b"\x00"), ["home-path-macos"])
+        # Every escape is decoded, so a fully encoded URL cannot pass its query, or a path split off by
+        # an encoded space, as part of a web page's path.
+        encode = lambda text: "".join(f"%{ord(c):02X}" if c in "/:?=# " else c for c in text)
+        for sample, label in (
+            (encode(f"https://example.invalid/open?path={mac}/{NAME}/x"), "home-path-macos"),
+            ("https://example.invalid/r?u=" + encode(f"https://example.invalid/p?q={linux}/{NAME}"), "home-path-linux"),
+            (encode(f"https://example.invalid {mac}/{NAME}"), "home-path-macos"),
+            (encode(f"https://example.invalid#{linux}/{NAME}"), "home-path-linux"),
+            # The accepted cost: a literal web URL with an encoded space before a home-shaped segment.
+            (f"https://example.invalid/a%20b{mac}/{NAME}/page\n", "home-path-macos"),
+        ):
+            with self.subTest(sample=sample):
+                self.assertEqual(hygiene.classify_content(sample.encode()), [label])
+        # An encoded web page URL keeps the web-page exemption, and stray escapes match nothing.
+        for sample in (encode(f"https://example.invalid{mac}/{NAME}/page") + "\n", "100%2F7 and 50%25 off\n"):
+            with self.subTest(sample=sample):
+                self.assertEqual(hygiene.classify_content(sample.encode()), [])
+
     def test_binary_content_embeds_two_byte_paths_at_either_alignment(self):
         for encoding in ("utf-16-le", "utf-16-be"):
             for padding in (b"\x00\x01", b"\x00\x01\x02"):
@@ -758,6 +812,31 @@ class PullRequestAllowlistTests(unittest.TestCase):
         self.assertIn("in worktree: notes.txt (exempted only by an allowlist entry this pull request adds)", result.stderr)
         self.assertIn("::warning title=Publication hygiene allowlist::this pull request adds allowlist entry notes.txt", result.stdout)
         self.assertNotIn(NAME, result.stdout + result.stderr)
+        self.assertIn("land the allowlist entry in its own reviewed pull request first", result.stderr)
+        self.assertNotIn("add a reviewed exact path", result.stderr, "do not tell the author to add the entry they just added")
+
+    def test_a_pull_request_that_adds_a_container_home_and_its_account_is_told_to_land_the_entry_first(self):
+        # The 2026-12-26 re-judge (F10): the hint told this author to declare the account they had just declared.
+        repo, base = self.base_repo()
+        home = LINUX_PATH.rsplit("/", 2)[0]
+        repo.commit("worker", {"Dockerfile": f"ENV APP={home}/app\n", hygiene.ALLOWLIST_NAME: f"account: {NAME}\n"})
+        result = self.review(repo, base)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Dockerfile (exempted only by an allowlist entry this pull request adds)", result.stderr)
+        self.assertIn("land the allowlist entry in its own reviewed pull request first", result.stderr)
+        self.assertNotIn(f"declare `{hygiene.ACCOUNT_PREFIX} <name>`", result.stderr)
+        # Only the warning names the entry the pull request adds; no error line repeats a matched path.
+        self.assertNotIn(home, result.stdout + result.stderr)
+
+    def test_a_pull_request_with_its_own_and_other_findings_gets_both_hints(self):
+        repo, base = self.base_repo()
+        repo.commit("mixed", {"notes.txt": f"{MAC_PATH}\n", "other.txt": f"{LINUX_PATH}\n", hygiene.ALLOWLIST_NAME: "notes.txt\n"})
+        result = self.review(repo, base)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("land the allowlist entry in its own reviewed pull request first", result.stderr)
+        self.assertIn(f"declare `{hygiene.ACCOUNT_PREFIX} <name>`", result.stderr)
+        plain = check(repo.path, "--base", base, "--head", "HEAD")
+        self.assertNotIn("land the allowlist entry", plain.stderr, "a scan without a pull request base has no self-exemption")
 
     def test_a_leak_changed_in_the_range_fails_even_when_the_entry_was_added_in_a_later_commit(self):
         repo, base = self.base_repo(notes_old="synthetic\n")

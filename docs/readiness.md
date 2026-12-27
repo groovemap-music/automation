@@ -9,8 +9,12 @@ Readiness is proven locally by `just check` without credentials or live service 
 
 - the actual workflow interfaces are parsed and every referenced input must be declared;
 - every caller-configured gate is a parsed step that runs exactly its input under `shell: bash`,
-  with no condition; guard and evidence steps run without a condition; every job keeps its exact
-  condition and dependencies, so `Required result` still runs after a failure;
+  with no condition; guard and evidence steps run without a condition, including every step of the
+  opt-in `github-release` job; every job keeps its exact condition and dependencies, so
+  `Required result` still runs after a failure;
+- the `github-release` job runs the same handoff and checksum programs as the attesting `publish`
+  job, and its binding step is run against a wrong, an empty and a changed file set and must refuse
+  each one;
 - no workflow or composite action may use `continue-on-error` or swallow a failure with `|| true`,
   `|| :`, `|| exit 0`, or `set +e`, apart from one declared best-effort credential cleanup;
 - the interface, private-library, release-identity, release-path, release-handoff, and checksum
@@ -25,6 +29,21 @@ Readiness is proven locally by `just check` without credentials or live service 
 - release trigger, repository, artifact, image, and revision identities are checked; and
 - checksum, legal-notice, SBOM, artifact-provenance, and image-provenance evidence is derived from
   the rendered release steps and required by the release fixture.
+
+### Gate edits that `just check` lets through on purpose
+
+The 2026-12-26 re-judge made one-line gate-weakening edits and ran each through `just check`. Three
+still pass, and each is harmless because a later check still fails the same run:
+
+- **Removing the fork-and-private-library exit** in `Validate interface and fail closed`. A fork
+  pull request gets no secrets, so the private-library credentials check right after it still exits
+  1. Only the clearer message is lost.
+- **Removing the exit in `Validate timeout-minutes`.** The job's own `timeout-minutes` expression
+  uses the input only when it lies from 1 to 120 and otherwise falls back to 45, so a bad value can
+  never raise the limit above 120 minutes or remove it. Only the error message is lost.
+- **Removing the `else ... = skipped` branch for browser Codecov in `Required result`.** That branch
+  runs only when Codecov upload or the browser mapping is off. The `browser-codecov` job's own
+  condition then makes it skip, so there is no result for the check to reject.
 
 The fixtures are contract examples, not runnable service source. They contain synthetic names,
 commands, revisions, and artifact paths and never authenticate or publish.

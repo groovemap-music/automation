@@ -85,6 +85,60 @@ PROBES = {
         "def build():\n    return MagicMock()\n\n@pytest.fixture\ndef http_client():\n    return build()\n",
         False,
     ),
+    "unspecced patch.object": (
+        "import neo4j\n\n@pytest.fixture\ndef graph_driver():\n"
+        "    with patch.object(neo4j.GraphDatabase, 'driver') as driver:\n        yield driver\n",
+        True,
+    ),
+    "patch.object with a replacement": (
+        "import neo4j\n\n@pytest.fixture\ndef graph_driver(fake):\n"
+        "    with patch.object(neo4j.GraphDatabase, 'driver', fake) as driver:\n        yield driver\n",
+        False,
+    ),
+    # The 2026-12-26 re-judge's surviving probes (F7): pytest-mock, and a fixture named only `session`.
+    "pytest-mock constructor": ("@pytest.fixture\ndef neo4j_driver(mocker):\n    return mocker.MagicMock()\n", True),
+    "pytest-mock patch": ("@pytest.fixture\ndef pg(mocker):\n    return mocker.patch('psycopg.connect')\n", True),
+    "session-named fixture": ("@pytest.fixture\ndef session():\n    return MagicMock()\n", True),
+    "pytest-mock patch.object": (
+        "import neo4j\n\n@pytest.fixture\ndef graph(mocker):\n"
+        "    return mocker.patch.object(neo4j.GraphDatabase, 'driver')\n",
+        True,
+    ),
+    "pytest-mock with a return value only": (
+        "@pytest.fixture\ndef pg(mocker):\n    return mocker.patch('psycopg.connect', return_value=None)\n",
+        True,
+    ),
+    "scoped pytest-mock fixture": (
+        "@pytest.fixture(scope='module')\ndef neo4j_driver(module_mocker):\n    return module_mocker.AsyncMock()\n",
+        True,
+    ),
+    "MockerFixture-typed helper": (
+        "def build(m: 'MockerFixture'):\n    return m.AsyncMock()\n\n"
+        "@pytest.fixture\ndef neo4j_session(mocker):\n    return build(mocker)\n",
+        True,
+    ),
+    "pool-named fixture with a mock prefix": ("@pytest.fixture\ndef mock_pool(mocker):\n    return mocker.Mock()\n", True),
+    "connection-named fixture": ("@pytest.fixture\ndef _connection():\n    return mock.AsyncMock()\n", True),
+    "pytest-mock specced constructor": (
+        "@pytest.fixture\ndef neo4j_driver(mocker):\n    return mocker.MagicMock(spec=Driver)\n",
+        False,
+    ),
+    "pytest-mock autospec patch": (
+        "@pytest.fixture\ndef pg(mocker):\n    return mocker.patch('psycopg.connect', autospec=True)\n",
+        False,
+    ),
+    "pytest-mock autospec constructor": (
+        "@pytest.fixture\ndef neo4j_driver(mocker):\n    return mocker.create_autospec(Driver, instance=True)\n",
+        False,
+    ),
+    "pytest-mock outside a database fixture": ("@pytest.fixture\ndef http_client(mocker):\n    return mocker.MagicMock()\n", False),
+    "qualified session name": ("@pytest.fixture\ndef http_session():\n    return MagicMock()\n", False),
+    "qualified connection name": ("@pytest.fixture\ndef amqp_connection():\n    return MagicMock()\n", False),
+    "connection named for another transport": (
+        "@pytest.fixture\ndef mock_connection():\n    \"\"\"A RabbitMQ blocking connection.\"\"\"\n    return MagicMock()\n",
+        False,
+    ),
+    "specced session": ("@pytest.fixture\ndef session():\n    return MagicMock(spec=Session)\n", False),
 }
 
 
@@ -112,5 +166,8 @@ for label, (source, must_fail) in PROBES.items():
 helper_probe = probe(PROBES["same-file helper"][0])
 assert "through helper 'build'" in helper_probe.stderr
 assert "patch without autospec or spec" in probe(PROBES["unspecced patch"][0]).stderr
+mocker_probe = probe(PROBES["pytest-mock constructor"][0])
+assert "unspecced MagicMock in database-boundary fixture 'neo4j_driver'" in mocker_probe.stderr, mocker_probe.stderr
+assert "patch without autospec or spec in database-boundary fixture 'pg'" in probe(PROBES["pytest-mock patch"][0]).stderr
 
 print("Validated database-fixture checker contract fixtures.")

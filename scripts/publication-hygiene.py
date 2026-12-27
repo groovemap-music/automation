@@ -91,9 +91,18 @@ def compile_patterns(accounts: frozenset[str] = frozenset()) -> tuple[Patterns, 
 TEXT_PATTERNS, BINARY_PATTERNS = compile_patterns()
 # A web page's path is not a file system path: `https://<host>/<home>/<page>` names a page. Only
 # http and https are exempt: `file:`, `ssh:`, `sftp:`, `smb:`, editor links and unknown schemes name
-# files on some machine and are still scanned.
+# files on some machine and are still scanned. So is a URL on this machine: a dev server such as
+# `http://localhost:<port>/@fs<home>/...` serves the developer's own files under their real path.
 WEB_SCHEMES = (b"http", b"https")
-_URL_TOKEN = re.compile(rb"([A-Za-z][A-Za-z0-9+.\-]*):(?:\\*/){2}[^\x00-\x20\"'<>`?#=]*")
+_URL_TOKEN = re.compile(rb"([A-Za-z][A-Za-z0-9+.\-]*):(?:\\*/){2}([^\x00-\x20\"'<>`?#=/\\]*)[^\x00-\x20\"'<>`?#=]*")
+_LOOPBACK_HOSTS = (b"localhost", b"0.0.0.0", b"[::1]", b"[::]", b"[0:0:0:0:0:0:0:1]")
+_LOOPBACK_IPV4 = re.compile(rb"127(?:\.[0-9]{1,3}){3}")
+_PERCENT_ESCAPE = re.compile(rb"%([0-9A-Fa-f]{2})")
+# Each round undoes one layer of percent-encoding; `%252F` is `/` encoded twice. Every escape is
+# decoded, delimiters included: keeping `%3F` or `%20` encoded would let a fully encoded URL pass its
+# query, or a split-off path, as part of a web page's path. The cost is that a literal web URL with an
+# encoded space or `?` before a home-shaped segment is reported; allowlist such a file after review.
+_PERCENT_ROUNDS = 3
 _TOKEN_DELIMITERS = re.compile(rb"[\x00-\x20\"'<>()\[\]{}`,;|]")
 _URL_LOOKBACK = 2048
 _UTF16_BOMS = (b"\xff\xfe", b"\xfe\xff")
@@ -144,13 +153,41 @@ def bytecode_path(path: str) -> bool:
     return "__pycache__" in parts or parts[-1].lower().endswith(BYTECODE_SUFFIXES)
 
 
+def is_loopback(authority: bytes) -> bool:
+    """Whether a URL authority (`[user@]host[:port]`) names this machine."""
+    host = authority.rpartition(b"@")[2].lower()
+    if host.startswith(b"["):
+        host = host[: host.find(b"]") + 1] if b"]" in host else host
+    else:
+        host = host.partition(b":")[0]
+    host = host.rstrip(b".")
+    return (
+        not host
+        or host in _LOOPBACK_HOSTS
+        or host.endswith(b".localhost")
+        or _LOOPBACK_IPV4.fullmatch(host) is not None
+    )
+
+
 def in_web_url(data: bytes, start: int) -> bool:
-    """Whether the match at `start` is the path of an http or https URL."""
+    """Whether the match at `start` is the path of an http or https URL on another host."""
     window = data[max(0, start - _URL_LOOKBACK) : start]
     delimiters = [match.end() for match in _TOKEN_DELIMITERS.finditer(window)]
     token = window[delimiters[-1] if delimiters else 0 :]
     url = _URL_TOKEN.fullmatch(token)
-    return url is not None and url.group(1).lower() in WEB_SCHEMES
+    return url is not None and url.group(1).lower() in WEB_SCHEMES and not is_loopback(url.group(2))
+
+
+def percent_decoded(view: bytes) -> list[bytes]:
+    """Return each percent-decoded layer of a view that differs from the one before it."""
+    layers = []
+    for _ in range(_PERCENT_ROUNDS):
+        decoded = _PERCENT_ESCAPE.sub(lambda match: bytes([int(match.group(1), 16)]), view)
+        if decoded == view:
+            break
+        layers.append(decoded)
+        view = decoded
+    return layers
 
 
 def decoded_text(data: bytes) -> bytes | None:
@@ -170,7 +207,17 @@ def scan_views(data: bytes, accounts: frozenset[str] = frozenset()) -> list[tupl
     A text file is scanned as it is, and also decoded to UTF-8 if a byte order mark says it is UTF-16
     or UTF-32. A binary file is scanned as bytes, and also as UTF-16 in both byte orders at both
     alignments, because compiled formats and BOM-less UTF-16 text store paths as two-byte characters.
+    Every view that holds a percent escape is also scanned percent-decoded, so `%2F` hides nothing.
     """
+    return [
+        (layer, patterns)
+        for view, patterns in encoded_views(data, accounts)
+        for layer in (view, *percent_decoded(view))
+    ]
+
+
+def encoded_views(data: bytes, accounts: frozenset[str]) -> list[tuple[bytes, Patterns]]:
+    """The raw and character-set-decoded views of a blob, before any percent-decoding."""
     text_patterns, binary_patterns = compile_patterns(accounts)
     # A byte order mark adds a decoded view; it never replaces the raw bytes, so a file that only
     # claims to be UTF-16 is still scanned as what it is.
@@ -189,7 +236,7 @@ def scan_views(data: bytes, accounts: frozenset[str] = frozenset()) -> list[tupl
 
 
 def classify_content(data: bytes, accounts: frozenset[str] = frozenset()) -> list[str]:
-    """Return the home-path classes found in a blob, in a fixed order, ignoring web URL paths."""
+    """Return the home-path classes found in a blob, in a fixed order, ignoring other hosts' URL paths."""
     views = scan_views(data, accounts)
     found = set()
     for view, patterns in views:
@@ -533,12 +580,21 @@ def main(argv: list[str] | None = None) -> int:
             print(error_line(f"{label} in {where}: {printable(path)}{note}"), file=sys.stderr)
         summary = ", ".join(f"{label}: {count}" for label, count in sorted(counts.items()))
         print(error_line(f"publication hygiene failed with {len(findings)} finding(s) ({summary})"), file=sys.stderr)
-        print(
-            "Matched text is never printed. Remove the file and rewrite unpublished history; for a finding in published "
-            "history of a file still in use, add `<full commit hash> <path>` to the allowlist; add a reviewed exact path only "
-            f"for a file that is never scanned; for a service account that is not a person, declare `{ACCOUNT_PREFIX} <name>` there.",
-            file=sys.stderr,
-        )
+        hints = ["Matched text is never printed."]
+        if self_exempt:
+            # The author already added the entry the general advice would point to. Saying so again
+            # sends them round in a loop; what they lack is the separate review of that entry.
+            hints.append(
+                "An allowlist entry cannot exempt a finding in the pull request that adds it: land the allowlist entry in "
+                "its own reviewed pull request first, then rebase this one onto it."
+            )
+        if len(self_exempt) < len(findings):
+            hints.append(
+                "Remove the file and rewrite unpublished history; for a finding in published history of a file still in use, "
+                "add `<full commit hash> <path>` to the allowlist; add a reviewed exact path only for a file that is never "
+                f"scanned; for a service account that is not a person, declare `{ACCOUNT_PREFIX} <name>` there."
+            )
+        print(" ".join(hints), file=sys.stderr)
         return 1
     if stale:
         print(error_line(f"publication hygiene failed with {len(stale)} stale commit exception(s)"), file=sys.stderr)

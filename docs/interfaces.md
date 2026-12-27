@@ -649,9 +649,16 @@ binaries for that. The check fails on:
   `docs/home/<page>` with a real page name, therefore fails too; allowlist such a file after review.
   These do not match in text: placeholders such as `/home/<name>/` or `$HOME`,
   explicitly relative paths that start with `./`, `../` or `~/`, and the path of an `http` or
-  `https` URL, such as `https://<host>/home/<page>`. Every other scheme, such as `file:`, `ssh:`,
+  `https` URL on another host, such as `https://<host>/home/<page>`. A URL on this machine still
+  fails: `localhost` or a `*.localhost` name, `127.x.x.x`, `0.0.0.0`, `[::1]` or `[::]`, with any
+  port, because a dev server such as `http://localhost:<port>/@fs/home/<name>/...` serves the
+  developer's own files under their real path. Every other scheme, such as `file:`, `ssh:`,
   `sftp:`, `smb:` or an editor link, names a file on some machine and still fails, and so does a
-  home path in a URL's query string. A drive letter must not end a longer word, so the `e:` of a
+  home path in a URL's query string. Text with percent escapes is also scanned decoded, up to
+  three layers deep, so `%2Fhome%2F<name>` and `C%3A%5CUsers%5C<name>` fail too. Every escape is
+  decoded, so a fully encoded URL cannot pass its query string as a web page's path. As a result, a
+  web URL with an encoded space or `?` before a home-shaped segment fails as well; allowlist such a
+  file after review. A drive letter must not end a longer word, so the `e:` of a
   `file:` URL does not start a Windows path, but the `C:` of a `-IC:` compiler flag does.
   A text file that starts with a UTF-16 or UTF-32 byte order mark is also scanned decoded; the mark
   never stops the raw bytes from being scanned.
@@ -735,8 +742,9 @@ empty allowlist. So entries a pull request adds do not apply to that pull reques
 
 - Each added entry, path or `account:`, prints a `::warning` annotation that names it.
 - A finding the added entries would exempt fails the check when the pull request adds or changes
-  that file, with the note "exempted only by an allowlist entry this pull request adds". Land the
-  entry in a reviewed change first, then the file.
+  that file, with the note "exempted only by an allowlist entry this pull request adds". The hint
+  then says to land the allowlist entry in its own reviewed pull request first and rebase onto it,
+  not to add the entry the pull request already adds.
 - A finding in a file the pull request does not change, which the added entry exempts, only
   warns, so a reviewer can accept an existing reviewed leak.
 
@@ -1346,11 +1354,12 @@ lock by relaxing the check.
 
 ## Composite actions
 
-`.github/actions/setup-tools` has no inputs or outputs; it installs the caller's `.mise.toml`
-toolchain using the pinned mise action and its cache. Dependabot updates its pin together with the
-workflows' pin of the same action, and `just check` fails if the two ever differ. `.github/actions/validate-python-policy` also
-has no inputs or outputs and applies GrooveMap's shared Python configuration policy with Python
-standard-library code.
+`.github/actions/validate-python-policy` has no inputs or outputs and applies GrooveMap's shared
+Python configuration policy with Python standard-library code.
+
+There is no `setup-tools` action any more: no workflow here or in a caller used it. The reusable
+workflows install the caller's `.mise.toml` toolchain with `jdx/mise-action` at the pinned revision,
+and a caller that wants the same in its own workflow calls that action directly.
 
 The action enforces the Python 3.14 contract from the organization's Python support policy:
 `project.requires-python` equivalent to `>=3.14,<3.15`, Ruff `target-version = "py314"` and Mypy
@@ -1396,10 +1405,16 @@ newline-separated list of repository-relative Python files or directories. The c
 repository-local paths and lines and runs without importing the caller's application or database
 drivers. The guard is a heuristic source scan, not a proof: it follows module-level aliases such as
 `Fake = MagicMock`, same-file helper functions a database fixture calls, and fixtures whose source
-names `db` or `database` as well as Neo4j, psycopg, or PostgreSQL. It also rejects `patch(...)` of a
-database target that sets none of `autospec`, `spec`, `spec_set`, or `new`. It cannot see helpers in
-other files, dynamically built mocks, or fixtures that never name a database, so review those by
-hand. A boundary with no importable runtime interface may exempt one constructor call with a
+names `db` or `database` as well as Neo4j, psycopg, or PostgreSQL. It sees pytest-mock too: a
+`mocker` (or `class_mocker`, `module_mocker`, `package_mocker`, `session_mocker`, or any parameter
+typed `MockerFixture`) counts as `unittest.mock`, so `mocker.MagicMock()` and `mocker.patch(...)`
+are judged like `MagicMock()` and `patch(...)`. A fixture whose own name is a bare connection word
+(`session`, `driver`, `pool`, `connection`, `conn`, `cursor`, `transaction`, or `tx`, with or
+without a `mock_`, `fake_`, `stub_`, `dummy_`, or `async_` affix) counts as a database boundary
+unless its source names another transport such as RabbitMQ, Redis, or HTTP. It also rejects
+`patch(...)` or `patch.object(...)` of a database target that sets none of `autospec`, `spec`,
+`spec_set`, or a replacement. It cannot see helpers in other files, dynamically built mocks, or
+other fixtures that never name a database, so review those by hand. A boundary with no importable runtime interface may exempt one constructor call with a
 nonempty reason on that call's source line:
 
 ```python

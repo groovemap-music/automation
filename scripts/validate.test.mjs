@@ -433,7 +433,7 @@ test("admits only references the organization allowlist snapshot permits", () =>
   assert.equal(validateActionAllowlist(`github/codeql-action/analyze@${REVISION}`, ALLOWLIST), null);
   assert.equal(validateActionAllowlist(`groovemap-music/automation/.github/workflows/reusable-ci.yml@${REVISION}`, ALLOWLIST), null);
   assert.equal(validateActionAllowlist(`groovemap-music/.github/.github/workflows/stale.yml@${REVISION}`, ALLOWLIST), null);
-  assert.equal(validateActionAllowlist("./.github/actions/setup-tools", ALLOWLIST), null);
+  assert.equal(validateActionAllowlist("./.github/actions/validate-python-policy", ALLOWLIST), null);
   assert.equal(validateActionAllowlist(`docker://ghcr.io/example/tool@sha256:${"b".repeat(64)}`, ALLOWLIST), null);
   assert.match(validateActionAllowlist(`unknown-owner/exfiltrate@${REVISION}`, ALLOWLIST), /not in the organization Actions allowlist/);
 
@@ -459,7 +459,9 @@ test("every reusable workflow and composite action reference is allowlisted", ()
     REUSABLE_CI,
     REUSABLE_RELEASE,
     readFileSync(resolve(ROOT, ".github/workflows/ci.yml"), "utf8"),
-    readFileSync(resolve(ROOT, ".github/actions/setup-tools/action.yml"), "utf8"),
+    ...readdirSync(resolve(ROOT, ".github/actions"))
+      .filter((name) => existsSync(resolve(ROOT, ".github/actions", name, "action.yml")))
+      .map((name) => readFileSync(resolve(ROOT, ".github/actions", name, "action.yml"), "utf8")),
   ];
   const references = sources.flatMap((source) => source.split("\n")).filter((line) => line.includes("uses:"));
   assert.ok(references.length > 0, "the workflows must declare action references");
@@ -1555,15 +1557,15 @@ const COMPOSITE_ACTION_DIRECTORIES = readdirSync(resolve(ROOT, ".github/actions"
   .map((name) => `/.github/actions/${name}`);
 
 test("Dependabot github-actions updates cover every composite action directory", () => {
-  assert.ok(COMPOSITE_ACTION_DIRECTORIES.includes("/.github/actions/setup-tools"));
+  assert.ok(COMPOSITE_ACTION_DIRECTORIES.includes("/.github/actions/validate-python-policy"));
   assert.deepEqual(dependabotActionCoverageIssues(DEPENDABOT, COMPOSITE_ACTION_DIRECTORIES), []);
 
-  // The configuration that left setup-tools on mise-action v4.3.0 while every workflow moved to v5.
+  // The configuration that once left a composite action on mise-action v4.3.0 while every workflow moved to v5.
   const rootOnly = DEPENDABOT.replace(/^    directories:.*$/m, "    directory: /");
   assert.notEqual(rootOnly, DEPENDABOT);
   const issues = dependabotActionCoverageIssues(rootOnly, COMPOSITE_ACTION_DIRECTORIES);
   assert.equal(issues.length, COMPOSITE_ACTION_DIRECTORIES.length);
-  assert.ok(issues.some((issue) => issue.includes("/.github/actions/setup-tools")));
+  assert.ok(issues.some((issue) => issue.includes("/.github/actions/validate-python-policy")));
 
   const withoutRoot = DEPENDABOT.replace(/^    directories:.*$/m, '    directories: ["/.github/actions/*"]');
   assert.deepEqual(dependabotActionCoverageIssues(withoutRoot, COMPOSITE_ACTION_DIRECTORIES).map((issue) => issue.match(/cover (\S+);/)[1]), ["/"]);
@@ -1573,12 +1575,12 @@ test("reads Dependabot directories from directory, inline lists, block lists and
   const config = (body) => `version: 2\nupdates:\n  - package-ecosystem: npm\n    directory: /web\n  - package-ecosystem: github-actions\n${body}    schedule:\n      interval: weekly\n`;
   assert.deepEqual(dependabotActionsDirectories(config("    directory: /\n")), ["/"]);
   assert.deepEqual(dependabotActionsDirectories(config("    directories: ['/', \"/.github/actions/*\"]\n")), ["/", "/.github/actions/*"]);
-  assert.deepEqual(dependabotActionsDirectories(config("    directories:\n      - /\n      - /.github/actions/setup-tools # one\n")), ["/", "/.github/actions/setup-tools"]);
+  assert.deepEqual(dependabotActionsDirectories(config("    directories:\n      - /\n      - /.github/actions/validate-database-fixtures # one\n")), ["/", "/.github/actions/validate-database-fixtures"]);
 
-  const directories = ["/.github/actions/setup-tools", "/.github/actions/validate-python-policy"];
+  const directories = ["/.github/actions/validate-database-fixtures", "/.github/actions/validate-python-policy"];
   assert.deepEqual(dependabotActionCoverageIssues(config("    directories: [/, /.github/actions/**]\n"), directories), []);
   assert.deepEqual(dependabotActionCoverageIssues(config("    directories: [/, /.github/actions/*/]\n"), directories), []);
-  const one = dependabotActionCoverageIssues(config("    directories:\n      - /\n      - /.github/actions/setup-tools\n"), directories);
+  const one = dependabotActionCoverageIssues(config("    directories:\n      - /\n      - /.github/actions/validate-database-fixtures\n"), directories);
   assert.deepEqual(one.map((issue) => issue.match(/cover (\S+);/)[1]), ["/.github/actions/validate-python-policy"]);
   // `*` does not cross a directory boundary, and another ecosystem's directories do not count.
   assert.equal(dependabotActionCoverageIssues(config("    directories: [/, /.github/*]\n"), directories).length, 2);
@@ -1594,17 +1596,17 @@ test("rejects one action repository pinned at two revisions across workflows and
   ].map((path) => [path, readFileSync(resolve(ROOT, path), "utf8")]);
   assert.deepEqual(actionPinDriftIssues(sources), []);
 
-  // The shipped setup-tools pin the 2026-12-14 review found one major version behind.
+  // The 2026-12-14 review found a composite action's mise pin one major version behind the workflows'.
   const stale = sources.map(([path, content]) => [
     path,
-    path.endsWith("setup-tools/action.yml")
+    path.endsWith("reusable-release.yml")
       ? content.replace(/jdx\/mise-action@[a-f0-9]{40} # \S+/, "jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0")
       : content,
   ]);
   const [issue, ...rest] = actionPinDriftIssues(stale);
   assert.deepEqual(rest, []);
   assert.match(issue, /^jdx\/mise-action is pinned at 2 revisions/);
-  assert.match(issue, /c2a87611a18de5b3828c5652fe268e992400cb5c \(v4\.3\.0\) at \.github\/actions\/setup-tools\/action\.yml:\d+/);
+  assert.match(issue, /c2a87611a18de5b3828c5652fe268e992400cb5c \(v4\.3\.0\) at \.github\/workflows\/reusable-release\.yml:\d+/);
   assert.match(issue, /\(v5\.\d+\.\d+\) at \.github\/workflows\/ci\.yml:\d+/);
 
   const a = "a".repeat(40);
@@ -1614,7 +1616,7 @@ test("rejects one action repository pinned at two revisions across workflows and
   assert.equal(actionPinDriftIssues(one([`uses: github/codeql-action/init@${a} # v4.1.0`, `uses: github/codeql-action/analyze@${b} # v4.2.0`])).length, 1);
   assert.deepEqual(actionPinDriftIssues(one([`uses: github/codeql-action/init@${a} # v4.1.0`, `- uses: github/codeql-action/analyze@${a} # v4.1.0`])), []);
   // Local actions and container digests are not repository pins.
-  assert.deepEqual(actionPinDriftIssues(one(["uses: ./.github/actions/setup-tools", "uses: ./.github/actions/validate-python-policy"])), []);
+  assert.deepEqual(actionPinDriftIssues(one(["uses: ./.github/actions/validate-database-fixtures", "uses: ./.github/actions/validate-python-policy"])), []);
   assert.deepEqual(actionPinDriftIssues(one([`uses: docker://ghcr.io/x/y@sha256:${"c".repeat(64)}`, `uses: docker://ghcr.io/x/y@sha256:${"d".repeat(64)}`])), []);
 });
 
@@ -2194,7 +2196,7 @@ test("rejects an unpinned, unversioned, or ungated Rust compiler cache", () => {
   const unversioned = "        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba";
   assert.match(validateActionPin(unversioned), /released version in a trailing comment/);
   assert.match(validateActionPin("        uses: mozilla-actions/sccache-action@v0.0.11 # v0.0.11"), /immutable digest/);
-  assert.equal(validateActionPin("        uses: ./.github/actions/setup-tools"), null);
+  assert.equal(validateActionPin("        uses: ./.github/actions/validate-python-policy"), null);
 
   const gate = "        if: (inputs.language == 'rust' && inputs.rust-compiler-cache != 'off')"
     + " || (inputs.language == 'mixed' && inputs.rust-compiler-cache == 'on')\n";
@@ -3421,6 +3423,101 @@ test("the release checksum step checks content, not just that files exist", () =
       assert.notEqual(runChecksums(files, env, REUSABLE_RELEASE, job).status, 0, `${job}: ${label}`);
     }
   }
+});
+
+const RECORD_STEP = "Record the attested file set digest";
+const BIND_STEP = "Bind the files to what publish attested";
+
+// Record the digest in publish, then bind a (possibly changed) download to it in github-release.
+function runFilesetBinding(workflow, { files = RELEASE_FILES, digest } = {}) {
+  const scratch = mkdtempSync(resolve(tmpdir(), "groovemap-fileset-"));
+  try {
+    const output = resolve(scratch, "github-output");
+    const recorded = runWorkflowStep(workflow, "publish", RECORD_STEP, { ...VALID_CHECKSUM_ENVIRONMENT, GITHUB_OUTPUT: output }, { files: RELEASE_FILES });
+    assert.equal(recorded.status, 0, recorded.stdout + recorded.stderr);
+    const attested = readFileSync(output, "utf8").match(/^digest=([0-9a-f]{64})$/m)?.[1];
+    assert.ok(attested, "publish must record a sha256 fileset digest");
+    return runWorkflowStep(workflow, "github-release", BIND_STEP, {
+      ...VALID_CHECKSUM_ENVIRONMENT,
+      ATTESTED_DIGEST: digest === undefined ? attested : digest,
+    }, { files });
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
+// Whether the binding step refuses every file set that differs from what publish attested.
+function bindingRefusesEveryMismatch(workflow) {
+  const accepted = runFilesetBinding(workflow);
+  assert.equal(accepted.status, 0, accepted.stdout + accepted.stderr);
+  return [
+    ["wrong digest", { digest: "0".repeat(64) }],
+    ["empty digest", { digest: "" }],
+    ["changed artifact", { files: { ...RELEASE_FILES, "dist/fixture-container.tar.gz": "replaced\n" } }],
+    ["changed SBOM", { files: { ...RELEASE_FILES, "dist/sbom.json": "{\"bomFormat\":\"CycloneDX\",\"x\":1}\n" } }],
+  ].every(([label, options]) => {
+    const refused = runFilesetBinding(workflow, options);
+    return refused.status !== 0 && refused.stdout.includes("::error::the downloaded release files differ from the files publish attested");
+  });
+}
+
+test("the GitHub Release job uploads only the file set publish attested", () => {
+  assert.ok(bindingRefusesEveryMismatch(REUSABLE_RELEASE));
+  // The 2026-12-26 re-judge removed the binding step's exit and every stage of `just check` passed.
+  const exit = "              print(\"::error::the downloaded release files differ from the files publish attested\")\n              sys.exit(1)\n";
+  assert.equal(REUSABLE_RELEASE.split(exit).length, 2);
+  assert.ok(!bindingRefusesEveryMismatch(REUSABLE_RELEASE.replace(exit, exit.replace("sys.exit(1)", "pass"))));
+});
+
+test("every guard in the GitHub Release job runs without a condition, and runs publish's programs", () => {
+  assert.deepEqual(gateStructureIssues(RELEASE_PATH, REUSABLE_RELEASE), []);
+  assert.deepEqual(githubReleaseIssues(RELEASE_PATH, REUSABLE_RELEASE), []);
+  const block = (job) => REUSABLE_RELEASE.slice(REUSABLE_RELEASE.indexOf(`\n  ${job}:\n`), REUSABLE_RELEASE.indexOf("\n  publish-image:\n"));
+  const release = block("github-release");
+  const conditioned = (stepName, job, condition) => {
+    const header = `      - name: ${stepName}\n`;
+    const scope = job === "github-release" ? release : block("publish");
+    assert.equal(scope.split(header).length, 2, stepName);
+    const start = REUSABLE_RELEASE.indexOf(scope);
+    return REUSABLE_RELEASE.slice(0, start) + scope.replace(header, `${header}        if: ${condition}\n`) + REUSABLE_RELEASE.slice(start + scope.length);
+  };
+  // The re-judge's survivors: these conditions passed validate.mjs, just lint, and the node tests.
+  // `if: false` was caught only by actionlint's constant-condition rule; it is caught here too.
+  for (const [job, stepName] of [
+    ["github-release", "Download unattested release files"],
+    ["github-release", "Verify the release handoff"],
+    ["github-release", "Re-verify checksums, notices, SBOM, and artifact set"],
+    ["github-release", BIND_STEP],
+    ["github-release", "Collect the verified release files"],
+    ["github-release", "Create the GitHub Release if missing and upload the verified files"],
+    ["publish", RECORD_STEP],
+  ]) {
+    for (const condition of ["inputs.publish-image", "false"]) {
+      const issues = gateStructureIssues(RELEASE_PATH, conditioned(stepName, job, condition));
+      assert.ok(issues.some((issue) => issue.endsWith(`${job} ${stepName} must run without a condition`)), `${job}: ${stepName}: if: ${condition}\n${issues.join("\n")}`);
+    }
+  }
+
+  const reverify = release.indexOf("      - name: Re-verify checksums, notices, SBOM, and artifact set\n");
+  const weakened = (from, to) => {
+    const start = REUSABLE_RELEASE.indexOf(release);
+    const edited = release.slice(0, reverify) + release.slice(reverify).replace(from, to);
+    assert.notEqual(edited, release, from);
+    return REUSABLE_RELEASE.slice(0, start) + edited + REUSABLE_RELEASE.slice(start + release.length);
+  };
+  for (const [source, expected] of [
+    [weakened("(cd \"${checksum_directory}\" && sha256sum --check --strict \"${checksum_file}\")\n", ""), "Re-verify checksums, notices, SBOM, and artifact set must run the same program as publish"],
+    [weakened("ATTESTED_DIGEST: ${{ needs.publish.outputs.fileset-digest }}", "ATTESTED_DIGEST: ${{ needs.identity.outputs.artifact-name }}"), "bind its files to the fileset digest"],
+    [REUSABLE_RELEASE.replace("      fileset-digest: ${{ steps.fileset.outputs.digest }}\n", "      fileset-digest: ${{ github.sha }}\n"), "bind its files to the fileset digest"],
+  ]) {
+    assert.ok(githubReleaseIssues(RELEASE_PATH, source).some((issue) => issue.includes(expected)), expected);
+  }
+  // The handoff check comes before the re-verification, so edit it through its own step.
+  const handoff = "          if [[ ! -f groovemap-release-handoff.txt";
+  const handoffAt = REUSABLE_RELEASE.indexOf(release) + release.indexOf(handoff);
+  assert.ok(handoffAt > REUSABLE_RELEASE.indexOf(release));
+  const looseHandoff = REUSABLE_RELEASE.slice(0, handoffAt) + handoff.replace("-f", "-e") + REUSABLE_RELEASE.slice(handoffAt + handoff.length);
+  assert.ok(githubReleaseIssues(RELEASE_PATH, looseHandoff).some((issue) => issue.includes("Verify the release handoff must run the same program as publish")));
 });
 
 test("every caller-configured gate runs its input verbatim, unconditionally, under fail-fast bash", () => {

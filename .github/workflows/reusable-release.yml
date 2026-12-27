@@ -100,6 +100,15 @@ on:
         required: false
         default: ""
         type: string
+      image-test-command:
+        description: >-
+          Optional command that tests each built platform image before anything is published. It runs
+          once per platform on a native runner, with IMAGE_REFERENCE (a local tag for the loaded
+          image), IMAGE_DIGEST (the manifest digest that will be published), and IMAGE_PLATFORM set.
+          A nonzero exit stops the release before the image or index is pushed.
+        required: false
+        default: ""
+        type: string
       requires-private-library:
         description: Whether release preparation needs the private python-libraries repository.
         required: false
@@ -556,6 +565,7 @@ jobs:
 
       - name: Verify image layout
         if: inputs.publish-image && inputs.platforms == 'linux/amd64'
+        id: layout
         shell: bash
         env:
           LAYOUT_DIRECTORY: ${{ runner.temp }}/image-layout
@@ -633,6 +643,165 @@ jobs:
               output.write(f"digest={digest}\n")
               output.write(f"source={source}\n")
           PY
+
+      - name: Load image for testing
+        if: inputs.publish-image && inputs.platforms == 'linux/amd64' && inputs.image-test-command != ''
+        id: load
+        shell: bash
+        env:
+          LAYOUT_DIRECTORY: ${{ runner.temp }}/image-layout
+          IMAGE_DIGEST: ${{ steps.layout.outputs.digest }}
+          IMAGE_PLATFORM: linux/amd64
+          ARCHIVE: ${{ runner.temp }}/image-test.tar
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import io
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import tarfile
+
+          # Docker 28's classic image store cannot load an OCI layout: it needs the manifest.json of a
+          # `docker save` archive. Both stores read that archive the same way, so the verified layout is
+          # copied, never changed, into a separate archive holding only this platform image's config, its
+          # layers in order and a manifest.json. Index, oci-layout and attestation manifests stay out.
+          MANIFEST_TYPES = {
+              "application/vnd.oci.image.manifest.v1+json",
+              "application/vnd.docker.distribution.manifest.v2+json",
+          }
+          digest_pattern = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+          def fail(message):
+              print(f"::error::{message}")
+              sys.exit(1)
+
+          directory = os.environ["LAYOUT_DIRECTORY"]
+          digest = os.environ["IMAGE_DIGEST"]
+          platform = os.environ["IMAGE_PLATFORM"]
+          archive = os.environ["ARCHIVE"]
+          if not digest_pattern.match(digest):
+              fail(f"the {platform} image digest is not an immutable sha256 digest")
+          reference = f"groovemap-image-test:{digest.removeprefix('sha256:')}"
+
+          def blob_path(expected):
+              return os.path.join(directory, "blobs", "sha256", expected.removeprefix("sha256:"))
+
+          def descriptor(entry, what):
+              if (
+                  not isinstance(entry, dict)
+                  or not isinstance(entry.get("digest"), str)
+                  or not digest_pattern.match(entry["digest"])
+                  or not isinstance(entry.get("size"), int)
+              ):
+                  fail(f"the {platform} image manifest has a malformed {what} descriptor")
+              return entry["digest"], entry["size"]
+
+          def read_blob(expected, size, what):
+              try:
+                  with open(blob_path(expected), "rb") as handle:
+                      data = handle.read()
+              except OSError:
+                  fail(f"the {platform} image layout has no {what} blob {expected}")
+              if f"sha256:{hashlib.sha256(data).hexdigest()}" != expected or (size is not None and len(data) != size):
+                  fail(f"the {platform} {what} blob does not match its digest {expected}")
+              return data
+
+          class HashingReader:
+              def __init__(self, handle):
+                  self.handle = handle
+                  self.hash = hashlib.sha256()
+
+              def read(self, size=-1):
+                  data = self.handle.read(size)
+                  self.hash.update(data)
+                  return data
+
+          try:
+              manifest = json.loads(read_blob(digest, None, "manifest"))
+          except ValueError:
+              fail(f"the {platform} image manifest is not JSON")
+          if not isinstance(manifest, dict) or manifest.get("mediaType") not in MANIFEST_TYPES:
+              fail(f"{digest} is not a {platform} image manifest")
+          config_digest, config_size = descriptor(manifest.get("config"), "config")
+          if not isinstance(manifest.get("layers"), list):
+              fail(f"the {platform} image manifest has no layer list")
+          layers = [descriptor(layer, "layer") for layer in manifest["layers"]]
+          config_bytes = read_blob(config_digest, config_size, "config")
+          try:
+              config = json.loads(config_bytes)
+          except ValueError:
+              fail(f"the {platform} image config is not JSON")
+          if not isinstance(config, dict) or f"{config.get('os')}/{config.get('architecture')}" != platform:
+              fail(f"the image config does not describe a {platform} image")
+          diff_ids = (config.get("rootfs") or {}).get("diff_ids")
+          if not isinstance(diff_ids, list) or len(diff_ids) != len(layers):
+              fail(f"the {platform} image config lists {len(diff_ids or [])} layer diff id(s) for {len(layers)} layer(s)")
+
+          names = []
+          with tarfile.open(archive, "w") as output:
+              def add(name, size, handle):
+                  info = tarfile.TarInfo(name)
+                  info.size = size
+                  info.mode = 0o644
+                  output.addfile(info, handle)
+
+              config_name = f"blobs/sha256/{config_digest.removeprefix('sha256:')}"
+              add(config_name, len(config_bytes), io.BytesIO(config_bytes))
+              for layer_digest, layer_size in layers:
+                  name = f"blobs/sha256/{layer_digest.removeprefix('sha256:')}"
+                  names.append(name)
+                  if names.index(name) != len(names) - 1:
+                      continue
+                  try:
+                      actual = os.path.getsize(blob_path(layer_digest))
+                      handle = open(blob_path(layer_digest), "rb")
+                  except OSError:
+                      fail(f"the {platform} image layout has no layer blob {layer_digest}")
+                  if actual != layer_size:
+                      fail(f"the {platform} layer blob {layer_digest} is {actual} bytes, not {layer_size}")
+                  with handle:
+                      reader = HashingReader(handle)
+                      add(name, layer_size, reader)
+                  if f"sha256:{reader.hash.hexdigest()}" != layer_digest:
+                      fail(f"the {platform} layer blob does not match its digest {layer_digest}")
+              document = json.dumps([{"Config": config_name, "RepoTags": [reference], "Layers": names}]).encode()
+              add("manifest.json", len(document), io.BytesIO(document))
+
+          loaded = subprocess.run(["docker", "load", "--input", archive], capture_output=True, text=True, check=False)
+          os.remove(archive)
+          print(loaded.stdout, end="")
+          print(loaded.stderr, end="", file=sys.stderr)
+          if loaded.returncode != 0:
+              fail(f"docker could not load the {platform} image (exit status {loaded.returncode})")
+          inspected = subprocess.run(["docker", "image", "inspect", reference], capture_output=True, text=True, check=False)
+          try:
+              [image] = json.loads(inspected.stdout) if inspected.returncode == 0 else []
+          except (TypeError, ValueError):
+              image = None
+          if not isinstance(image, dict):
+              fail(f"docker did not report the loaded {platform} image {reference}")
+          # Image ids differ between the two stores; the layer diff ids and the platform do not.
+          if (image.get("RootFS") or {}).get("Layers") != diff_ids:
+              fail(f"the loaded {platform} image's layers are not the layers of {digest}")
+          if f"{image.get('Os')}/{image.get('Architecture')}" != platform:
+              fail(f"docker loaded the image as {image.get('Os')}/{image.get('Architecture')}, not {platform}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"reference={reference}\n")
+          print(f"Loaded {reference}: its {len(diff_ids)} layer(s) are the layers of {digest}")
+          PY
+
+      - name: Test image before publication
+        if: inputs.publish-image && inputs.platforms == 'linux/amd64' && inputs.image-test-command != ''
+        shell: bash
+        env:
+          IMAGE_DIGEST: ${{ steps.layout.outputs.digest }}
+          IMAGE_PLATFORM: linux/amd64
+          IMAGE_REFERENCE: ${{ steps.load.outputs.reference }}
+        # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data
+        run: ${{ inputs.image-test-command }}
 
       - name: Hand off the unpublished image
         if: inputs.publish-image && inputs.platforms == 'linux/amd64'
@@ -1411,6 +1580,7 @@ jobs:
           sbom: true
 
       - name: Verify image layout
+        id: layout
         shell: bash
         env:
           LAYOUT_DIRECTORY: ${{ runner.temp }}/image-layout
@@ -1488,6 +1658,165 @@ jobs:
               output.write(f"digest={digest}\n")
               output.write(f"source={source}\n")
           PY
+
+      - name: Load image for testing
+        if: inputs.image-test-command != ''
+        id: load
+        shell: bash
+        env:
+          LAYOUT_DIRECTORY: ${{ runner.temp }}/image-layout
+          IMAGE_DIGEST: ${{ steps.layout.outputs.digest }}
+          IMAGE_PLATFORM: ${{ matrix.platform }}
+          ARCHIVE: ${{ runner.temp }}/image-test.tar
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import io
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import tarfile
+
+          # Docker 28's classic image store cannot load an OCI layout: it needs the manifest.json of a
+          # `docker save` archive. Both stores read that archive the same way, so the verified layout is
+          # copied, never changed, into a separate archive holding only this platform image's config, its
+          # layers in order and a manifest.json. Index, oci-layout and attestation manifests stay out.
+          MANIFEST_TYPES = {
+              "application/vnd.oci.image.manifest.v1+json",
+              "application/vnd.docker.distribution.manifest.v2+json",
+          }
+          digest_pattern = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+          def fail(message):
+              print(f"::error::{message}")
+              sys.exit(1)
+
+          directory = os.environ["LAYOUT_DIRECTORY"]
+          digest = os.environ["IMAGE_DIGEST"]
+          platform = os.environ["IMAGE_PLATFORM"]
+          archive = os.environ["ARCHIVE"]
+          if not digest_pattern.match(digest):
+              fail(f"the {platform} image digest is not an immutable sha256 digest")
+          reference = f"groovemap-image-test:{digest.removeprefix('sha256:')}"
+
+          def blob_path(expected):
+              return os.path.join(directory, "blobs", "sha256", expected.removeprefix("sha256:"))
+
+          def descriptor(entry, what):
+              if (
+                  not isinstance(entry, dict)
+                  or not isinstance(entry.get("digest"), str)
+                  or not digest_pattern.match(entry["digest"])
+                  or not isinstance(entry.get("size"), int)
+              ):
+                  fail(f"the {platform} image manifest has a malformed {what} descriptor")
+              return entry["digest"], entry["size"]
+
+          def read_blob(expected, size, what):
+              try:
+                  with open(blob_path(expected), "rb") as handle:
+                      data = handle.read()
+              except OSError:
+                  fail(f"the {platform} image layout has no {what} blob {expected}")
+              if f"sha256:{hashlib.sha256(data).hexdigest()}" != expected or (size is not None and len(data) != size):
+                  fail(f"the {platform} {what} blob does not match its digest {expected}")
+              return data
+
+          class HashingReader:
+              def __init__(self, handle):
+                  self.handle = handle
+                  self.hash = hashlib.sha256()
+
+              def read(self, size=-1):
+                  data = self.handle.read(size)
+                  self.hash.update(data)
+                  return data
+
+          try:
+              manifest = json.loads(read_blob(digest, None, "manifest"))
+          except ValueError:
+              fail(f"the {platform} image manifest is not JSON")
+          if not isinstance(manifest, dict) or manifest.get("mediaType") not in MANIFEST_TYPES:
+              fail(f"{digest} is not a {platform} image manifest")
+          config_digest, config_size = descriptor(manifest.get("config"), "config")
+          if not isinstance(manifest.get("layers"), list):
+              fail(f"the {platform} image manifest has no layer list")
+          layers = [descriptor(layer, "layer") for layer in manifest["layers"]]
+          config_bytes = read_blob(config_digest, config_size, "config")
+          try:
+              config = json.loads(config_bytes)
+          except ValueError:
+              fail(f"the {platform} image config is not JSON")
+          if not isinstance(config, dict) or f"{config.get('os')}/{config.get('architecture')}" != platform:
+              fail(f"the image config does not describe a {platform} image")
+          diff_ids = (config.get("rootfs") or {}).get("diff_ids")
+          if not isinstance(diff_ids, list) or len(diff_ids) != len(layers):
+              fail(f"the {platform} image config lists {len(diff_ids or [])} layer diff id(s) for {len(layers)} layer(s)")
+
+          names = []
+          with tarfile.open(archive, "w") as output:
+              def add(name, size, handle):
+                  info = tarfile.TarInfo(name)
+                  info.size = size
+                  info.mode = 0o644
+                  output.addfile(info, handle)
+
+              config_name = f"blobs/sha256/{config_digest.removeprefix('sha256:')}"
+              add(config_name, len(config_bytes), io.BytesIO(config_bytes))
+              for layer_digest, layer_size in layers:
+                  name = f"blobs/sha256/{layer_digest.removeprefix('sha256:')}"
+                  names.append(name)
+                  if names.index(name) != len(names) - 1:
+                      continue
+                  try:
+                      actual = os.path.getsize(blob_path(layer_digest))
+                      handle = open(blob_path(layer_digest), "rb")
+                  except OSError:
+                      fail(f"the {platform} image layout has no layer blob {layer_digest}")
+                  if actual != layer_size:
+                      fail(f"the {platform} layer blob {layer_digest} is {actual} bytes, not {layer_size}")
+                  with handle:
+                      reader = HashingReader(handle)
+                      add(name, layer_size, reader)
+                  if f"sha256:{reader.hash.hexdigest()}" != layer_digest:
+                      fail(f"the {platform} layer blob does not match its digest {layer_digest}")
+              document = json.dumps([{"Config": config_name, "RepoTags": [reference], "Layers": names}]).encode()
+              add("manifest.json", len(document), io.BytesIO(document))
+
+          loaded = subprocess.run(["docker", "load", "--input", archive], capture_output=True, text=True, check=False)
+          os.remove(archive)
+          print(loaded.stdout, end="")
+          print(loaded.stderr, end="", file=sys.stderr)
+          if loaded.returncode != 0:
+              fail(f"docker could not load the {platform} image (exit status {loaded.returncode})")
+          inspected = subprocess.run(["docker", "image", "inspect", reference], capture_output=True, text=True, check=False)
+          try:
+              [image] = json.loads(inspected.stdout) if inspected.returncode == 0 else []
+          except (TypeError, ValueError):
+              image = None
+          if not isinstance(image, dict):
+              fail(f"docker did not report the loaded {platform} image {reference}")
+          # Image ids differ between the two stores; the layer diff ids and the platform do not.
+          if (image.get("RootFS") or {}).get("Layers") != diff_ids:
+              fail(f"the loaded {platform} image's layers are not the layers of {digest}")
+          if f"{image.get('Os')}/{image.get('Architecture')}" != platform:
+              fail(f"docker loaded the image as {image.get('Os')}/{image.get('Architecture')}, not {platform}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"reference={reference}\n")
+          print(f"Loaded {reference}: its {len(diff_ids)} layer(s) are the layers of {digest}")
+          PY
+
+      - name: Test image before publication
+        if: inputs.image-test-command != ''
+        shell: bash
+        env:
+          IMAGE_DIGEST: ${{ steps.layout.outputs.digest }}
+          IMAGE_PLATFORM: ${{ matrix.platform }}
+          IMAGE_REFERENCE: ${{ steps.load.outputs.reference }}
+        # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data
+        run: ${{ inputs.image-test-command }}
 
       - name: Hand off the unpublished platform image
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

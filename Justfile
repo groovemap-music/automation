@@ -36,6 +36,12 @@ test:
     PYTHONPYCACHEPREFIX=.build/pycache python3 scripts/shared-scripts.test.py
     PYTHONPYCACHEPREFIX=.build/pycache python3 scripts/download-retry.test.py
 
+# Replay the release's image-test steps against a real Docker daemon: build a FROM scratch image, load
+# it as the release does and test it. Pulls and pushes nothing. Without a daemon it reports a skip,
+# unless CI is set; ci.yml runs it on ubuntu-24.04 (Docker 28, classic image store).
+image-load-test:
+    node scripts/image-load.daemon-test.mjs
+
 # Lint every workflow and composite action offline with the .mise.toml-pinned linters. actionlint
 # silently skips its shell checks when shellcheck is missing, so a missing linter fails here instead.
 lint:

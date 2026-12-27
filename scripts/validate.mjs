@@ -1040,6 +1040,7 @@ export function workflowContractIssues(path, content) {
       "skip-extraction: ${{ steps.buildkit-cache-restore.outputs.cache-hit }}",
       "platforms:",
       "arm64-runner:",
+      "image-test-command:",
       "platform-list=${platform_list}",
       "outputs: type=oci,dest=${{ runner.temp }}/image-layout,tar=false",
       "subject-digest: ${{ steps.index.outputs.linux-amd64-digest }}",
@@ -1136,6 +1137,21 @@ function releasePlatformContractIssues(path, content) {
     "path: ${{ runner.temp }}/image-layouts/linux-arm64\n",
     "LAYOUT_DIRECTORY: ${{ runner.temp }}/image-layouts\n",
   ]);
+  const testGate = { build: `${SINGLE_PLATFORM_GATE} && inputs.image-test-command != ''`, image: "inputs.image-test-command != ''" };
+  for (const [id, block] of [["build", build], ["image", image]]) {
+    for (const step of ["Load image for testing", "Test image before publication"]) {
+      const text = stepBlock(block, step);
+      if (!text.includes(`\n        if: ${testGate[id]}\n`)) errors.push(`${path}: ${id} ${step} must run with exactly ${testGate[id]}`);
+      if (/continue-on-error/.test(text)) errors.push(`${path}: ${id} ${step} must fail the release, not continue on error`);
+    }
+    if (!/^        run: \$\{\{ inputs\.image-test-command \}\}$/m.test(stepBlock(block, "Test image before publication"))) {
+      errors.push(`${path}: ${id} must run the caller's image-test-command verbatim`);
+    }
+  }
+  const loadProgram = (block) => stepBlock(block, "Load image for testing").split("        run: |\n")[1] ?? "";
+  if (!loadProgram(build) || loadProgram(build) !== loadProgram(image)) {
+    errors.push(`${path}: the build and image jobs must load the image for testing with one program`);
+  }
   if (inlineProgram(stepBlock(build, "Resolve BuildKit cache mounts")) !== inlineProgram(stepBlock(image, "Resolve BuildKit cache mounts"))) {
     errors.push(`${path}: the build and image jobs must share one BuildKit cache-mount resolver`);
   }
@@ -1408,6 +1424,20 @@ export function selfCiIssues(ciSource, justfileSource) {
     if (steps[checkIndex].condition) issues.push("CI's `just check` step must not be conditional");
   }
   if (/^\s*continue-on-error:\s*true\b/m.test(ciSource)) issues.push("CI must not continue past a failed step");
+  // The release's image-test load needs a real Docker daemon of the kind callers release on, which
+  // `just check` cannot assume, so CI runs it as its own unconditional step on ubuntu-24.04.
+  const imageLoad = parseWorkflowDefinition(ciSource).jobs.flatMap((job) =>
+    job.steps.filter((step) => stepRunCommands(step.raw).includes("just image-load-test")).map((step) => ({ job, step })),
+  );
+  if (imageLoad.length === 0) {
+    issues.push("CI must run `just image-load-test`, the release image-test load on a real Docker daemon");
+  }
+  for (const { job, step } of imageLoad) {
+    if (step.condition || job.condition) issues.push("CI's `just image-load-test` step must not be conditional");
+    if (!/^    runs-on: ubuntu-24\.04$/m.test(jobBlock(ciSource, job.id))) {
+      issues.push("CI must run `just image-load-test` on ubuntu-24.04, the Docker 28 runner callers release on");
+    }
+  }
   for (const step of steps) {
     for (const command of stepRunCommands(step.raw)) {
       const recipe = command.match(/^just\s+([A-Za-z0-9][A-Za-z0-9_-]*)(?:\s|$)/)?.[1];

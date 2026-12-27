@@ -45,6 +45,7 @@ import {
 } from "./validate.mjs";
 import {
   parseWorkflowDefinition,
+  stepRunProgram,
   JUSTFILE_CAPABILITIES,
   parseJustfileRecipes,
   referencedJustRecipes,
@@ -4056,4 +4057,249 @@ test("the interface guide documents the caller-permission check and the image-sp
   assert.match(INTERFACES, /### Caller permissions\n/);
   assert.match(INTERFACES, /startup_failure/);
   assert.match(INTERFACES, /Decision: the image jobs stay in `reusable-release\.yml`/);
+});
+
+// A synthetic OCI layout shaped like BuildKit's `type=oci,tar=false` export with provenance: index.json
+// and oci-layout, and an image index that holds one platform image manifest and its attestation manifest.
+function syntheticImageLayout(directory, platform) {
+  const blobs = resolve(directory, "blobs/sha256");
+  mkdirSync(blobs, { recursive: true });
+  const put = (mediaType, data) => {
+    const bytes = Buffer.from(typeof data === "string" ? data : JSON.stringify(data));
+    const hex = createHash("sha256").update(bytes).digest("hex");
+    writeFileSync(resolve(blobs, hex), bytes);
+    return { mediaType, digest: `sha256:${hex}`, size: bytes.length };
+  };
+  const [os, architecture] = platform.split("/");
+  const layers = ["synthetic layer one", "synthetic layer two"].map((text) => put("application/vnd.oci.image.layer.v1.tar+gzip", text));
+  const diffIds = [`sha256:${"1".repeat(64)}`, `sha256:${"2".repeat(64)}`];
+  const config = put("application/vnd.oci.image.config.v1+json", { architecture, os, rootfs: { type: "layers", diff_ids: diffIds } });
+  const manifest = put("application/vnd.oci.image.manifest.v1+json", { schemaVersion: 2, mediaType: "application/vnd.oci.image.manifest.v1+json", config, layers });
+  const statement = put("application/vnd.in-toto+json", { predicateType: "https://slsa.dev/provenance/v1" });
+  const attestationConfig = put("application/vnd.oci.image.config.v1+json", { architecture: "unknown", os: "unknown" });
+  const attestation = put("application/vnd.oci.image.manifest.v1+json", {
+    schemaVersion: 2,
+    mediaType: "application/vnd.oci.image.manifest.v1+json",
+    config: attestationConfig,
+    layers: [statement],
+  });
+  const index = put("application/vnd.oci.image.index.v1+json", {
+    schemaVersion: 2,
+    mediaType: "application/vnd.oci.image.index.v1+json",
+    manifests: [
+      { ...manifest, platform: { os, architecture } },
+      { ...attestation, annotations: { "vnd.docker.reference.type": "attestation-manifest", "vnd.docker.reference.digest": manifest.digest } },
+    ],
+  });
+  writeFileSync(resolve(directory, "index.json"), JSON.stringify({ schemaVersion: 2, manifests: [index] }));
+  writeFileSync(resolve(directory, "oci-layout"), JSON.stringify({ imageLayoutVersion: "1.0.0" }));
+  const blobName = (descriptor) => `blobs/sha256/${descriptor.digest.slice("sha256:".length)}`;
+  return { digest: manifest.digest, config, layers, diffIds, os, architecture, blobName, excluded: [manifest, statement, attestationConfig, attestation, index].map(blobName) };
+}
+
+// Every file under a directory with the sha256 of its bytes, so a test can show a step left it unchanged.
+function treeDigests(directory) {
+  const entries = {};
+  const walk = (relative) => {
+    for (const entry of readdirSync(resolve(directory, relative), { withFileTypes: true })) {
+      const path = relative ? `${relative}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) walk(path);
+      else entries[path] = createHash("sha256").update(readFileSync(resolve(directory, path))).digest("hex");
+    }
+  };
+  walk("");
+  return entries;
+}
+
+// Replays the image-test steps of a release job with the workflow's own step text: the load program
+// against a synthetic layout, with a fake `docker` on PATH that keeps the archive it is given, then the
+// caller's image-test-command substituted for its `${{ inputs.image-test-command }}` template as the
+// runner would. `scripts/image-load.daemon-test.mjs` runs the same steps against a real Docker daemon.
+function runImageTestSteps(jobId, command, { loadFails = false, inspect, platform, tamper } = {}) {
+  const directory = mkdtempSync(resolve(tmpdir(), "groovemap-image-test-"));
+  const layoutDirectory = resolve(directory, "image-layout");
+  const builtFor = jobId === "build" ? "linux/amd64" : "linux/arm64";
+  const layout = syntheticImageLayout(layoutDirectory, builtFor);
+  tamper?.(layoutDirectory, layout);
+  const before = treeDigests(layoutDirectory);
+  const bin = resolve(directory, "bin");
+  mkdirSync(bin);
+  const log = resolve(directory, "docker.log");
+  const captured = resolve(directory, "captured.tar");
+  const reported = inspect ?? [{ RootFS: { Type: "layers", Layers: layout.diffIds }, Os: layout.os, Architecture: layout.architecture }];
+  writeFileSync(resolve(bin, "docker"), `#!/bin/bash
+echo "docker $*" >> "${log}"
+case "$1 $2" in
+  "load --input") cp "$3" "${captured}"; ${loadFails ? "exit 1" : 'echo "Loaded image: $(basename "$3")"'} ;;
+  "image inspect") printf '%s' '${JSON.stringify(reported)}' ;;
+esac
+`, { mode: 0o755 });
+  const output = resolve(directory, "github-output");
+  writeFileSync(output, "");
+  const archive = resolve(directory, "image-test.tar");
+  const env = {
+    ...process.env,
+    PATH: `${bin}:${process.env.PATH}`,
+    GITHUB_OUTPUT: output,
+    LAYOUT_DIRECTORY: layoutDirectory,
+    IMAGE_DIGEST: layout.digest,
+    IMAGE_PLATFORM: platform ?? builtFor,
+    ARCHIVE: archive,
+  };
+  try {
+    const load = spawnSync("bash", [...GITHUB_BASH, stepRunProgram(REUSABLE_RELEASE, jobId, "Load image for testing")], { encoding: "utf8", env });
+    const result = {
+      load,
+      layout,
+      layoutUnchanged: JSON.stringify(treeDigests(layoutDirectory)) === JSON.stringify(before),
+      archiveRemoved: !existsSync(archive),
+      log: existsSync(log) ? readFileSync(log, "utf8") : "",
+    };
+    if (existsSync(captured)) {
+      result.members = spawnSync("tar", ["-tf", captured], { encoding: "utf8" }).stdout.split("\n").filter(Boolean);
+      const manifest = spawnSync("tar", ["-xOf", captured, "manifest.json"], { encoding: "utf8" });
+      result.manifest = manifest.status === 0 ? JSON.parse(manifest.stdout) : null;
+    }
+    if (load.status !== 0) return { stage: "load", ...result };
+    const reference = readFileSync(output, "utf8").match(/^reference=(.*)$/m)?.[1];
+    const program = stepRunProgram(REUSABLE_RELEASE, jobId, "Test image before publication").replace("${{ inputs.image-test-command }}", command);
+    const test = spawnSync("bash", [...GITHUB_BASH, program], { encoding: "utf8", env: { ...env, IMAGE_REFERENCE: reference } });
+    return { stage: "test", test, reference, digest: layout.digest, platform: builtFor, ...result };
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+test("a failing image test fails its job before the layout is handed off, so nothing is published", () => {
+  for (const jobId of ["build", "image"]) {
+    const failed = runImageTestSteps(jobId, "exit 7");
+    assert.equal(failed.test.status, 7, jobId);
+    const passed = runImageTestSteps(jobId, 'test "${IMAGE_REFERENCE}" = "groovemap-image-test:${IMAGE_DIGEST#sha256:}" && test -n "${IMAGE_PLATFORM}"');
+    assert.equal(passed.load.status, 0, `${jobId}: ${passed.load.stdout}${passed.load.stderr}`);
+    assert.equal(passed.test.status, 0, `${jobId}: ${passed.test.stderr}`);
+    assert.equal(passed.reference, `groovemap-image-test:${passed.digest.slice("sha256:".length)}`);
+    assert.match(passed.log, /^docker load --input \S+image-test\.tar$/m);
+    assert.match(passed.log, new RegExp(`^docker image inspect ${passed.reference}$`, "m"));
+    assert.ok(!/docker (push|buildx|tag)/.test(passed.log), "the test job must not push, rebuild or retag");
+    const unloadable = runImageTestSteps(jobId, "true", { loadFails: true });
+    assert.equal(unloadable.stage, "load");
+    assert.notEqual(unloadable.load.status, 0);
+    assert.match(unloadable.load.stdout, /docker could not load the linux\/(amd64|arm64) image/);
+  }
+  // The only things standing between a failed step and a push are job ordering and the absence of an
+  // escape hatch: the hand-off follows the test, and every publisher needs the job that ran it.
+  const jobs = new Map(parseWorkflowDefinition(REUSABLE_RELEASE).jobs.map((job) => [job.id, job]));
+  for (const [jobId, handoff] of [["build", "Hand off the unpublished image"], ["image", "Hand off the unpublished platform image"]]) {
+    const steps = jobs.get(jobId).steps;
+    const names = steps.map((step) => step.name);
+    assert.ok(names.indexOf("Test image before publication") < names.indexOf(handoff), jobId);
+    assert.ok(!steps.find((step) => step.name === "Test image before publication").raw.includes("continue-on-error"));
+    assert.ok(!steps.find((step) => step.name === handoff).condition.includes("always()"));
+  }
+  assert.equal(jobs.get("publish-image").needs, "[identity, publish]");
+  assert.equal(jobs.get("publish").needs, "[identity, build]");
+  assert.equal(jobs.get("image-index").needs, "[identity, publish, image]");
+  // The opt-in GitHub Release waits for publish, so a failing single-platform image test holds it back too.
+  assert.equal(jobs.get("github-release").needs, "[identity, publish]");
+});
+
+test("the image test loads a docker archive with a manifest.json, made from the verified layout without changing it", () => {
+  for (const jobId of ["build", "image"]) {
+    const passed = runImageTestSteps(jobId, "true");
+    assert.equal(passed.load.status, 0, `${jobId}: ${passed.load.stdout}${passed.load.stderr}`);
+    const { layout } = passed;
+    // Docker 28's classic image store reads only an archive with a manifest.json; an OCI layout has none.
+    assert.ok(passed.members?.includes("manifest.json"), `${jobId}: the archive must hold a docker manifest.json: ${passed.members}`);
+    assert.deepEqual(passed.manifest, [
+      { Config: layout.blobName(layout.config), RepoTags: [passed.reference], Layers: layout.layers.map(layout.blobName) },
+    ]);
+    assert.deepEqual([...passed.members].sort(), ["manifest.json", layout.blobName(layout.config), ...layout.layers.map(layout.blobName)].sort());
+    for (const left of ["index.json", "oci-layout", ...layout.excluded]) assert.ok(!passed.members.includes(left), `${jobId}: ${left}`);
+    assert.ok(passed.layoutUnchanged, `${jobId}: the handed-off layout must not change`);
+    assert.ok(passed.archiveRemoved, `${jobId}: the load archive is removed once loaded`);
+  }
+});
+
+test("the image test refuses a layout blob that is not its digest, and a loaded image that is not the one built", () => {
+  const swap = (layoutDirectory, layout) => {
+    const path = resolve(layoutDirectory, layout.blobName(layout.layers[1]));
+    const bytes = readFileSync(path);
+    bytes[0] ^= 1;
+    writeFileSync(path, bytes);
+  };
+  const corrupt = runImageTestSteps("image", "true", { tamper: swap });
+  assert.equal(corrupt.stage, "load");
+  assert.match(corrupt.load.stdout, /::error::the linux\/arm64 layer blob does not match its digest sha256:/);
+  assert.ok(!corrupt.log.includes("docker load"), "a corrupt blob must stop before docker load");
+  const config = runImageTestSteps("build", "true", { tamper: (directory, layout) => writeFileSync(resolve(directory, layout.blobName(layout.config)), "{}") });
+  assert.equal(config.stage, "load");
+  assert.match(config.load.stdout, /::error::the linux\/amd64 config blob does not match its digest/);
+
+  const otherLayers = runImageTestSteps("build", "true", {
+    inspect: [{ RootFS: { Type: "layers", Layers: [`sha256:${"1".repeat(64)}`] }, Os: "linux", Architecture: "amd64" }],
+  });
+  assert.equal(otherLayers.stage, "load");
+  assert.match(otherLayers.load.stdout, /::error::the loaded linux\/amd64 image's layers are not the layers of sha256:/);
+  const otherPlatform = runImageTestSteps("image", "true", { platform: "linux/amd64" });
+  assert.equal(otherPlatform.stage, "load");
+  assert.match(otherPlatform.load.stdout, /::error::the image config does not describe a linux\/amd64 image/);
+  const unreported = runImageTestSteps("image", "true", { inspect: [] });
+  assert.equal(unreported.stage, "load");
+  assert.match(unreported.load.stdout, /::error::docker did not report the loaded linux\/arm64 image/);
+});
+
+test("image-test-command renders its test in the job that builds each platform image", () => {
+  const single = fixture("container-release.json");
+  const none = renderReleaseContract(REUSABLE_RELEASE, single);
+  assert.ok(!none.steps.includes("Test image before publication"));
+  assert.deepEqual(none.issues, []);
+
+  const withTest = (scenario) => ({ ...scenario, inputs: { ...scenario.inputs, "image-test-command": "just image-smoke" } });
+  const amd64 = renderReleaseContract(REUSABLE_RELEASE, withTest(single));
+  assert.deepEqual(amd64.issues, []);
+  const build = amd64.jobs.find((job) => job.id === "build").steps;
+  assert.deepEqual(build.slice(-4), ["Verify image layout", "Load image for testing", "Test image before publication", "Hand off the unpublished image"]);
+
+  const multi = renderReleaseContract(REUSABLE_RELEASE, withTest(fixture("container-release-arm64.json")));
+  assert.deepEqual(multi.issues, []);
+  const image = multi.jobs.find((job) => job.id === "image").steps;
+  assert.deepEqual(image.slice(-4), ["Verify image layout", "Load image for testing", "Test image before publication", "Hand off the unpublished platform image"]);
+  assert.ok(!multi.jobs.find((job) => job.id === "build").steps.includes("Test image before publication"));
+
+  const unpublished = renderReleaseContract(REUSABLE_RELEASE, {
+    ...withTest(single),
+    inputs: { ...withTest(single).inputs, "publish-image": false, "image-variant": "" },
+  });
+  assert.ok(unpublished.issues.includes("image-test-command requires publish-image"));
+});
+
+test("each edit that weakens the pre-publish image test is rejected", () => {
+  const path = ".github/workflows/reusable-release.yml";
+  const mutations = [
+    [REUSABLE_RELEASE.replaceAll("        run: ${{ inputs.image-test-command }}\n", "        run: ${{ inputs.image-test-command }} || true\n"), "image-test-command verbatim"],
+    [REUSABLE_RELEASE.replaceAll("        # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data\n        run: ${{ inputs.image-test-command }}\n", "        continue-on-error: true\n        # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data\n        run: ${{ inputs.image-test-command }}\n"), "must fail the release"],
+    [REUSABLE_RELEASE.replace("        if: inputs.image-test-command != ''\n        id: load", "        if: inputs.image-test-command != '' && false\n        id: load"), "Load image for testing must run with exactly"],
+    [REUSABLE_RELEASE.replace("if (image.get(\"RootFS\") or {}).get(\"Layers\") != diff_ids:", "if False:"), "with one program"],
+  ];
+  for (const [mutated, message] of mutations) {
+    assert.notEqual(mutated, REUSABLE_RELEASE, message);
+    assert.ok(workflowContractIssues(path, mutated).some((issue) => issue.includes(message)), message);
+  }
+});
+
+test("repository CI runs the real-daemon image load unconditionally on ubuntu-24.04", () => {
+  const step = "        run: just image-load-test\n";
+  assert.ok(LIVE_CI.includes(step));
+  assert.deepEqual(selfCiIssues(LIVE_CI, LIVE_JUSTFILE), []);
+  assert.deepEqual(selfCiIssues(LIVE_CI.replace(step, "        run: just check\n"), LIVE_JUSTFILE), [
+    "CI must run `just image-load-test`, the release image-test load on a real Docker daemon",
+  ]);
+  assert.deepEqual(selfCiIssues(LIVE_CI.replace(step, `        if: false\n${step}`), LIVE_JUSTFILE), [
+    "CI's `just image-load-test` step must not be conditional",
+  ]);
+  const imageLoadJob = LIVE_CI.slice(LIVE_CI.indexOf("  image-load:\n"));
+  assert.deepEqual(selfCiIssues(LIVE_CI.replace(imageLoadJob, imageLoadJob.replace("runs-on: ubuntu-24.04\n", "runs-on: ubuntu-26.04\n")), LIVE_JUSTFILE), [
+    "CI must run `just image-load-test` on ubuntu-24.04, the Docker 28 runner callers release on",
+  ]);
+  assert.match(LIVE_JUSTFILE, /^image-load-test:\n    node scripts\/image-load\.daemon-test\.mjs$/m);
 });

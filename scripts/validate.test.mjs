@@ -1139,7 +1139,7 @@ function runRequireReports(files, environment, contents = {}) {
   try {
     for (const file of files) {
       mkdirSync(dirname(resolve(directory, file)), { recursive: true });
-      writeFileSync(resolve(directory, file), contents[file] ?? (file.endsWith(".xml") ? "<coverage/>\n" : "TN:\n"));
+      writeFileSync(resolve(directory, file), contents[file] ?? (file.endsWith(".xml") ? "<coverage/>\n" : "TN:\nSF:src/app.js\nDA:1,1\nend_of_record\n"));
     }
     return runWorkflowPythonStep("Require declared coverage reports", {
       BROWSER_COVERAGE_MAPPING: "",
@@ -1178,10 +1178,24 @@ test("fails when a declared coverage report is empty or unparseable", () => {
     ["empty lcov", "coverage/unit.info", ""],
     ["empty xml", "coverage.xml", ""],
     ["truncated xml", "coverage.xml", "<coverage><packages>"],
+    ["whitespace-only lcov", "coverage/unit.info", " \n\n"],
+    ["junk lcov", "coverage/unit.info", "<html>502 Bad Gateway</html>\n"],
+    ["TN-only lcov", "coverage/unit.info", "TN:\n"],
+    ["SF without end_of_record", "coverage/unit.lcov", "TN:\nSF:src/app.js\nDA:1,1\n"],
+    ["non-UTF-8 lcov", "coverage/unit.info", Buffer.from([0xff, 0xfe, 0x80, 0x0a])],
   ]) {
     const result = runRequireReports([file], { REQUIRED_REPORTS: file }, { [file]: content });
     assert.notEqual(result.status, 0, label);
     assert.match(result.stdout, /::error::declared coverage report is empty or unparseable/, label);
+  }
+  for (const [label, file, content] of [
+    ["xml", "coverage.xml", "<coverage><packages/></coverage>\n"],
+    ["info", "coverage/unit.info", "TN:\nSF:src/a.js\nDA:1,1\nend_of_record\n"],
+    ["lcov", "coverage/unit.lcov", "SF:src/a.js\nend_of_record\n"],
+    ["other extension", "coverage/report.json", "{}\n"],
+  ]) {
+    const result = runRequireReports([file], { REQUIRED_REPORTS: file }, { [file]: content });
+    assert.equal(result.status, 0, label + result.stdout + result.stderr);
   }
 });
 

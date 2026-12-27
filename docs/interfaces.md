@@ -403,7 +403,7 @@ own entries without affecting another repository. Cache statistics run with `alw
 `sccache --show-stats` after validation, so a failed gate still records cache effectiveness and
 cannot be turned green by the report.
 
-Every `coverage-files` entry must be a non-empty file (an `.xml` report must also parse) once a successful `coverage-command` has run. The
+Every `coverage-files` entry must be a non-empty file once a successful `coverage-command` has run. An `.xml` report must also parse, and an `.info` or `.lcov` report must be UTF-8 text holding at least one `SF:` record closed by `end_of_record`. For any other extension only the non-empty check applies. A file that fails is reported as empty or unparseable. The
 `Require declared coverage reports` step in `validate` fails the job and names each missing entry,
 so one report that stops being written cannot hide behind the others. It runs after the evidence is
 retained, and after the browser steps, so an entry may also be a report that `e2e-post-command`

@@ -14,6 +14,7 @@ check: test lint
     PYTHONPYCACHEPREFIX=.build/pycache python3 -m py_compile .github/actions/validate-database-fixtures/validate.py
     PYTHONPYCACHEPREFIX=.build/pycache python3 -m py_compile .github/actions/validate-python-policy/validate.py
     PYTHONPYCACHEPREFIX=.build/pycache python3 -m py_compile scripts/publication-hygiene.py
+    PYTHONPYCACHEPREFIX=.build/pycache python3 -m py_compile scripts/caller-permissions.py
     PYTHONPYCACHEPREFIX=.build/pycache python3 -m py_compile scripts/bump_keeping_release_notes.py
     PYTHONPYCACHEPREFIX=.build/pycache python3 -m py_compile scripts/changelog.py
     node scripts/validate.mjs
@@ -26,6 +27,7 @@ test:
     PYTHONPYCACHEPREFIX=.build/pycache python3 scripts/validate-python-policy.test.py
     PYTHONPYCACHEPREFIX=.build/pycache python3 scripts/signed-codecov.test.py
     PYTHONPYCACHEPREFIX=.build/pycache python3 scripts/publication-hygiene.test.py
+    PYTHONPYCACHEPREFIX=.build/pycache python3 scripts/caller-permissions.test.py
     PYTHONPYCACHEPREFIX=.build/pycache python3 scripts/changelog.test.py
     PYTHONPYCACHEPREFIX=.build/pycache python3 scripts/shared-scripts.test.py
 

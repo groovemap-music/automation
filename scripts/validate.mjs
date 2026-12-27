@@ -71,6 +71,8 @@ const REQUIRED_FILES = [
   "scripts/publication-hygiene.py",
   "scripts/bump-keeping-release-notes.test.py",
   "scripts/bump_keeping_release_notes.py",
+  "scripts/caller-permissions.py",
+  "scripts/caller-permissions.test.py",
   "scripts/changelog.py",
   "scripts/changelog.test.py",
   ".changelog-start",
@@ -84,6 +86,7 @@ const REQUIRED_FILES = [
   "scripts/workflow-contract.mjs",
 ];
 const HYGIENE_STEP = "Reject committed bytecode and local home paths";
+const PERMISSIONS_STEP = "Check caller permissions against the pinned workflows";
 const RUST_COMPILER_CACHE_MODES = ["auto", "on", "off"];
 const RUST_COMPILER_CACHE_CONDITION =
   "(inputs.language == 'rust' && inputs.rust-compiler-cache != 'off')"
@@ -387,6 +390,7 @@ const UNCONDITIONAL_STEPS = {
       "Verify Beadhive-compatible command interface",
       "Require the fleet uv version",
       HYGIENE_STEP,
+      PERMISSIONS_STEP,
     ],
     "browser-e2e": ["Resolve browser project evidence", "Check out repository", "Set up pinned repository tools"],
     "browser-codecov": ["Restore workspace-relative coverage evidence", "Prepare publisher-verified Codecov CLI"],
@@ -858,6 +862,15 @@ export function workflowContractIssues(path, content) {
       "HYGIENE_SOURCE_REPOSITORY: ${{ job.workflow_repository }}",
       "HYGIENE_SOURCE_SHA: ${{ job.workflow_sha }}",
       "show \"${HYGIENE_SOURCE_SHA}:scripts/publication-hygiene.py\"",
+    ]);
+    if (/^        if:/m.test(stepBlock(content, PERMISSIONS_STEP))) {
+      errors.push(`${path}: ${PERMISSIONS_STEP} must run for every caller without a condition`);
+    }
+    requireStepMarkers(errors, path, content, PERMISSIONS_STEP, [
+      "PERMISSIONS_SOURCE_REPOSITORY: ${{ job.workflow_repository }}",
+      "PERMISSIONS_SOURCE_SHA: ${{ job.workflow_sha }}",
+      "show \"${PERMISSIONS_SOURCE_SHA}:scripts/caller-permissions.py\"",
+      "python3 -I -B \"${permissions_source}/caller-permissions.py\"",
     ]);
     if (stepBlock(content, HYGIENE_STEP).includes("<<")) {
       errors.push(`${path}: ${HYGIENE_STEP} must run the fetched script, not an inline copy`);

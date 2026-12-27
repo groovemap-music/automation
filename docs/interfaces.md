@@ -96,50 +96,57 @@ jobs:
 
 On `pull_request` the caller's workflow file comes from the pull request. A change to `ci.yml` can
 set `check-command: "true"`, delete the job, or pin a look-alike commit from a fork, and the
-`Required result` check still comes back green. The gate means something only when changes to
-`.github/workflows/` are reviewed (put them under `CODEOWNERS`, with review required), or when a
-ruleset takes the choice of workflow out of the pull request. Two controls exist; this repository
-cannot apply either for you.
+`Required result` check still comes back green. The gate means something only when two repository
+settings hold, and this repository cannot apply either for you:
 
-**Control 1: a pin-check job the caller owns.** Save this as `.github/workflows/pin-check.yml`, then
-require the `Pin check` status next to `Required result`. It reads every
-pinned `@<sha> # vX.Y.Z` call of this repository in the caller's workflows and asks this
-repository's own tag list whether `vX.Y.Z` is that commit. A line without a full SHA and a
-`# vX.Y.Z` comment fails, and so does a repository that pins nothing.
+1. **A caller-owned `Automation pin` job in `ci.yml`, required by a repository ruleset.** The job is
+   a plain `runs-on` job next to the `uses:` job, not inside it, so the pinned workflow never decides
+   whether it runs. Add it under `jobs:` of the caller's `ci.yml`, then require the status check
+   `Automation pin` next to `Required result`.
+2. **Required review of changes to `.github/workflows/`**, through `CODEOWNERS` and the ruleset's
+   pull-request rule.
 
-<!-- pin-check -->
+The job reads every line of `.github/workflows/*.yml` and `*.yaml`. A line that names this
+repository, in any letter case, quoted or not, must be exactly
+`uses: <owner>/<repo>/.github/workflows/<file>@<40 hex> # vX.Y.Z` (the owner and repository written
+out in full, as in the examples above), and the commit must be the one that `vX.Y.Z` names in this repository's own tag
+list. Anything else naming it fails: a quoted or re-cased call, a call split over two lines, a call
+to a fork or look-alike repository (a fork's workflow would run code nobody here reviewed), a branch
+name instead of a SHA, a missing or malformed comment. A workflow file with a carriage return also fails, because it can hide a call from line matching. A caller with no pin fails. The script builds the names from parts, so the
+job's own text is not a call that it would have to reject.
+
+<!-- automation-pin -->
 ```yaml
-name: Pin check
-on:
-  pull_request:
-  merge_group:
-permissions: {contents: read}
-jobs:
-  pin-check:
-    name: Pin check
+  automation-pin:
+    name: Automation pin
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Every automation pin is the release it names
-        env:
-          AUTOMATION_URL: https://github.com/groovemap-music/automation.git
+      - name: Every pin is the release its comment names
         run: |
           shopt -s nullglob
+          o=groovemap; o+=-music; r=automa; r+=tion
+          url=https://github.com/$o/$r.git
           files=(.github/workflows/*.yml .github/workflows/*.yaml)
-          pat='uses:[[:space:]]*groovemap-music/automation/[^[:space:]@]+@([0-9a-f]{40})[[:space:]]+#[[:space:]]*(v[0-9]+\.[0-9]+\.[0-9]+)[[:space:]]*$'
-          pins=0 bad=0
+          exact="^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]+$o/$r/\.github/workflows/[A-Za-z0-9._-]+\.ya?ml@([0-9a-f]{40}) # (v[0-9]+\.[0-9]+\.[0-9]+)[[:space:]]*$"
+          pins=0 bad=0 cr=$'\r'
+          for f in "${files[@]}"; do
+            if [[ $(<"$f") == *"$cr"* ]]; then echo "::error::$f: carriage return; use LF"; bad=1; fi
+          done
           while IFS= read -r hit; do
-            where=${hit%%:*} rest=${hit#*:}; where="$where:${rest%%:*}"; text=${rest#*:}
-            if [[ ! $text =~ $pat ]]; then
-              echo "::error::$where: pin the shared workflow as @<40-character sha> # vX.Y.Z"
+            rest=${hit#*:}; where="${hit%%:*}:${rest%%:*}"; text=${rest#*:}
+            if [[ ! $text =~ $exact ]]; then
+              echo "::error::$where: a line naming this repository must be exactly uses: <owner>/<repo>/.github/workflows/<file>@<40 hex> # vX.Y.Z"
               bad=1; continue
             fi
-            sha=${BASH_REMATCH[1]} tag=${BASH_REMATCH[2]}; pins=$((pins + 1))
-            if ! listed=$(git ls-remote --exit-code "$AUTOMATION_URL" "refs/tags/$tag" "refs/tags/$tag^{}"); then
-              echo "::error::$where: $tag is not a tag of groovemap-music/automation"
+            sha=${BASH_REMATCH[2]} tag=${BASH_REMATCH[3]}; pins=$((pins + 1))
+            if ! listed=$(git ls-remote --exit-code "$url" "refs/tags/$tag" "refs/tags/$tag^{}"); then
+              echo "::error::$where: $tag is not a release tag"
               bad=1; continue
             fi
             commit=$(awk -v t="refs/tags/$tag" '$2 == t "^{}" {p = $1} $2 == t {l = $1} END {print p ? p : l}' <<<"$listed")
@@ -147,50 +154,42 @@ jobs:
               echo "::error::$where: $sha is not the commit of $tag ($commit)"
               bad=1
             fi
-          done < <(grep -HnE 'uses:[[:space:]]*groovemap-music/automation/' "${files[@]}" || true)
-          if (( pins == 0 )); then
-            echo "::error::no groovemap-music/automation pin found in .github/workflows"
-            bad=1
-          fi
+          done < <(grep -HniE "$o|$r/|/$r" "${files[@]}" || true)
+          if (( pins == 0 )); then echo "::error::no pinned call found in .github/workflows"; bad=1; fi
           exit "$bad"
 ```
 
-`scripts/pin-check.test.py` extracts this block from the guide and runs its script against a
-synthetic tag list: a correct pin passes, and a pin to another commit, an unknown tag, a missing
-comment, a branch name, and no pin at all fail.
+`scripts/automation-pin.test.py` cuts this job out of the guide, puts it in a synthetic `ci.yml` and runs
+it against a local stand-in for this repository's tags. A correct pin (annotated or lightweight
+tag) and the job's own file pass. A pin to another commit, an older release under a newer label, an
+unknown tag, a missing or wrong comment, a branch, a quoted call, a re-cased call, a call split over
+two lines, and a call to a fork, each placed next to a good pin, fail.
 
-*It stops:* a pull request that swaps the pin for an impostor commit, for a fork commit, or for an
-older release's commit under a newer label, because those no longer equal the tag. *It does not
-stop:* a pull request that edits or deletes `pin-check.yml`, drops the requirement from the
-ruleset, or sets `check-command: "true"` on a correctly pinned job. The job's own file also comes
-from the pull request, so it is a tripwire for review, not a barrier: only review of
-`.github/workflows/` closes those, and `CODEOWNERS` is what makes that review required. The check
-needs network access, so it cannot run in `just check`.
+*What it stops:* a pull request that re-pins the gate to an impostor, fork or older commit under a
+plausible label.
+*What it leaves open:* a call written with YAML escapes inside a double-quoted string (`\x67`), which line matching cannot read; an edited `check-command` (for example `"true"`) or a deleted `Required
+result` job on a correctly pinned caller, and an edit that removes the `Automation pin` job or its
+requirement. Review of `.github/workflows/` is what closes those, which is why it is part of the
+control and not optional. Neither the job nor the review can read what a repository's `just check`
+does. The check needs the network, so it cannot run inside `just check`.
 
-**Control 2: an organization ruleset (the recommended one).** Settings, *Rules*, *Rulesets*, *New
-branch ruleset*, for the organization:
+**Recommendation for GrooveMap.** Use the `Automation pin` job required by a repository ruleset,
+plus required review of `.github/workflows/`. Both are available for **public repositories on the
+GitHub Free plan**: rulesets (`https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets`)
+(required status checks and required pull-request review) and
+code owners (`https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners`)
+(`CODEOWNERS` entries for `/.github/workflows/`, with the ruleset's code-owner review required).
+Private repositories need a paid plan for the same settings. The owner changes, per caller
+repository: add the job to `ci.yml`, add the `CODEOWNERS` entry, and in the repository ruleset require
+the status checks `Required result` and `Automation pin` and pull-request review with code-owner
+approval. Nothing in this repository applies them.
 
-- Enforcement status: `Active`. Target: all repositories that call this gate (or a repository name
-  pattern), branches `Default`.
-- Rule *Require workflows to pass before merging*: add `groovemap-music/automation`, the file
-  `.github/workflows/reusable-ci.yml`, and a **ref that is the full commit SHA of the release tag**
-  (not a branch or a tag name). Move it by editing the ruleset, as an admin, after each release.
-- Rule *Require status checks to pass*: `Required result`, with no integration restriction.
-- No bypass list beyond organization owners.
-
-*It stops:* a pull request that edits, drops, or re-pins the caller's CI file, because the workflow
-that runs comes from the ruleset's commit and not from the pull request. The check cannot be
-switched off from inside a repository. *It does not stop:* an organization admin who edits the
-ruleset, a caller that sets its own inputs (the ruleset workflow receives none, so keep the commands
-in recipes the workflow already runs), or a repository outside the ruleset's target. Where the
-plan does not offer *Require workflows*, use Control 1 with `CODEOWNERS`.
-
-**Which to use.** GrooveMap should use Control 2 first and keep Control 1 on every repository as
-the second layer: Control 2 is the only one a pull request cannot edit, and Control 1 also catches a
-pin that a ruleset change left behind. Both are changes to GitHub settings that the owner makes;
-nothing in this repository applies them. The owner would add `pin-check.yml` and `CODEOWNERS` to each caller
-repository, require `Pin check` and review of `.github/workflows/` in each branch protection or
-ruleset, create the organization ruleset above, and move its commit SHA after each release.
+**Why not an organization ruleset.** *Require workflows to pass before merging* exists only on
+GitHub Enterprise Cloud (and Enterprise Server 3.12 and later), and the required workflow must be
+triggered by `pull_request`, `pull_request_target` or `merge_group`. `reusable-ci.yml` is
+`workflow_call` only and has required inputs, so it can never be the required workflow itself: it
+would need a separate wrapper workflow on `pull_request` that calls it with fixed inputs. That is
+not offered on the organization's plan, so this guide gives no settings for it.
 
 Add optional inputs from the tables below as the repository grows: `image-command` for a
 container, `integration-command` for service-backed tests, the `e2e-*` commands and

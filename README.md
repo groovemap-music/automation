@@ -47,10 +47,11 @@ in the [Justfile capability contract](docs/justfile-contract.md).
 
 On `pull_request` the caller's workflow file comes from the pull request, so an edited command, a
 dropped job or a pin to a look-alike commit still gives a green `Required result`. The gate means
-something only when review of `.github/workflows/` is required (for example with `CODEOWNERS`), or
-an organization ruleset requires the workflow at an admin-chosen commit. The quick start holds a
-copyable [pin-check job](docs/interfaces.md#stop-a-pull-request-from-switching-the-gate-off) and the
-ruleset settings, and says what each one stops and what it does not.
+something only when two repository settings hold: a repository ruleset requires the caller-owned
+`Automation pin` job, and review of `.github/workflows/` is required (for example with `CODEOWNERS`).
+The quick start holds the copyable
+[Automation pin job](docs/interfaces.md#stop-a-pull-request-from-switching-the-gate-off), the
+settings, and what the control stops and what it leaves open.
 
 ### Moving your pin
 

@@ -20,7 +20,7 @@ mise install
 just check
 ```
 
-`just check` uses only Node.js and Python standard-library APIs. It validates syntax, runs behavior
+`just check` needs Node.js, Python 3, `just` and git, plus the pinned `actionlint`, `shellcheck` and `zizmor` linters (`mise install` provides them; the repository checks themselves use only Node.js and Python standard-library APIs). It validates syntax, runs behavior
 tests, checks Markdown links, verifies legal and governance files, enforces immutable action
 references, checks that Dependabot covers every workflow and composite action and that each action
 is pinned at one revision everywhere, and scans the current tree for common private-material
@@ -38,7 +38,7 @@ unspecced Neo4j and PostgreSQL pytest fixtures before running their repository-o
 
 Add a workflow that calls a reusable workflow at a full commit revision, and pass your own
 `just` recipes as inputs. The [quick start](docs/interfaces.md#quick-start) opens the interface
-guide with a minimal Python, Rust and Node caller pinned to `v0.1.0`, followed by a table of every
+guide with a minimal Python, Rust and Node caller pinned to the newest release, followed by a table of every
 input of [pull-request CI](docs/interfaces.md#reusable-ci-inputs) and
 [tag release](docs/interfaces.md#tag-release-inputs). Your repository must expose the recipes named
 in the [Justfile capability contract](docs/justfile-contract.md).

@@ -10,7 +10,7 @@ the selected workflow or action to a reviewed forty-character commit SHA, follow
 Save one of these as `.github/workflows/ci.yml`. Its `Required result` job is the one status check
 for branch protection to require. Each caller passes only the required inputs and runs the recipes of the
 [Justfile capability contract](justfile-contract.md), so the repository must define them. The SHA is
-the commit that `v0.1.0` points to; Dependabot moves the SHA and the comment together (see
+the commit that `v0.3.0`, the newest release, points to; validation fails when it falls behind the newest tag. Dependabot moves the SHA and the comment together (see
 [Versions and caller pins](#versions-and-caller-pins)). Validation checks each caller against the
 current workflow.
 
@@ -23,9 +23,10 @@ on:
   pull_request:
   push:
     branches: [main]
+permissions: {contents: read}
 jobs:
   ci:
-    uses: groovemap-music/automation/.github/workflows/reusable-ci.yml@8e00573c94eac5e4f9a5cad6b989b51f6572fde5 # v0.1.0
+    uses: groovemap-music/automation/.github/workflows/reusable-ci.yml@b2c55636541ef74bd81b65fcdeeae53242e608ec # v0.3.0
     with:
       language: python
       setup-command: just setup
@@ -48,9 +49,10 @@ on:
   pull_request:
   push:
     branches: [main]
+permissions: {contents: read}
 jobs:
   ci:
-    uses: groovemap-music/automation/.github/workflows/reusable-ci.yml@8e00573c94eac5e4f9a5cad6b989b51f6572fde5 # v0.1.0
+    uses: groovemap-music/automation/.github/workflows/reusable-ci.yml@b2c55636541ef74bd81b65fcdeeae53242e608ec # v0.3.0
     with:
       language: rust
       setup-command: just setup
@@ -73,9 +75,10 @@ on:
   pull_request:
   push:
     branches: [main]
+permissions: {contents: read}
 jobs:
   ci:
-    uses: groovemap-music/automation/.github/workflows/reusable-ci.yml@8e00573c94eac5e4f9a5cad6b989b51f6572fde5 # v0.1.0
+    uses: groovemap-music/automation/.github/workflows/reusable-ci.yml@b2c55636541ef74bd81b65fcdeeae53242e608ec # v0.3.0
     with:
       language: node
       setup-command: just setup
@@ -239,7 +242,13 @@ tags or pushes without the operator's approval.
    `just check` (`scripts/changelog.py`) accepts the release commit before it is tagged and, once the
    tag exists locally, requires it to be annotated, named as the message, and on a commit whose
    changelog and `.cz.toml` name that version.
-5. Open the caller pin pull requests, or let Dependabot open them.
+5. Move the quick-start pins in this guide to the new tag in a follow-up pull request: every
+   `@<sha> # vX.Y.Z` line of the Quick start becomes `@$(git rev-parse vX.Y.Z^{commit}) # vX.Y.Z`
+   (a tag cannot be named inside the commit it labels). `just check` (`scripts/guide-callers.py`)
+   fails while the Quick start pins anything but the newest local tag, and it runs
+   `scripts/caller-permissions.py` over every caller example in this guide, so an example cannot grant
+   less than the workflow it calls needs.
+6. Open the caller pin pull requests, or let Dependabot open them.
 
 `just setup` installs Commitizen through mise (`pipx:commitizen`, run by uv); this repository has no
 Python project. `just bump-preview` and `just bump` call Commitizen through `mise exec --`, so both
@@ -752,6 +761,9 @@ on:
   push:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   required:
     uses: groovemap-music/automation/.github/workflows/reusable-ci.yml@0123456789abcdef0123456789abcdef01234567 # vX.Y.Z
@@ -951,8 +963,8 @@ second, required layer and does not replace it.
 Every input, its type and its default are in the [tag release inputs](#tag-release-inputs) table.
 `PRIVATE_LIBRARY_PRIVATE_KEY` is the only declared secret. The
 workflow has no caller-visible outputs (its `identity` job outputs only feed its own jobs). The
-caller grants `contents: read`, `attestations: write`, `id-token: write`, and `packages: write`, as
-in the example below, but no job that runs caller code receives the three write scopes. Its
+caller grants `attestations: write`, `contents: write`, `id-token: write`, and `packages: write`, as
+in the example below, because GitHub judges every job of the called workflow, including `github-release` when it is not opted in. No job that runs caller code receives any of the four write scopes. Its
 checkouts do not persist the job token, and it installs the `.mise.toml` tools fresh (`cache:
 false`) instead of restoring a tool cache that another ref wrote.
 
@@ -968,7 +980,7 @@ build and jobs that publish, and declares `permissions: {}` at the top so each j
 | `build` | `contents: read` | yes | Checks out the tag, refuses a commit off the default branch, runs the three commands, verifies checksums, notices, and SBOM, and hands the release files to `publish` as a one-day artifact. With the default `platforms`, it also builds the image as a local OCI layout, without pushing it, and hands that off too. |
 | `publish` | `attestations: write`, `contents: read`, `id-token: write` | no | Downloads the handed-off files into the workspace, checks that they came from this release's `build` job, verifies them again with the same checksum program, attests them, and retains the repository-named artifact. |
 | `github-release` | `contents: write` only | no | Only with `publish-github-release: true` on a tag ref. Downloads the same handed-off files `publish` attested, re-checks the handoff marker and every checksum, then creates the release for the tag if it is missing and uploads exactly those files with `--clobber`. See [GitHub Release](#github-release). |
-| `publish-image` | `attestations`, `id-token`, and `packages` write, `contents: read` | no | Default `platforms` with `publish-image` only. Verifies the handed-off OCI layout, pushes it under the version tag with `docker buildx imagetools create`, refuses the push unless the registry reports the digest it verified, and attests that digest. |
+| `publish-image` | `attestations`, `id-token`, and `packages` write, `contents: read` | no | Default `platforms` with `publish-image` only. Verifies the handed-off OCI layout, pushes it with `docker buildx imagetools create` first under a `staging-<digest prefix>` tag, compares the digest the registry reports with the one it verified, and only then writes the version tag from that digest and attests it. On a mismatch the job fails before any version tag exists; only the staging tag remains. |
 | `image`, `image-index` | as `build` and `publish-image` | as `build` and `publish-image` | Multi-platform only; see below. |
 
 A job with a write scope checks out no source, installs no caller tools, restores no cache, builds
@@ -1024,9 +1036,10 @@ source, runs no caller command, and uses the job's own `github.token`, so no tok
 re-run is idempotent: it reuses the existing release and re-uploads the same verified bytes over the
 same assets with `--clobber`. A tag with a prerelease suffix creates a prerelease.
 
-Opting in needs two things from the caller: the calling job must grant `contents: write` (a called
-workflow cannot hold more than its caller grants), and the runner must have the `gh` CLI, which
-GitHub-hosted runners do. Asset names are file basenames, so two release files with the same
+Every caller of `reusable-release.yml` grants `contents: write`, opted in or not: a called workflow
+cannot hold more than its caller grants, and GitHub judges the `github-release` job even when its `if:`
+skips it. Opting in needs one more thing, that the runner has the `gh` CLI, which GitHub-hosted
+runners do. Asset names are file basenames, so two release files with the same
 basename, or a name containing `#` or `,`, fail the job. A caller with several `artifact-variant` jobs
 for one tag should set the input on only one of them, or give every variant distinct file names.
 
@@ -1154,7 +1167,7 @@ jobs:
       publish-image: true
     permissions:
       attestations: write
-      contents: read
+      contents: write
       id-token: write
       packages: write
 ```

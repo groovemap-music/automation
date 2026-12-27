@@ -1155,16 +1155,25 @@ jobs:
               fail("the image must be tagged only with its version tag")
 
           # A single image index source is copied byte for byte, so the pushed digest is the built one.
-          command = ["docker", "buildx", "imagetools", "create"]
-          for tag in tags:
-              command += ["--tag", tag]
-          with tempfile.TemporaryDirectory() as scratch:
-              metadata_path = os.path.join(scratch, "metadata.json")
-              subprocess.run(command + ["--metadata-file", metadata_path, source], check=True)
-              with open(metadata_path, encoding="utf-8") as handle:
-                  digest = reported_index_digest(json.load(handle))
+          # The image is pushed first under a staging tag that no consumer pulls, and a version tag is
+          # written only after the registry reported the digest the build job verified. A mismatch
+          # therefore never leaves a version tag on an unverified image.
+          def push(tags, source):
+              with tempfile.TemporaryDirectory() as scratch:
+                  metadata_path = os.path.join(scratch, "metadata.json")
+                  command = ["docker", "buildx", "imagetools", "create"]
+                  for tag in tags:
+                      command += ["--tag", tag]
+                  subprocess.run(command + ["--metadata-file", metadata_path, source], check=True)
+                  with open(metadata_path, encoding="utf-8") as handle:
+                      return reported_index_digest(json.load(handle))
+
+          staging = f"{image}:staging-{build_digest.removeprefix('sha256:')[:12]}"
+          if push([staging], source) != build_digest:
+              fail("the published image digest differs from the image the build job verified; no version tag was written")
+          digest = push(tags, f"{image}@{build_digest}")
           if digest != build_digest:
-              fail("the published image digest differs from the image the build job verified")
+              fail("the version tag reported a digest that differs from the image the build job verified")
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
               output.write(f"digest={digest}\n")
           PY

@@ -17,8 +17,10 @@ check: test lint
     PYTHONPYCACHEPREFIX=.build/pycache python3 -m py_compile scripts/caller-permissions.py
     PYTHONPYCACHEPREFIX=.build/pycache python3 -m py_compile scripts/bump_keeping_release_notes.py
     PYTHONPYCACHEPREFIX=.build/pycache python3 -m py_compile scripts/changelog.py
+    PYTHONPYCACHEPREFIX=.build/pycache python3 -m py_compile scripts/guide-callers.py
     node scripts/validate.mjs
     python3 -B scripts/changelog.py check
+    python3 -B scripts/guide-callers.py
 
 test:
     node --test scripts/validate.test.mjs
@@ -29,6 +31,7 @@ test:
     PYTHONPYCACHEPREFIX=.build/pycache python3 scripts/publication-hygiene.test.py
     PYTHONPYCACHEPREFIX=.build/pycache python3 scripts/caller-permissions.test.py
     PYTHONPYCACHEPREFIX=.build/pycache python3 scripts/changelog.test.py
+    PYTHONPYCACHEPREFIX=.build/pycache python3 scripts/guide-callers.test.py
     PYTHONPYCACHEPREFIX=.build/pycache python3 scripts/shared-scripts.test.py
     PYTHONPYCACHEPREFIX=.build/pycache python3 scripts/download-retry.test.py
 

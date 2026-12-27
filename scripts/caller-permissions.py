@@ -12,8 +12,8 @@ the calling job grants (its own `permissions`, else the workflow-level `permissi
 every job of the called workflow, including jobs an `if:` would skip, so the check does too.
 
 The workflow files are read with a small parser for the YAML subset these files use, because the
-runner's Python has no YAML library. A file that cannot name an automation workflow is not read at all. A file that can, and that the parser
-cannot read, fails the check and says why; it never guesses.
+runner's Python has no YAML library. A file that cannot name an automation workflow is not read at all.
+A file that can, and that the parser cannot read, fails the check and says why; it never guesses.
 """
 
 from __future__ import annotations
@@ -183,7 +183,13 @@ def parse_block(lines, index, indent, anchors):
         if not match:
             raise Unreadable(f"cannot read the line {text!r} (this form of YAML is not read)", number)
         double, single, plain, value = match.groups()
-        key = double if double is not None else single.replace("''", "'") if single is not None else plain
+        if double is not None:
+            try:
+                key = decode_quoted(f'"{double}"', number)
+            except Unreadable as error:
+                raise Unreadable(str(error), number) from None
+        else:
+            key = single.replace("''", "'") if single is not None else plain
         value = (value or "").strip()
         anchor = None
         found = ANCHOR.match(value)

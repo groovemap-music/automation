@@ -309,6 +309,20 @@ class Behavior(Stand):
         self.assertIn("job 'release'", err)
         self.assertIn("job 'second'", err)
 
+    def test_escaped_quoted_keys_are_decoded_not_skipped(self):
+        call = "groovemap-music/automation/.github/workflows/reusable-release.yml@" + self.shas["v1"]
+        for label, text, code_expected, fragment in (
+            ("escaped uses", f'permissions:\n  contents: read\njobs:\n  r:\n    "us\\x65s": {call}\n', 1, "missing attestations: write"),
+            ("escaped jobs", f'permissions:\n  contents: read\n"jo\\u0062s":\n  r:\n    uses: {call}\n', 1, "missing attestations: write"),
+            ("escaped permissions", f'"p\\x65rmissions":\n  attestations: write\n  contents: read\n  id-token: write\n  packages: write\njobs:\n  r:\n    uses: {call}\n', 0, ""),
+            ("escaped permissions short", f'"p\\x65rmissions":\n  contents: read\njobs:\n  r:\n    uses: {call}\n', 1, "missing attestations: write"),
+            ("invalid escape", f'"jo\\qs":\n  r:\n    uses: {call}\n', 1, "odd.yml:1"),
+        ):
+            with self.subTest(label):
+                code, err = self.run_check(odd=text)
+                self.assertEqual(code, code_expected, err)
+                self.assertIn(fragment, err)
+
     def test_a_quoted_key_is_read_not_refused(self):
         call = "groovemap-music/automation/.github/workflows/reusable-release.yml@" + self.shas["v1"]
         text = f"'permissions':\n  contents: read\njobs:\n  r:\n    uses: {call}\n"

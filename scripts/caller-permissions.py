@@ -25,7 +25,7 @@ import tempfile
 from pathlib import Path
 
 AUTOMATION_URL = "https://github.com/groovemap-music/automation.git"
-USES = re.compile(r"^groovemap-music/automation/(\.github/workflows/[^@\s]+\.ya?ml)@(\S+)$")
+USES = re.compile(r"^(?i:groovemap-music/automation)/(\.github/workflows/[^@\s]+\.ya?ml)@(\S+)$")
 SHA = re.compile(r"^[0-9a-f]{40}$")
 BLOCK_SCALAR = re.compile(r"^[|>][+\-0-9]*$")
 LEVELS = {"none": 0, "read": 1, "write": 2}
@@ -128,6 +128,8 @@ def parse_block(lines, index, indent):
             continue
         while index < len(lines) and lines[index][0] > indent:
             index += 1
+        if key in ("uses", "permissions") and BLOCK_SCALAR.match(value):
+            raise Unreadable(f"a folded or literal value for {key!r} is not read: {text!r}", number)
         result[key] = Text("" if BLOCK_SCALAR.match(value) else value, number)
     return result, index
 
@@ -163,6 +165,19 @@ def grants(value, line=None):
     raise Unreadable(f"cannot read permissions {str(value)!r}", line)
 
 
+def jobs_of(workflow):
+    """The workflow's jobs as a dict of block mappings; any other spelling is unreadable, not skipped."""
+    jobs = workflow.get("jobs")
+    if jobs is None:
+        return {}
+    if not isinstance(jobs, dict):
+        raise Unreadable("`jobs` is not a block mapping (an inline mapping is not read)", getattr(jobs, "line", None))
+    for name, job in jobs.items():
+        if not isinstance(job, dict):
+            raise Unreadable(f"job {name!r} is not a block mapping (an inline or empty job is not read)", getattr(job, "line", None))
+    return jobs
+
+
 def effective(workflow, job):
     """What a job holds: its own `permissions` replaces the workflow's. None when neither exists."""
     for source in (job, workflow):
@@ -175,9 +190,7 @@ def effective(workflow, job):
 def requested(workflow):
     """The highest level any job of a called workflow requests per scope, and the job that asks."""
     result = {}
-    for name, job in (workflow.get("jobs") or {}).items():
-        if not isinstance(job, dict):
-            continue
+    for name, job in jobs_of(workflow).items():
         for scope, level in (effective(workflow, job) or {}).items():
             if LEVELS[level] > LEVELS[result.get(scope, ("none", ""))[0]]:
                 result[scope] = (level, name)
@@ -228,8 +241,12 @@ def check_file(path, url, cache):
         workflow = parse_workflow(path.read_text(encoding="utf-8"))
     except Unreadable as error:
         raise Unreadable(f"{path}{f':{error.line}' if error.line else ''}: {error}") from None
-    for name, job in (workflow.get("jobs") or {}).items():
-        uses = job.get("uses") if isinstance(job, dict) else None
+    try:
+        jobs = jobs_of(workflow)
+    except Unreadable as error:
+        raise Unreadable(f"{path}{f':{error.line}' if error.line else ''}: {error}") from None
+    for name, job in jobs.items():
+        uses = job.get("uses")
         match = USES.match(unquote(uses)) if uses else None
         if not match:
             continue

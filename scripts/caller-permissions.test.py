@@ -206,6 +206,24 @@ class Behavior(Stand):
         self.assertIn("new.yml", err)
         self.assertNotIn("old.yml", err)
 
+    def test_owner_and_repository_match_without_case(self):
+        text = caller(self.shas["v2"], top="  contents: read\n").replace("groovemap-music/automation", "GrooveMap-Music/Automation")
+        code, err = self.run_check(release=text)
+        self.assertEqual(code, 1)
+        self.assertIn("missing contents: write", err)
+
+    def test_the_called_workflow_must_have_block_jobs_too(self):
+        self.git("checkout", "--quiet", "-b", "inline", self.shas["v1"])
+        target = self.source / ".github/workflows/reusable-release.yml"
+        target.write_text("permissions: {}\njobs: {release: {permissions: {packages: write}}}\n")
+        self.git("commit", "--quiet", "-am", "inline")
+        sha = self.git("rev-parse", "HEAD")
+        self.git("checkout", "--quiet", "main")
+        code, err = self.run_check(release=caller(sha, top="  contents: read\n"))
+        self.assertEqual(code, 1)
+        self.assertIn(f"reusable-release.yml@{sha}:2", err)
+        self.assertIn("fails closed", err)
+
     def test_other_uses_are_ignored(self):
         text = "name: x\non: push\npermissions:\n  contents: read\njobs:\n  a:\n    uses: someone/else/.github/workflows/w.yml@main\n"
         self.assertEqual(self.run_check(other=text)[0], 0)
@@ -227,6 +245,10 @@ class Behavior(Stand):
             ("quoted key", "'permissions':\n  contents: read\n", ":1"),
             ("tab", "permissions:\n\tcontents: read\n", ":2"),
             ("bad level", "permissions:\n  contents: reed\njobs:\n  a:\n    uses: groovemap-music/automation/.github/workflows/reusable-release.yml@" + self.shas["v1"] + "\n", ":2"),
+            ("inline job", "permissions:\n  contents: read\njobs:\n  release: {uses: groovemap-music/automation/.github/workflows/reusable-release.yml@" + self.shas["v1"] + "}\n", ":4"),
+            ("inline jobs", "permissions:\n  contents: read\njobs: {release: {uses: x}}\n", ":3"),
+            ("folded uses", "permissions:\n  contents: read\njobs:\n  release:\n    uses: >-\n      groovemap-music/automation/.github/workflows/reusable-release.yml@" + self.shas["v1"] + "\n", ":5"),
+            ("folded permissions", "jobs:\n  release:\n    permissions: |\n      contents: read\n    uses: groovemap-music/automation/.github/workflows/reusable-release.yml@" + self.shas["v1"] + "\n", ":3"),
             ("odd shorthand", "permissions: everything\njobs:\n  a:\n    uses: groovemap-music/automation/.github/workflows/reusable-release.yml@" + self.shas["v1"] + "\n", ":"),
         ):
             with self.subTest(label):

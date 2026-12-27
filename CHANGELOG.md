@@ -359,6 +359,12 @@ now fails publication hygiene. Add one line `account: <service>` to
 
 ## v0.1.0 (2026-12-16)
 
+### Release notes
+
+**Superseded.** Do not pin v0.1.0. It is the one release without the December gate fixes (declared coverage
+reports, the release ancestry check, the pull-request allowlist base, the event allow-list and the split
+release evidence job). Pin the newest release; the changelog entries above say what each move needs.
+
 ### Feat
 
 - **release**: version automation with annotated vX.Y.Z tags

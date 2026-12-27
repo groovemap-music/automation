@@ -219,8 +219,14 @@ def shortfalls(held, wanted):
     return missing
 
 
-def fetch(url, sha, path, cache):
+def fetch(url, sha, path, cache, local=None):
     key = (sha, path)
+    if local is not None:
+        # Offline mode: the shared workflow comes from a local checkout, whatever commit the caller pins.
+        try:
+            return (Path(local) / Path(path).name).read_text(encoding="utf-8")
+        except OSError as error:
+            raise FetchFailed(f"cannot read {Path(path).name} from {local}: {error}") from None
     if key not in cache:
         with tempfile.TemporaryDirectory(prefix="caller-permissions.") as work:
             git = ["git", "--git-dir", work]
@@ -235,7 +241,7 @@ def fetch(url, sha, path, cache):
     return cache[key]
 
 
-def check_file(path, url, cache):
+def check_file(path, url, cache, local=None):
     errors = []
     try:
         workflow = parse_workflow(path.read_text(encoding="utf-8"))
@@ -266,7 +272,7 @@ def check_file(path, url, cache):
             )
             continue
         try:
-            wanted = requested(parse_workflow(fetch(url, sha, called, cache)))
+            wanted = requested(parse_workflow(fetch(url, sha, called, cache, local)))
         except Unreadable as error:
             raise Unreadable(f"{called}@{sha}{f':{error.line}' if error.line else ''}: {error}") from None
         for need, scope, granted, asker in shortfalls(held, wanted):
@@ -281,12 +287,16 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--workflows", default=".github/workflows", help="directory of the caller's workflow files")
     parser.add_argument("--repository-url", default=AUTOMATION_URL, help="where the shared workflows are fetched from")
+    parser.add_argument(
+        "--shared-workflows",
+        help="read the shared workflows from this local directory instead of fetching the pinned commit (offline checks of examples)",
+    )
     args = parser.parse_args(argv)
     errors, cache = [], {}
     directory = Path(args.workflows)
     for path in sorted([*directory.glob("*.yml"), *directory.glob("*.yaml")]):
         try:
-            errors.extend(check_file(path, args.repository_url, cache))
+            errors.extend(check_file(path, args.repository_url, cache, args.shared_workflows))
         except FetchFailed as error:
             print(f"ERROR could not compare permissions, because the pinned workflow could not be fetched: {error}", file=sys.stderr)
             return 2

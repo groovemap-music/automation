@@ -2711,8 +2711,10 @@ test("the image publisher pushes exactly the verified layout under the version t
   const published = runReleaseImageRuntime("Publish and verify versioned image", environment, { indexDigest: build });
   assert.equal(published.status, 0, published.stdout + published.stderr);
   assert.equal(published.output, `digest=${build}\n`);
-  assert.equal(published.calls.length, 1);
-  assert.match(published.calls[0], new RegExp(`^buildx imagetools create --tag ${image}:v1\\.2\\.3 --metadata-file \\S+ ${source.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}$`));
+  assert.equal(published.calls.length, 2);
+  // The unverified push gets only a staging tag; the version tag is written from the verified digest.
+  assert.match(published.calls[0], new RegExp(`^buildx imagetools create --tag ${image}:staging-7{12} --metadata-file \\S+ ${source.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}$`));
+  assert.match(published.calls[1], new RegExp(`^buildx imagetools create --tag ${image}:v1\\.2\\.3 --metadata-file \\S+ ${image}@${build}$`));
 
   const failures = [
     [environment, { indexDigest: `sha256:${"8".repeat(64)}` }, "differs from the image the build job verified", 1],
@@ -2728,6 +2730,8 @@ test("the image publisher pushes exactly the verified layout under the version t
     assert.match(runtime.stdout, new RegExp(expected), expected);
     assert.equal(runtime.output, "", expected);
     assert.equal(runtime.calls.length, calls, expected);
+    // A digest mismatch must never leave a version tag on the unverified image.
+    assert.ok(runtime.calls.every((call) => !call.includes(":v1.2.3")), expected);
   }
 });
 
@@ -3798,7 +3802,7 @@ test("the interface guide opens with minimal Python, Rust and Node callers pinne
   const unreleased = INTERFACES.replaceAll(`# ${version}`, "# v9.9.9");
   assert.ok(issues(unreleased).includes("minimal python caller: v9.9.9 is not a released version in CHANGELOG.md"));
 
-  const optional = INTERFACES.replace(pythonCaller, pythonCaller.replace("      coverage-files: coverage.xml\n", "      coverage-files: coverage.xml\n      upload-codecov: true\n"));
+  const optional = INTERFACES.replace(pythonCaller, pythonCaller.replace("name: CI\n", "").replace("      coverage-files: coverage.xml\n", "      coverage-files: coverage.xml\n      upload-codecov: true\n")); // the name line makes room for the extra input
   assert.deepEqual(issues(optional), ["minimal python caller: supplies optional input upload-codecov; a minimal caller supplies only required inputs"]);
 
   const missing = INTERFACES.replace(pythonCaller, pythonCaller.replace("      audit-command: just audit\n", ""));

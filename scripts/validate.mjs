@@ -74,6 +74,8 @@ const REQUIRED_FILES = [
   "scripts/caller-permissions.py",
   "scripts/caller-permissions.test.py",
   "scripts/changelog.py",
+  "scripts/guide-callers.py",
+  "scripts/guide-callers.test.py",
   "scripts/changelog.test.py",
   ".changelog-start",
   "scripts/interface-docs.mjs",

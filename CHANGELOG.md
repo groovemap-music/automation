@@ -53,6 +53,16 @@ fails. When a pull request adds both a finding and the allowlist entry that woul
 hint now says to land the entry in its own reviewed pull request first. A scan of the tracked trees
 and full histories of all 21 GrooveMap repositories found no new finding. No caller action.
 
+#### The release-notes bump no longer repeats the previous release
+
+`bump_keeping_release_notes.py` let Commitizen read the hand-written `Unreleased` notes. Commitizen
+takes any heading that holds a version number, such as `#### Scanned for v0.1.0 callers`, for the
+latest release, so it spliced the new section into the middle of the notes and the previous release
+block appeared twice. The wrapper now sets the notes aside before the bump and merges them back once
+under the new version; earlier release blocks stay byte-identical. **Caller action required**: a
+repository that fetches the wrapper moves its pin to the revision that carries this fix. Until then,
+keep a version number out of every heading under `Unreleased`.
+
 ## v0.3.0 (2026-12-26)
 
 ### Release notes

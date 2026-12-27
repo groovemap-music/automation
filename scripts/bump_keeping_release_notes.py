@@ -61,8 +61,8 @@ def trim(lines: list[str]) -> list[str]:
     return lines[filled[0] : filled[-1] + 1] if filled else []
 
 
-def unreleased_body(lines: Sequence[str]) -> tuple[int, list[str]]:
-    """Return the `Unreleased` body that precedes the latest version, if any, and its first index."""
+def unreleased_span(lines: Sequence[str]) -> tuple[int, int] | None:
+    """Return the (first, stop) indexes of the `Unreleased` body that precedes the latest version, if any."""
     start = None
     stop = len(lines)
     for index, level, title in headings(lines):
@@ -75,10 +75,36 @@ def unreleased_body(lines: Sequence[str]) -> tuple[int, list[str]]:
             if "unreleased" in title.lower():
                 start = index + 1
     if start is None:
-        return 0, []
+        return None
     while start < stop and not lines[start].strip():
         start += 1
+    return start, stop
+
+
+def unreleased_body(lines: Sequence[str]) -> tuple[int, list[str]]:
+    """Return the `Unreleased` body that precedes the latest version, if any, and its first index."""
+    span = unreleased_span(lines)
+    if span is None:
+        return 0, []
+    start, stop = span
     return start, trim(list(lines[start:stop]))
+
+
+def without_unreleased_body(text: str) -> str:
+    """Return `text` with the hand-written `Unreleased` body removed and its heading kept.
+
+    Commitizen scans the whole file for the latest version, and it takes any heading that holds a
+    version number for one, even inside the notes (`#### Scanned for v0.1.0 callers`). It then
+    splices the new section into the middle of the notes and repeats the previous release. It
+    cannot misread notes it never sees, so they are set aside here and merged back afterwards.
+    """
+    lines = text.splitlines()
+    span = unreleased_span(lines)
+    if span is None or not trim(lines[span[0] : span[1]]):
+        return text
+    start, stop = span
+    spacer = [""] if lines[start - 1].strip() else []
+    return "\n".join([*lines[:start], *spacer, *lines[stop:]]) + "\n"
 
 
 def change_types(root: Path) -> set[str]:
@@ -235,14 +261,18 @@ def keep_release_notes(before: str, after: str, types: set[str]) -> str:
 def main(command: Sequence[str] = COMMAND, changelog: Path = CHANGELOG) -> int:
     """Run the bump, then restore the hand-written notes; leave the changelog untouched on failure."""
     original = changelog.read_bytes() if changelog.is_file() else None
-    result = subprocess.run(command, check=False)  # noqa: S603
     if original is None:
-        return result.returncode
+        return subprocess.run(command, check=False).returncode  # noqa: S603
+    stripped = without_unreleased_body(original.decode("utf-8"))
+    if stripped != original.decode("utf-8"):
+        changelog.write_bytes(stripped.encode("utf-8"))
+    result = subprocess.run(command, check=False)  # noqa: S603
     if result.returncode != 0:
         changelog.write_bytes(original)
         return result.returncode
     updated = changelog.read_bytes()
-    if updated == original:
+    if updated == stripped.encode("utf-8"):
+        changelog.write_bytes(original)
         return 0
     try:
         merged = keep_release_notes(original.decode("utf-8"), updated.decode("utf-8"), change_types(changelog.parent))

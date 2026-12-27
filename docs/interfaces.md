@@ -8,7 +8,9 @@ the selected workflow or action to a reviewed forty-character commit SHA, follow
 ## Quick start
 
 Save one of these as `.github/workflows/ci.yml`. Its `Required result` job is the one status check
-for branch protection to require. Each caller passes only the required inputs and runs the recipes of the
+for branch protection to require. GitHub reports it as `<caller job id> / Required result`: `ci / Required result`
+for the examples below, `required / Required result` for a caller whose job is called `required`. Require
+that exact name, because a required check that nothing reports blocks every pull request. Each caller passes only the required inputs and runs the recipes of the
 [Justfile capability contract](justfile-contract.md), so the repository must define them. The SHA is
 the commit that `v0.3.0`, the newest release, points to; validation fails when it falls behind the newest tag. Dependabot moves the SHA and the comment together (see
 [Versions and caller pins](#versions-and-caller-pins)). Validation checks each caller against the
@@ -102,17 +104,19 @@ settings hold, and this repository cannot apply either for you:
 1. **A caller-owned `Automation pin` job in `ci.yml`, required by a repository ruleset.** The job is
    a plain `runs-on` job next to the `uses:` job, not inside it, so the pinned workflow never decides
    whether it runs. Add it under `jobs:` of the caller's `ci.yml`, then require the status check
-   `Automation pin` next to `Required result`.
+   `Automation pin` next to `<caller job id> / Required result`.
 2. **Required review of changes to `.github/workflows/`**, through `CODEOWNERS` and the ruleset's
    pull-request rule.
 
 The job reads every line of `.github/workflows/*.yml` and `*.yaml`. A line that names this
-repository, in any letter case, quoted or not, must be exactly
+repository as `<owner>/<repo>` in any letter case, or any owner's `<repo>/.github/workflows/` path (the
+call to a fork), must be exactly
 `uses: <owner>/<repo>/.github/workflows/<file>@<40 hex> # vX.Y.Z` (the owner and repository written
 out in full, as in the examples above), and the commit must be the one that `vX.Y.Z` names in this repository's own tag
-list. Anything else naming it fails: a quoted or re-cased call, a call split over two lines, a call
+list. Anything else naming it fails: a quoted or re-cased call, a call
 to a fork or look-alike repository (a fork's workflow would run code nobody here reviewed), a branch
-name instead of a SHA, a missing or malformed comment. A workflow file with a carriage return also fails, because it can hide a call from line matching. A caller with no pin fails. The script builds the names from parts, so the
+name instead of a SHA, a missing or malformed comment. A harmless mention such as a script or document called `automation-pin`, or an image
+under the organization's registry path, does not name the repository and passes. A workflow file with a carriage return also fails, because it can hide a call from line matching. A caller with no pin fails. The script builds the names from parts, so the
 job's own text is not a call that it would have to reject.
 
 <!-- automation-pin -->
@@ -154,7 +158,7 @@ job's own text is not a call that it would have to reject.
               echo "::error::$where: $sha is not the commit of $tag ($commit)"
               bad=1
             fi
-          done < <(grep -HniE "$o|$r/|/$r" "${files[@]}" || true)
+          done < <(grep -HniE "$o/$r|$r/\.github/workflows/" "${files[@]}" || true)
           if (( pins == 0 )); then echo "::error::no pinned call found in .github/workflows"; bad=1; fi
           exit "$bad"
 ```
@@ -162,12 +166,13 @@ job's own text is not a call that it would have to reject.
 `scripts/automation-pin.test.py` cuts this job out of the guide, puts it in a synthetic `ci.yml` and runs
 it against a local stand-in for this repository's tags. A correct pin (annotated or lightweight
 tag) and the job's own file pass. A pin to another commit, an older release under a newer label, an
-unknown tag, a missing or wrong comment, a branch, a quoted call, a re-cased call, a call split over
-two lines, and a call to a fork, each placed next to a good pin, fail.
+unknown tag, a missing or wrong comment, a branch, a quoted call, a re-cased call, a flow-mapping call, and a call to a fork, each placed next to a good pin, fail.
+A script or document named `automation-pin`, a comment about one, and an image under the
+organization's registry path pass.
 
 *What it stops:* a pull request that re-pins the gate to an impostor, fork or older commit under a
 plausible label.
-*What it leaves open:* a call written with YAML escapes inside a double-quoted string (`\x67`), which line matching cannot read; an edited `check-command` (for example `"true"`) or a deleted `Required
+*What it leaves open:* a call written with YAML escapes inside a double-quoted string (`\x67`), which line matching cannot read, and a call whose owner and repository sit on different lines; an edited `check-command` (for example `"true"`) or a deleted `Required
 result` job on a correctly pinned caller, and an edit that removes the `Automation pin` job or its
 requirement. Review of `.github/workflows/` is what closes those, which is why it is part of the
 control and not optional. Neither the job nor the review can read what a repository's `just check`
@@ -181,7 +186,7 @@ code owners (`https://docs.github.com/en/repositories/managing-your-repositorys-
 (`CODEOWNERS` entries for `/.github/workflows/`, with the ruleset's code-owner review required).
 Private repositories need a paid plan for the same settings. The owner changes, per caller
 repository: add the job to `ci.yml`, add the `CODEOWNERS` entry, and in the repository ruleset require
-the status checks `Required result` and `Automation pin` and pull-request review with code-owner
+the status checks `<caller job id> / Required result` (for example `required / Required result`) and `Automation pin` and pull-request review with code-owner
 approval. Nothing in this repository applies them.
 
 **Why not an organization ruleset.** *Require workflows to pass before merging* exists only on

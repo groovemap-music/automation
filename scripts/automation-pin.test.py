@@ -125,12 +125,22 @@ class AutomationPin(unittest.TestCase):
             "branch": f"    uses: {base}@main # v1.0.0\n",
             "no comment": f"    uses: {base}@{self.one}\n",
             "wrong comment": f"    uses: {base}@{self.one} # main\n",
-            "split over two lines": f"    uses:\n      {base}@{self.one} # v1.0.0\n",
             "flow mapping": f"    {{uses: {base}@{self.one} # v1.0.0}}\n",
         }
         for name, bad in cases.items():
             result = self.run_text(self.good() + "  bad:\n" + bad)
             self.assertEqual(result.returncode, 1, f"{name}: {result.stdout}")
+
+    def test_harmless_mentions_pass(self):
+        result = self.run_text(
+            self.good()
+            + "  docs:\n    runs-on: ubuntu-24.04\n    steps:\n"
+            + "      # see docs/automation-pin.md\n"
+            + "      - run: python3 scripts/automation_pin.py\n"
+            + "      - run: docker pull ghcr.io/groovemap-music/some-image@sha256:abc\n"
+            + "      - run: echo groovemap-music/other-repo\n"
+        )
+        self.assertEqual(result.returncode, 0, result.stdout)
 
     def test_a_carriage_return_fails(self):
         result = self.run_text(self.good().replace("\n", "\r\n"))

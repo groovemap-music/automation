@@ -649,9 +649,16 @@ binaries for that. The check fails on:
   `docs/home/<page>` with a real page name, therefore fails too; allowlist such a file after review.
   These do not match in text: placeholders such as `/home/<name>/` or `$HOME`,
   explicitly relative paths that start with `./`, `../` or `~/`, and the path of an `http` or
-  `https` URL, such as `https://<host>/home/<page>`. Every other scheme, such as `file:`, `ssh:`,
+  `https` URL on another host, such as `https://<host>/home/<page>`. A URL on this machine still
+  fails: `localhost` or a `*.localhost` name, `127.x.x.x`, `0.0.0.0`, `[::1]` or `[::]`, with any
+  port, because a dev server such as `http://localhost:<port>/@fs/home/<name>/...` serves the
+  developer's own files under their real path. Every other scheme, such as `file:`, `ssh:`,
   `sftp:`, `smb:` or an editor link, names a file on some machine and still fails, and so does a
-  home path in a URL's query string. A drive letter must not end a longer word, so the `e:` of a
+  home path in a URL's query string. Text with percent escapes is also scanned decoded, up to
+  three layers deep, so `%2Fhome%2F<name>` and `C%3A%5CUsers%5C<name>` fail too. Every escape is
+  decoded, so a fully encoded URL cannot pass its query string as a web page's path. As a result, a
+  web URL with an encoded space or `?` before a home-shaped segment fails as well; allowlist such a
+  file after review. A drive letter must not end a longer word, so the `e:` of a
   `file:` URL does not start a Windows path, but the `C:` of a `-IC:` compiler flag does.
   A text file that starts with a UTF-16 or UTF-32 byte order mark is also scanned decoded; the mark
   never stops the raw bytes from being scanned.
@@ -735,8 +742,9 @@ empty allowlist. So entries a pull request adds do not apply to that pull reques
 
 - Each added entry, path or `account:`, prints a `::warning` annotation that names it.
 - A finding the added entries would exempt fails the check when the pull request adds or changes
-  that file, with the note "exempted only by an allowlist entry this pull request adds". Land the
-  entry in a reviewed change first, then the file.
+  that file, with the note "exempted only by an allowlist entry this pull request adds". The hint
+  then says to land the allowlist entry in its own reviewed pull request first and rebase onto it,
+  not to add the entry the pull request already adds.
 - A finding in a file the pull request does not change, which the added entry exempts, only
   warns, so a reviewer can accept an existing reviewed leak.
 

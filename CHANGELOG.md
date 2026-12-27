@@ -32,6 +32,15 @@ such as RabbitMQ. `patch.object` needs a third argument to count as a replacemen
 new findings; no GrooveMap repository's `tests` directory gains one. Fix them with
 `mocker.create_autospec(...)` or `mocker.patch(..., autospec=True)`.
 
+#### Publication hygiene scans loopback URLs and percent-encoded paths
+
+A home path in an `http` or `https` URL on this machine (`localhost`, `*.localhost`, `127.x.x.x`,
+`0.0.0.0`, `[::1]`, `[::]`) now fails, as dev servers serve files under their real path. Web pages on
+other hosts still pass. Text with percent escapes is also scanned decoded, so `%2Fhome%2F<name>`
+fails. When a pull request adds both a finding and the allowlist entry that would exempt it, the
+hint now says to land the entry in its own reviewed pull request first. A scan of the tracked trees
+and full histories of all 21 GrooveMap repositories found no new finding. No caller action.
+
 ## v0.3.0 (2026-12-26)
 
 ### Release notes

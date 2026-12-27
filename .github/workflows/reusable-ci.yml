@@ -1315,6 +1315,28 @@ jobs:
       matrix:
         upload: ${{ fromJSON(inputs.browser-coverage-mapping) }}
     steps:
+      - name: Require validate commit metadata
+        shell: bash
+        env:
+          CODECOV_SHA: ${{ needs.validate.outputs.codecov-sha }}
+          CODECOV_BRANCH: ${{ needs.validate.outputs.codecov-branch }}
+          CODECOV_SLUG: ${{ needs.validate.outputs.codecov-slug }}
+          CODECOV_GIT_SERVICE: ${{ needs.validate.outputs.codecov-git-service }}
+          CODECOV_BUILD: ${{ needs.validate.outputs.codecov-build }}
+          CODECOV_BUILD_URL: ${{ needs.validate.outputs.codecov-build-url }}
+        run: |
+          set -euo pipefail
+          # validate records these only after its Codecov metadata step succeeds. Without them the upload
+          # below fails with Codecov's 'Missing option --sha', which hides the real failure in validate.
+          missing=()
+          for name in CODECOV_SHA CODECOV_BRANCH CODECOV_SLUG CODECOV_GIT_SERVICE CODECOV_BUILD CODECOV_BUILD_URL; do
+            if [ -z "${!name}" ]; then missing+=("${name}"); fi
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::the validate job stopped before it recorded Codecov commit metadata (empty: ${missing[*]}). This coverage job cannot upload until the validate job succeeds: fix the validate job's failure, not this upload."
+            exit 1
+          fi
+
       - name: Download retained coverage evidence
         if: success() && !inputs.e2e-matrix
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

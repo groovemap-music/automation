@@ -876,7 +876,8 @@ test("without e2e-matrix every caller keeps E2E inside Required validation and r
   const browser = renderCiContract(REUSABLE_CI, fixture("browser-ci.json"));
   const validateSteps = browser.jobs.find((job) => job.id === "validate").steps;
   for (const step of E2E_STEPS) assert.ok(validateSteps.includes(step), step);
-  assert.deepEqual(browser.jobs.find((job) => job.id === "browser-codecov").steps.slice(0, 2), [
+  assert.deepEqual(browser.jobs.find((job) => job.id === "browser-codecov").steps.slice(0, 3), [
+    "Require validate commit metadata",
     "Download retained coverage evidence",
     "Restore workspace-relative coverage evidence",
   ]);
@@ -907,7 +908,8 @@ test("e2e-matrix runs each browser project in its own job and keeps every other 
     "Require declared coverage reports",
   ]);
   assert.equal(matrix.jobs.find((job) => job.id === "browser-e2e").needs, "");
-  assert.deepEqual(steps(matrix, "browser-codecov").slice(0, 2), [
+  assert.deepEqual(steps(matrix, "browser-codecov").slice(0, 3), [
+    "Require validate commit metadata",
     "Download browser project evidence",
     "Restore workspace-relative coverage evidence",
   ]);

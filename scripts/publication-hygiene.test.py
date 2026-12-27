@@ -1165,6 +1165,32 @@ class CommandLineTests(unittest.TestCase):
         result = check(ROOT)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_the_repository_published_history_is_clean_with_the_shipped_allowlist(self):
+        # ci.yml runs `just hygiene --history`; the reviewed allowlist must keep it green on the published history.
+        if git(ROOT, "rev-parse", "--is-shallow-repository") == "true":
+            self.skipTest("a shallow checkout cannot scan history")
+        result = check(ROOT, "--history")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("scope: all commits reachable from head", result.stdout)
+
+    def test_a_placeholder_shaped_home_path_added_today_still_fails_with_the_shipped_allowlist(self):
+        repo = Repository(self)
+        allowlist = (ROOT / hygiene.ALLOWLIST_NAME).read_text(encoding="utf-8")
+        home = "ho" + "me"
+        repo.commit("published docs example", {hygiene.ALLOWLIST_NAME: allowlist, "docs/page.md": f"see `docs/{home}/guide/`\n"})
+        repo.commit("reworded", {"docs/page.md": "synthetic\n"})
+        self.assertEqual(check(repo.path, "--history").returncode, 0)
+        # The same shape with any other name is a new finding, in the worktree and in history.
+        for path in (f"docs/{home}/{NAME}/", "/".join(["", home, NAME, "project"])):
+            with self.subTest(path=path):
+                new = repo.commit("new placeholder", {"docs/page.md": f"see `{path}`\n"})
+                self.assertEqual(check(repo.path).returncode, 1)
+                result = check(repo.path, "--history")
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(f"home-path-linux in {new[:12]}: docs/page.md", result.stderr)
+                self.assertNotIn(NAME, result.stdout + result.stderr)
+                repo.commit("reworded", {"docs/page.md": "synthetic\n"})
+
 
 if __name__ == "__main__":
     unittest.main()

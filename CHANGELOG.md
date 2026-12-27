@@ -14,6 +14,13 @@ workflows and `ci.yml` call `jdx/mise-action` directly. No GrooveMap repository 
 `jdx/mise-action` at the revision `reusable-ci.yml` pins, with `install: true` and `cache: true`,
 before moving the pin.
 
+#### The GitHub Release job's guards cannot be switched off
+
+`just check` now fails when a step of the opt-in `github-release` job, or the `publish` step that
+records the attested file-set digest, gets a condition. It also fails when `github-release` stops
+running `publish`'s handoff and checksum programs. A behaviour test runs the digest binding against
+a wrong, an empty and a changed file set. No caller action.
+
 ## v0.3.0 (2026-12-26)
 
 ### Release notes

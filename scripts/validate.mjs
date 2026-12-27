@@ -411,8 +411,18 @@ const UNCONDITIONAL_STEPS = {
       "Download unattested release files",
       "Verify the release handoff",
       "Verify checksums, notices, SBOM, and artifact set",
+      "Record the attested file set digest",
       "Attest release artifacts",
       "Retain repository-named release artifact",
+    ],
+    // The job itself is opt-in and tag-gated; once it runs, every guard before the upload must run too.
+    "github-release": [
+      "Download unattested release files",
+      "Verify the release handoff",
+      "Re-verify checksums, notices, SBOM, and artifact set",
+      "Bind the files to what publish attested",
+      "Collect the verified release files",
+      "Create the GitHub Release if missing and upload the verified files",
     ],
     "publish-image": [
       "Download the unpublished image",
@@ -750,6 +760,28 @@ export function githubReleaseIssues(path, content) {
     issues.push(`${path}: github-release must use the job's own github.token, never a token passed in`);
   }
   if (/uses:\s*actions\/checkout@/.test(job.raw)) issues.push(`${path}: github-release must not check out source`);
+  // The upload is only as good as the checks before it: the same handoff and checksum programs the
+  // attesting publish job runs, and a digest bound to the file set publish recorded.
+  const publish = definition.jobs.find((candidate) => candidate.id === "publish");
+  const step = (owner, name) => owner?.steps.find((candidate) => candidate.name === name);
+  for (const [published, released] of [
+    ["Verify the release handoff", "Verify the release handoff"],
+    ["Verify checksums, notices, SBOM, and artifact set", "Re-verify checksums, notices, SBOM, and artifact set"],
+  ]) {
+    const program = step(publish, published)?.run;
+    if (!program || step(job, released)?.run !== program) {
+      issues.push(`${path}: github-release ${released} must run the same program as publish ${published}`);
+    }
+  }
+  const recorded = step(publish, "Record the attested file set digest");
+  const binding = step(job, "Bind the files to what publish attested");
+  if (
+    recorded?.id !== "fileset"
+    || !/^      fileset-digest: \$\{\{ steps\.fileset\.outputs\.digest \}\}$/m.test(publish?.raw ?? "")
+    || !binding?.raw.includes("          ATTESTED_DIGEST: ${{ needs.publish.outputs.fileset-digest }}\n")
+  ) {
+    issues.push(`${path}: github-release must bind its files to the fileset digest the publish job records`);
+  }
   return issues;
 }
 

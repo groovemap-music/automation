@@ -3425,6 +3425,101 @@ test("the release checksum step checks content, not just that files exist", () =
   }
 });
 
+const RECORD_STEP = "Record the attested file set digest";
+const BIND_STEP = "Bind the files to what publish attested";
+
+// Record the digest in publish, then bind a (possibly changed) download to it in github-release.
+function runFilesetBinding(workflow, { files = RELEASE_FILES, digest } = {}) {
+  const scratch = mkdtempSync(resolve(tmpdir(), "groovemap-fileset-"));
+  try {
+    const output = resolve(scratch, "github-output");
+    const recorded = runWorkflowStep(workflow, "publish", RECORD_STEP, { ...VALID_CHECKSUM_ENVIRONMENT, GITHUB_OUTPUT: output }, { files: RELEASE_FILES });
+    assert.equal(recorded.status, 0, recorded.stdout + recorded.stderr);
+    const attested = readFileSync(output, "utf8").match(/^digest=([0-9a-f]{64})$/m)?.[1];
+    assert.ok(attested, "publish must record a sha256 fileset digest");
+    return runWorkflowStep(workflow, "github-release", BIND_STEP, {
+      ...VALID_CHECKSUM_ENVIRONMENT,
+      ATTESTED_DIGEST: digest === undefined ? attested : digest,
+    }, { files });
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
+// Whether the binding step refuses every file set that differs from what publish attested.
+function bindingRefusesEveryMismatch(workflow) {
+  const accepted = runFilesetBinding(workflow);
+  assert.equal(accepted.status, 0, accepted.stdout + accepted.stderr);
+  return [
+    ["wrong digest", { digest: "0".repeat(64) }],
+    ["empty digest", { digest: "" }],
+    ["changed artifact", { files: { ...RELEASE_FILES, "dist/fixture-container.tar.gz": "replaced\n" } }],
+    ["changed SBOM", { files: { ...RELEASE_FILES, "dist/sbom.json": "{\"bomFormat\":\"CycloneDX\",\"x\":1}\n" } }],
+  ].every(([label, options]) => {
+    const refused = runFilesetBinding(workflow, options);
+    return refused.status !== 0 && refused.stdout.includes("::error::the downloaded release files differ from the files publish attested");
+  });
+}
+
+test("the GitHub Release job uploads only the file set publish attested", () => {
+  assert.ok(bindingRefusesEveryMismatch(REUSABLE_RELEASE));
+  // The 2026-12-26 re-judge removed the binding step's exit and every stage of `just check` passed.
+  const exit = "              print(\"::error::the downloaded release files differ from the files publish attested\")\n              sys.exit(1)\n";
+  assert.equal(REUSABLE_RELEASE.split(exit).length, 2);
+  assert.ok(!bindingRefusesEveryMismatch(REUSABLE_RELEASE.replace(exit, exit.replace("sys.exit(1)", "pass"))));
+});
+
+test("every guard in the GitHub Release job runs without a condition, and runs publish's programs", () => {
+  assert.deepEqual(gateStructureIssues(RELEASE_PATH, REUSABLE_RELEASE), []);
+  assert.deepEqual(githubReleaseIssues(RELEASE_PATH, REUSABLE_RELEASE), []);
+  const block = (job) => REUSABLE_RELEASE.slice(REUSABLE_RELEASE.indexOf(`\n  ${job}:\n`), REUSABLE_RELEASE.indexOf("\n  publish-image:\n"));
+  const release = block("github-release");
+  const conditioned = (stepName, job, condition) => {
+    const header = `      - name: ${stepName}\n`;
+    const scope = job === "github-release" ? release : block("publish");
+    assert.equal(scope.split(header).length, 2, stepName);
+    const start = REUSABLE_RELEASE.indexOf(scope);
+    return REUSABLE_RELEASE.slice(0, start) + scope.replace(header, `${header}        if: ${condition}\n`) + REUSABLE_RELEASE.slice(start + scope.length);
+  };
+  // The re-judge's survivors: these conditions passed validate.mjs, just lint, and the node tests.
+  // `if: false` was caught only by actionlint's constant-condition rule; it is caught here too.
+  for (const [job, stepName] of [
+    ["github-release", "Download unattested release files"],
+    ["github-release", "Verify the release handoff"],
+    ["github-release", "Re-verify checksums, notices, SBOM, and artifact set"],
+    ["github-release", BIND_STEP],
+    ["github-release", "Collect the verified release files"],
+    ["github-release", "Create the GitHub Release if missing and upload the verified files"],
+    ["publish", RECORD_STEP],
+  ]) {
+    for (const condition of ["inputs.publish-image", "false"]) {
+      const issues = gateStructureIssues(RELEASE_PATH, conditioned(stepName, job, condition));
+      assert.ok(issues.some((issue) => issue.endsWith(`${job} ${stepName} must run without a condition`)), `${job}: ${stepName}: if: ${condition}\n${issues.join("\n")}`);
+    }
+  }
+
+  const reverify = release.indexOf("      - name: Re-verify checksums, notices, SBOM, and artifact set\n");
+  const weakened = (from, to) => {
+    const start = REUSABLE_RELEASE.indexOf(release);
+    const edited = release.slice(0, reverify) + release.slice(reverify).replace(from, to);
+    assert.notEqual(edited, release, from);
+    return REUSABLE_RELEASE.slice(0, start) + edited + REUSABLE_RELEASE.slice(start + release.length);
+  };
+  for (const [source, expected] of [
+    [weakened("(cd \"${checksum_directory}\" && sha256sum --check --strict \"${checksum_file}\")\n", ""), "Re-verify checksums, notices, SBOM, and artifact set must run the same program as publish"],
+    [weakened("ATTESTED_DIGEST: ${{ needs.publish.outputs.fileset-digest }}", "ATTESTED_DIGEST: ${{ needs.identity.outputs.artifact-name }}"), "bind its files to the fileset digest"],
+    [REUSABLE_RELEASE.replace("      fileset-digest: ${{ steps.fileset.outputs.digest }}\n", "      fileset-digest: ${{ github.sha }}\n"), "bind its files to the fileset digest"],
+  ]) {
+    assert.ok(githubReleaseIssues(RELEASE_PATH, source).some((issue) => issue.includes(expected)), expected);
+  }
+  // The handoff check comes before the re-verification, so edit it through its own step.
+  const handoff = "          if [[ ! -f groovemap-release-handoff.txt";
+  const handoffAt = REUSABLE_RELEASE.indexOf(release) + release.indexOf(handoff);
+  assert.ok(handoffAt > REUSABLE_RELEASE.indexOf(release));
+  const looseHandoff = REUSABLE_RELEASE.slice(0, handoffAt) + handoff.replace("-f", "-e") + REUSABLE_RELEASE.slice(handoffAt + handoff.length);
+  assert.ok(githubReleaseIssues(RELEASE_PATH, looseHandoff).some((issue) => issue.includes("Verify the release handoff must run the same program as publish")));
+});
+
 test("every caller-configured gate runs its input verbatim, unconditionally, under fail-fast bash", () => {
   assert.deepEqual(gateStructureIssues(CI_PATH, REUSABLE_CI), []);
   assert.deepEqual(gateStructureIssues(RELEASE_PATH, REUSABLE_RELEASE), []);

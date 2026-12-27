@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 SCRIPT = Path(__file__).resolve().with_name("bump_keeping_release_notes.py")
@@ -230,6 +231,44 @@ class BumpKeepingReleaseNotesTest(unittest.TestCase):
         before = f"{PREAMBLE}## Unreleased\n\nKeep me.\n\n{PREVIOUS}"
         code, after, _ = self.run_bump(before, status=17)
         self.assertEqual((code, after), (17, before))
+
+    def write_changelog(self, before: str) -> Path:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        changelog = Path(directory.name) / "CHANGELOG.md"
+        changelog.write_bytes(before.encode("utf-8"))
+        return changelog
+
+    def test_a_missing_command_restores_the_changelog_with_a_one_line_error(self) -> None:
+        before = f"{PREAMBLE}## Unreleased\n\nKeep me.\n\n{PREVIOUS}"
+        changelog = self.write_changelog(before)
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            code = bump.main(("definitely-not-a-command-cz",), changelog)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(changelog.read_bytes(), before.encode("utf-8"))
+        self.assertEqual(len(stderr.getvalue().splitlines()), 1)
+        self.assertIn("definitely-not-a-command-cz", stderr.getvalue())
+
+    def test_an_interrupted_bump_restores_the_changelog_and_reraises(self) -> None:
+        before = f"{PREAMBLE}## Unreleased\n\nKeep me.\n\n{PREVIOUS}"
+        changelog = self.write_changelog(before)
+
+        def interrupted(*_args: object, **_kwargs: object) -> None:
+            self.assertNotIn(b"Keep me.", changelog.read_bytes())  # the notes were set aside for the run
+            raise KeyboardInterrupt
+
+        with mock.patch.object(bump.subprocess, "run", side_effect=interrupted), self.assertRaises(KeyboardInterrupt):
+            bump.main(("cz",), changelog)
+        self.assertEqual(changelog.read_bytes(), before.encode("utf-8"))
+
+    def test_an_unexpected_error_in_the_merge_restores_the_changelog_and_reraises(self) -> None:
+        before = f"{PREAMBLE}## Unreleased\n\nKeep me.\n\n{PREVIOUS}"
+        changelog = self.write_changelog(before)
+        command = (sys.executable, "-c", FAKE_CZ, str(changelog), GENERATED, "0")
+        with mock.patch.object(bump, "keep_release_notes", side_effect=RuntimeError("boom")), self.assertRaises(RuntimeError):
+            bump.main(command, changelog)
+        self.assertEqual(changelog.read_bytes(), before.encode("utf-8"))
 
     def test_a_bump_without_one_new_version_heading_restores_and_fails(self) -> None:
         before = f"{PREAMBLE}## Unreleased\n\nKeep me.\n\n{PREVIOUS}"

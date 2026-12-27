@@ -350,5 +350,53 @@ class WorkflowBootstrapTests(unittest.TestCase):
             self.assertEqual(list((roots[0] / "environment").iterdir()), [])
 
 
+class BrowserCoverageMetadataGuardTests(unittest.TestCase):
+    """Runs the real guard step from browser-codecov, so the workflow text itself is what gets tested."""
+
+    COMPLETE = {
+        "CODECOV_SHA": "0123456789abcdef0123456789abcdef01234567",
+        "CODECOV_BRANCH": "main",
+        "CODECOV_SLUG": "groovemap-music/automation",
+        "CODECOV_GIT_SERVICE": "github",
+        "CODECOV_BUILD": "12345",
+        "CODECOV_BUILD_URL": "https://github.com/groovemap-music/automation/actions/runs/12345",
+    }
+
+    def guard_script(self):
+        workflow = (Path(__file__).resolve().parent.parent / ".github/workflows/reusable-ci.yml").read_text()
+        job = workflow.split("  browser-codecov:\n", 1)[1].split("\n  result:\n", 1)[0]
+        self.assertTrue(job.index("      - name: Require validate commit metadata\n") < job.index("      - name: Download retained coverage evidence\n"))
+        block = job.split("      - name: Require validate commit metadata\n", 1)[1].split("\n      - name:", 1)[0]
+        run = block.split("        run: |\n", 1)[1]
+        script = "\n".join(line[10:] for line in run.splitlines())
+        subprocess.run(["bash", "-n"], input=script, text=True, check=True)
+        return script
+
+    def run_guard(self, metadata):
+        env = {key: value for key, value in os.environ.items() if not key.startswith("CODECOV_")}
+        env.update({key: metadata.get(key, "") for key in self.COMPLETE})
+        return subprocess.run(["bash", "-c", self.guard_script()], env=env, capture_output=True, text=True)
+
+    def test_complete_metadata_passes(self):
+        result = self.run_guard(self.COMPLETE)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("::error::", result.stdout)
+
+    def test_empty_metadata_fails_and_names_validate(self):
+        result = self.run_guard({})
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("::error::the validate job stopped before it recorded Codecov commit metadata", result.stdout)
+        self.assertIn("CODECOV_SHA", result.stdout)
+        self.assertNotIn("Missing option", result.stdout)
+
+    def test_each_missing_field_is_reported(self):
+        for key in self.COMPLETE:
+            partial = {k: v for k, v in self.COMPLETE.items() if k != key}
+            with self.subTest(missing=key):
+                result = self.run_guard(partial)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(key, result.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

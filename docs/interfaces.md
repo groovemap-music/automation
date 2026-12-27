@@ -403,7 +403,7 @@ own entries without affecting another repository. Cache statistics run with `alw
 `sccache --show-stats` after validation, so a failed gate still records cache effectiveness and
 cannot be turned green by the report.
 
-Every `coverage-files` entry must be a file once a successful `coverage-command` has run. The
+Every `coverage-files` entry must be a non-empty file (an `.xml` report must also parse) once a successful `coverage-command` has run. The
 `Require declared coverage reports` step in `validate` fails the job and names each missing entry,
 so one report that stops being written cannot hide behind the others. It runs after the evidence is
 retained, and after the browser steps, so an entry may also be a report that `e2e-post-command`
@@ -946,7 +946,7 @@ behavior.
 refused), refuses a tag whose commit is not reachable from the repository's default branch, and
 rejects a `repository-name` that differs from the caller. The caller's `release-command`
 must build from its lock file and produce the declared artifact set, `SHA256SUMS`, locked dependency
-notice, and CycloneDX SBOM. The workflow verifies every checksum, requires `SHA256SUMS` to list every
+notice, and CycloneDX SBOM. The workflow verifies every checksum (`sha256sum --check --strict`, so a line that is not a full 64-hex SHA-256 and a file name fails), requires `SHA256SUMS` to list every
 file `artifact-path` expands to (a pattern that matches nothing fails), requires the SBOM to be JSON with
 `bomFormat` of `CycloneDX` and the notice file to be JSON, retains a repository-and-version
 named artifact, and creates a GitHub build-provenance attestation. A caller that invokes the

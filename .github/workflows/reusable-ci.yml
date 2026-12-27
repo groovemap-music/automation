@@ -789,14 +789,39 @@ jobs:
           import json
           import os
           from pathlib import Path
+          from xml.etree import ElementTree
 
           workspace = Path(os.environ["GITHUB_WORKSPACE"])
           required = os.environ["REQUIRED_REPORTS"].split(",")
           if os.environ["BROWSER_REPORTS_DUE"] == "true" and os.environ.get("BROWSER_COVERAGE_MAPPING"):
               required += [entry["lcov"] for entry in json.loads(os.environ["BROWSER_COVERAGE_MAPPING"])]
-          missing = [report for report in dict.fromkeys(required) if not (workspace / report).is_file()]
+          def usable(report):
+              path = workspace / report
+              if not path.is_file() or path.stat().st_size == 0:
+                  return False
+              if path.suffix == ".xml":
+                  try:
+                      ElementTree.parse(path)
+                  except ElementTree.ParseError:
+                      return False
+              elif path.suffix in (".info", ".lcov"):
+                  try:
+                      lines = path.read_text(encoding="utf-8").splitlines()
+                  except UnicodeDecodeError:
+                      return False
+                  opened = False
+                  for line in lines:
+                      line = line.strip()
+                      if line.startswith("SF:") and len(line) > 3:
+                          opened = True
+                      elif line == "end_of_record" and opened:
+                          return True
+                  return False
+              return True
+
+          missing = [report for report in dict.fromkeys(required) if not usable(report)]
           for report in missing:
-              print(f"::error::declared coverage report was not produced: {report}")
+              print(f"::error::declared coverage report was not produced: {report}" if not (workspace / report).is_file() else f"::error::declared coverage report is empty or unparseable: {report}")
           if missing:
               raise SystemExit(1)
           PY
@@ -1235,14 +1260,39 @@ jobs:
           import json
           import os
           from pathlib import Path
+          from xml.etree import ElementTree
 
           workspace = Path(os.environ["GITHUB_WORKSPACE"])
           required = os.environ["REQUIRED_REPORTS"].split(",")
           if os.environ["BROWSER_REPORTS_DUE"] == "true" and os.environ.get("BROWSER_COVERAGE_MAPPING"):
               required += [entry["lcov"] for entry in json.loads(os.environ["BROWSER_COVERAGE_MAPPING"])]
-          missing = [report for report in dict.fromkeys(required) if not (workspace / report).is_file()]
+          def usable(report):
+              path = workspace / report
+              if not path.is_file() or path.stat().st_size == 0:
+                  return False
+              if path.suffix == ".xml":
+                  try:
+                      ElementTree.parse(path)
+                  except ElementTree.ParseError:
+                      return False
+              elif path.suffix in (".info", ".lcov"):
+                  try:
+                      lines = path.read_text(encoding="utf-8").splitlines()
+                  except UnicodeDecodeError:
+                      return False
+                  opened = False
+                  for line in lines:
+                      line = line.strip()
+                      if line.startswith("SF:") and len(line) > 3:
+                          opened = True
+                      elif line == "end_of_record" and opened:
+                          return True
+                  return False
+              return True
+
+          missing = [report for report in dict.fromkeys(required) if not usable(report)]
           for report in missing:
-              print(f"::error::declared coverage report was not produced: {report}")
+              print(f"::error::declared coverage report was not produced: {report}" if not (workspace / report).is_file() else f"::error::declared coverage report is empty or unparseable: {report}")
           if missing:
               raise SystemExit(1)
           PY

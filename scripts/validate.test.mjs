@@ -1134,12 +1134,12 @@ test("rejects an e2e-matrix wiring that drops a project, its evidence, or its ti
   }
 });
 
-function runRequireReports(files, environment) {
+function runRequireReports(files, environment, contents = {}) {
   const directory = mkdtempSync(resolve(tmpdir(), "groovemap-require-reports-"));
   try {
     for (const file of files) {
       mkdirSync(dirname(resolve(directory, file)), { recursive: true });
-      writeFileSync(resolve(directory, file), "TN:\n");
+      writeFileSync(resolve(directory, file), contents[file] ?? (file.endsWith(".xml") ? "<coverage/>\n" : "TN:\nSF:src/app.js\nDA:1,1\nend_of_record\n"));
     }
     return runWorkflowPythonStep("Require declared coverage reports", {
       BROWSER_COVERAGE_MAPPING: "",
@@ -1171,6 +1171,32 @@ test("fails when any declared coverage report is absent after a successful cover
   const directory = runRequireReports(["coverage.xml/placeholder"], { REQUIRED_REPORTS: "coverage.xml" });
   assert.deepEqual(missingReports(directory), ["coverage.xml"]);
   assert.notEqual(runRequireReports([], { REQUIRED_REPORTS: "" }).status, 0);
+});
+
+test("fails when a declared coverage report is empty or unparseable", () => {
+  for (const [label, file, content] of [
+    ["empty lcov", "coverage/unit.info", ""],
+    ["empty xml", "coverage.xml", ""],
+    ["truncated xml", "coverage.xml", "<coverage><packages>"],
+    ["whitespace-only lcov", "coverage/unit.info", " \n\n"],
+    ["junk lcov", "coverage/unit.info", "<html>502 Bad Gateway</html>\n"],
+    ["TN-only lcov", "coverage/unit.info", "TN:\n"],
+    ["SF without end_of_record", "coverage/unit.lcov", "TN:\nSF:src/app.js\nDA:1,1\n"],
+    ["non-UTF-8 lcov", "coverage/unit.info", Buffer.from([0xff, 0xfe, 0x80, 0x0a])],
+  ]) {
+    const result = runRequireReports([file], { REQUIRED_REPORTS: file }, { [file]: content });
+    assert.notEqual(result.status, 0, label);
+    assert.match(result.stdout, /::error::declared coverage report is empty or unparseable/, label);
+  }
+  for (const [label, file, content] of [
+    ["xml", "coverage.xml", "<coverage><packages/></coverage>\n"],
+    ["info", "coverage/unit.info", "TN:\nSF:src/a.js\nDA:1,1\nend_of_record\n"],
+    ["lcov", "coverage/unit.lcov", "SF:src/a.js\nend_of_record\n"],
+    ["other extension", "coverage/report.json", "{}\n"],
+  ]) {
+    const result = runRequireReports([file], { REQUIRED_REPORTS: file }, { [file]: content });
+    assert.equal(result.status, 0, label + result.stdout + result.stderr);
+  }
 });
 
 test("requires mapped browser LCOVs once their producers succeed, but never failure artifacts", () => {
@@ -3389,6 +3415,8 @@ test("the release checksum step checks content, not just that files exist", () =
       ["SBOM is not CycloneDX", { ...base, "dist/sbom.json": "{\"bomFormat\":\"SPDX\"}\n" }, environment],
       ["notice is not JSON", { ...base, "dist/THIRD_PARTY_NOTICES.json": "x\n" }, environment],
       ["artifact pattern matches nothing", base, { ARTIFACT_PATH: "dist/*.nupkg" }],
+      ["malformed hash line hides a changed sdist", { ...base, [sdist]: "changed\n", "dist/SHA256SUMS": `${sha256(artifact)}  fixture-1.0-py3-none-any.whl\n0000  fixture-1.0.tar.gz\n` }, environment],
+      ["non-hex hash line is not coverage", { ...base, "dist/SHA256SUMS": `${sha256(artifact)}  fixture-1.0-py3-none-any.whl\nnothex  fixture-1.0.tar.gz\n` }, environment],
     ]) {
       assert.notEqual(runChecksums(files, env, REUSABLE_RELEASE, job).status, 0, `${job}: ${label}`);
     }
@@ -3508,7 +3536,7 @@ const MUTATIONS = [
     '"${EVENT_NAME}" != "push" || ! "${REF}"', '"${EVENT_NAME}" != "push" && ! "${REF}"'),
     { runtime: (workflow) => runIdentity({ REF: "refs/heads/main", TAG_NAME: "main" }, workflow) }],
   ["M8 checksum check || true", RELEASE_PATH, (s) => replaceInJob(s, "build",
-    'sha256sum --check "${checksum_file}")\n', 'sha256sum --check "${checksum_file}" || true)\n'),
+    'sha256sum --check --strict "${checksum_file}")\n', 'sha256sum --check --strict "${checksum_file}" || true)\n'),
     { static: true, runtime: (workflow) => runChecksums({ ...RELEASE_FILES, "dist/fixture-container.tar.gz": "replaced\n" }, {}, workflow) }],
   ["M9 secret scan if: false", CI_PATH, (s) => replaceOnce(s,
     "      - name: Scan repository and history for secrets\n",

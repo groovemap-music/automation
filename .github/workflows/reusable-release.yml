@@ -347,11 +347,11 @@ jobs:
           test -s "${SBOM_PATH}"
           checksum_directory="$(dirname "${CHECKSUMS_PATH}")"
           checksum_file="$(basename "${CHECKSUMS_PATH}")"
-          (cd "${checksum_directory}" && sha256sum --check "${checksum_file}")
+          (cd "${checksum_directory}" && sha256sum --check --strict "${checksum_file}")
           # The checksum check only proves that the files the manifest lists match. It says nothing
           # about files the manifest leaves out, or about notice and SBOM content, so check those here.
           python3 -I - <<'PY'
-          import glob, json, os, sys
+          import glob, json, os, re, sys
 
           def fail(message):
               print("::error::" + message)
@@ -368,10 +368,10 @@ jobs:
                   line = line.rstrip("\n")
                   if not line.strip():
                       continue
-                  parts = line.split(None, 1)
-                  if len(parts) != 2:
+                  found = re.fullmatch(r"[0-9a-f]{64} [ *](.+)", line)
+                  if not found:
                       fail("malformed line in " + checksums)
-                  name = parts[1][1:] if parts[1][:1] == "*" else parts[1].lstrip()
+                  name = found.group(1)
                   covered.add(os.path.realpath(os.path.join(os.path.dirname(checksums), name)))
 
           artifacts = set()
@@ -697,11 +697,11 @@ jobs:
           test -s "${SBOM_PATH}"
           checksum_directory="$(dirname "${CHECKSUMS_PATH}")"
           checksum_file="$(basename "${CHECKSUMS_PATH}")"
-          (cd "${checksum_directory}" && sha256sum --check "${checksum_file}")
+          (cd "${checksum_directory}" && sha256sum --check --strict "${checksum_file}")
           # The checksum check only proves that the files the manifest lists match. It says nothing
           # about files the manifest leaves out, or about notice and SBOM content, so check those here.
           python3 -I - <<'PY'
-          import glob, json, os, sys
+          import glob, json, os, re, sys
 
           def fail(message):
               print("::error::" + message)
@@ -718,10 +718,10 @@ jobs:
                   line = line.rstrip("\n")
                   if not line.strip():
                       continue
-                  parts = line.split(None, 1)
-                  if len(parts) != 2:
+                  found = re.fullmatch(r"[0-9a-f]{64} [ *](.+)", line)
+                  if not found:
                       fail("malformed line in " + checksums)
-                  name = parts[1][1:] if parts[1][:1] == "*" else parts[1].lstrip()
+                  name = found.group(1)
                   covered.add(os.path.realpath(os.path.join(os.path.dirname(checksums), name)))
 
           artifacts = set()
@@ -843,11 +843,11 @@ jobs:
           test -s "${SBOM_PATH}"
           checksum_directory="$(dirname "${CHECKSUMS_PATH}")"
           checksum_file="$(basename "${CHECKSUMS_PATH}")"
-          (cd "${checksum_directory}" && sha256sum --check "${checksum_file}")
+          (cd "${checksum_directory}" && sha256sum --check --strict "${checksum_file}")
           # The checksum check only proves that the files the manifest lists match. It says nothing
           # about files the manifest leaves out, or about notice and SBOM content, so check those here.
           python3 -I - <<'PY'
-          import glob, json, os, sys
+          import glob, json, os, re, sys
 
           def fail(message):
               print("::error::" + message)
@@ -864,10 +864,10 @@ jobs:
                   line = line.rstrip("\n")
                   if not line.strip():
                       continue
-                  parts = line.split(None, 1)
-                  if len(parts) != 2:
+                  found = re.fullmatch(r"[0-9a-f]{64} [ *](.+)", line)
+                  if not found:
                       fail("malformed line in " + checksums)
-                  name = parts[1][1:] if parts[1][:1] == "*" else parts[1].lstrip()
+                  name = found.group(1)
                   covered.add(os.path.realpath(os.path.join(os.path.dirname(checksums), name)))
 
           artifacts = set()

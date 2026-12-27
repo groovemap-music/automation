@@ -467,6 +467,106 @@ class AllowlistTests(unittest.TestCase):
         (repo.path / hygiene.ALLOWLIST_NAME).write_text("notes.txt\n", encoding="utf-8")
         self.assertEqual(check(repo.path).returncode, 1)
 
+    def commit_exception_repo(self):
+        """A file that leaked in a published commit, was cleaned, and is still in use."""
+        repo = Repository(self)
+        leak = repo.commit("leak", {"docs/example.md": f"{MAC_PATH}\n", "other.md": "fine\n"})
+        repo.commit("clean", {"docs/example.md": "clean now\n"})
+        return repo, leak
+
+    def test_a_commit_exception_hides_only_that_path_in_that_commit(self):
+        repo, leak = self.commit_exception_repo()
+        self.assertEqual(check(repo.path, "--history").returncode, 1)
+        (repo.path / hygiene.ALLOWLIST_NAME).write_text(f"{leak} docs/example.md\n", encoding="utf-8")
+        result = check(repo.path, "--history")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("commit exceptions: 1", result.stdout)
+        self.assertIn("allowlist entries: 0", result.stdout)
+
+    def test_a_leak_added_later_to_the_same_file_still_fails(self):
+        repo, leak = self.commit_exception_repo()
+        (repo.path / hygiene.ALLOWLIST_NAME).write_text(f"{leak} docs/example.md\n", encoding="utf-8")
+        # In the worktree.
+        (repo.path / "docs/example.md").write_text(f"{MAC_PATH}\n", encoding="utf-8")
+        result = check(repo.path)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("in worktree: docs/example.md", result.stderr)
+        # In a new commit, which the range scan and the history scan both see.
+        new = repo.commit("leak again", {"docs/example.md": f"{LINUX_PATH}\n"})
+        for args in (("--history",), ("--base", leak, "--head", "HEAD")):
+            with self.subTest(args=args):
+                result = check(repo.path, *args)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(f"in {new[:12]}: docs/example.md", result.stderr)
+                self.assertNotIn(f"in {leak[:12]}", result.stderr)
+        self.assertNotIn(NAME, result.stderr + result.stdout)
+
+    def test_a_commit_exception_does_not_cover_another_path_or_commit(self):
+        repo, leak = self.commit_exception_repo()
+        other = repo.commit("second leak", {"docs/example.md": f"{MAC_PATH}\n", "other.md": f"{MAC_PATH}\n"})
+        (repo.path / hygiene.ALLOWLIST_NAME).write_text(f"{leak} docs/example.md\n", encoding="utf-8")
+        result = check(repo.path, "--history")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f"in {other[:12]}: docs/example.md", result.stderr)
+        self.assertIn(f"in {other[:12]}: other.md", result.stderr)
+        self.assertNotIn(f"in {leak[:12]}", result.stderr)
+
+    def test_a_commit_exception_that_matched_nothing_fails_a_full_history_scan_only(self):
+        repo, leak = self.commit_exception_repo()
+        stale = f"{'1' * 40} docs/example.md"
+        wrong_path = f"{leak} other.md"
+        (repo.path / hygiene.ALLOWLIST_NAME).write_text(f"{leak} docs/example.md\n{stale}\n{wrong_path}\n", encoding="utf-8")
+        result = check(repo.path, "--history")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f"matched nothing in the full history: {'1' * 40} docs/example.md", result.stderr)
+        self.assertIn(f"matched nothing in the full history: {leak} other.md", result.stderr)
+        self.assertNotIn(f"history: {leak} docs/example.md", result.stderr)
+        for args in ((), ("--base", leak, "--head", "HEAD")):
+            with self.subTest(args=args):
+                self.assertEqual(check(repo.path, *args).returncode, 0)
+
+    def test_commit_exception_lines_are_validated(self):
+        full = "a" * 40
+        # A bare hash is just a path with that name: existing allowlists parse unchanged.
+        self.assertEqual(hygiene.parse_allowlist([full]).paths, frozenset({full}))
+        for line in (
+            f"{'a' * 7} docs/example.md",
+            f"{'a' * 39} docs/example.md",
+            f"{'a' * 41} docs/example.md",
+            f"{'A' * 40} docs/example.md",
+            f"{full}  ",
+            f"{full} docs/example.md ",
+            f"{full} docs/*.md",
+            f"{full} docs/",
+            f"{full} /docs/example.md",
+            f"{full} ../docs/example.md",
+            f"{full} docs/../example.md",
+            f"{full} ./docs/example.md",
+        ):
+            with self.subTest(line=line):
+                with self.assertRaises(hygiene.HygieneError) as caught:
+                    hygiene.parse_allowlist([line])
+                self.assertIn("allowlist line 1", str(caught.exception))
+        parsed = hygiene.parse_allowlist(["# note", "docs/a.md", f"{full} docs/b.md", "account: svc"])
+        self.assertEqual(parsed, hygiene.Allowlist(frozenset({"docs/a.md"}), frozenset({"svc"}), frozenset({(full, "docs/b.md")})))
+
+    def test_a_malformed_commit_line_stops_the_run_with_a_message(self):
+        repo = Repository(self)
+        repo.commit("clean", {"a.md": "fine\n"})
+        (repo.path / hygiene.ALLOWLIST_NAME).write_text(f"{'A' * 40} a.md\n", encoding="utf-8")
+        result = check(repo.path)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("40-character lower-case commit hash", result.stderr)
+
+    def test_a_pull_request_cannot_exempt_its_own_new_commit_with_a_commit_exception(self):
+        repo = Repository(self)
+        base = repo.commit("base", {"a.md": "fine\n"})
+        head = repo.commit("leak", {"a.md": f"{MAC_PATH}\n"})
+        (repo.path / hygiene.ALLOWLIST_NAME).write_text(f"{head} a.md\n", encoding="utf-8")
+        result = check(repo.path, "--base", base, "--head", "HEAD", "--allowlist-base", base)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f"this pull request adds allowlist entry {head} a.md", result.stdout)
+
     def test_broad_or_unsafe_entries_are_rejected(self):
         repo = Repository(self)
         repo.commit("clean", {"README.md": "synthetic\n"})

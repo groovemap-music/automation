@@ -42,6 +42,11 @@ _SEPARATOR = rb"[\\/]{1,4}"
 _POSIX_TEXT_LEAD = rb"(?<![.~])"
 _WINDOWS_TEXT_LEAD = rb"(?<![A-Za-z0-9_]{2})"
 ACCOUNT_PREFIX = "account:"
+# A commit exception is `<40 lowercase hex> <path>`. Anything that starts like a hash followed by white
+# space is read as one, so a short or upper-case hash is refused instead of becoming an odd path.
+_COMMIT_LEAD = re.compile(r"[0-9A-Fa-f]{7,64}[ \t]")
+_COMMIT_ENTRY = re.compile(r"([0-9a-f]{40})[ \t]+(\S(?:.*\S)?)")
+CommitException = tuple[str, str]
 _ACCOUNT_NAME = re.compile(_NAME_CHARACTER + rb"+")
 
 Patterns = tuple[tuple[str, "re.Pattern[bytes]"], ...]
@@ -195,10 +200,11 @@ def classify_content(data: bytes, accounts: frozenset[str] = frozenset()) -> lis
 
 
 class Allowlist(NamedTuple):
-    """Reviewed exemptions: exact repository paths, and account names that are not people."""
+    """Reviewed exemptions: exact paths, one path in one commit, and account names that are not people."""
 
     paths: frozenset[str] = frozenset()
     accounts: frozenset[str] = frozenset()
+    commits: frozenset[CommitException] = frozenset()
 
 
 def load_allowlist(path: str, required: bool) -> Allowlist:
@@ -214,12 +220,37 @@ def load_allowlist(path: str, required: bool) -> Allowlist:
     return parse_allowlist(lines)
 
 
+def exact_path(text: str, number: int) -> str:
+    pure = PurePosixPath(text)
+    if pure.is_absolute() or ".." in pure.parts or any(character in text for character in "*?[]"):
+        raise HygieneError(f"allowlist line {number} must be one exact repository-relative path")
+    return pure.as_posix()
+
+
+def commit_exception(line: str, number: int) -> CommitException:
+    """Parse `<full commit hash> <path>`; a short or upper-case hash, or a loose path, is refused."""
+    parsed = _COMMIT_ENTRY.fullmatch(line)
+    if parsed is None:
+        raise HygieneError(
+            f"allowlist line {number} must be a full 40-character lower-case commit hash, a space, and one exact path "
+            "with no leading or trailing space"
+        )
+    path = exact_path(parsed.group(2), number)
+    if path != parsed.group(2) or path.endswith("/"):
+        raise HygieneError(f"allowlist line {number} must name one exact repository-relative file path")
+    return parsed.group(1), path
+
+
 def parse_allowlist(lines: list[str]) -> Allowlist:
     paths: set[str] = set()
     accounts: set[str] = set()
+    commits: set[CommitException] = set()
     for number, line in enumerate(lines, start=1):
         entry = line.strip()
         if not entry or entry.startswith("#"):
+            continue
+        if _COMMIT_LEAD.match(line.lstrip()):
+            commits.add(commit_exception(line.lstrip(), number))
             continue
         if entry.startswith(ACCOUNT_PREFIX):
             account = entry[len(ACCOUNT_PREFIX) :].strip()
@@ -228,11 +259,8 @@ def parse_allowlist(lines: list[str]) -> Allowlist:
                 raise HygieneError(f"allowlist line {number} must declare one account name, as `{ACCOUNT_PREFIX} <name>`")
             accounts.add(account)
             continue
-        pure = PurePosixPath(entry)
-        if pure.is_absolute() or ".." in pure.parts or any(character in entry for character in "*?[]"):
-            raise HygieneError(f"allowlist line {number} must be one exact repository-relative path")
-        paths.add(pure.as_posix())
-    return Allowlist(frozenset(paths), frozenset(accounts))
+        paths.add(exact_path(entry, number))
+    return Allowlist(frozenset(paths), frozenset(accounts), frozenset(commits))
 
 
 def load_base_allowlist(repo: str, base: str) -> tuple[Allowlist, str, str | None]:
@@ -270,7 +298,11 @@ def changed_paths(repo: str, base: str, head: str) -> frozenset[str]:
 
 
 def added_entries(base: Allowlist, head: Allowlist) -> list[str]:
-    return sorted(head.paths - base.paths) + [f"{ACCOUNT_PREFIX} {name}" for name in sorted(head.accounts - base.accounts)]
+    return (
+        sorted(head.paths - base.paths)
+        + [f"{commit} {path}" for commit, path in sorted(head.commits - base.commits)]
+        + [f"{ACCOUNT_PREFIX} {name}" for name in sorted(head.accounts - base.accounts)]
+    )
 
 
 class BlobReader:
@@ -348,8 +380,17 @@ def commit_blobs(repo: str, commit: str, parents: list[str]) -> list[tuple[str, 
     return blobs
 
 
-def scan(repo: str, allowlist: Allowlist, commits: list[tuple[str, list[str]]]) -> tuple[list[tuple[str, str, str]], int, int]:
-    """Scan the worktree, then each commit's introduced blobs; return findings and the files and blobs scanned."""
+def scan(
+    repo: str,
+    allowlist: Allowlist,
+    commits: list[tuple[str, list[str]]],
+    used: set[CommitException] | None = None,
+) -> tuple[list[tuple[str, str, str]], int, int]:
+    """Scan the worktree, then each commit's introduced blobs; return findings and the files and blobs scanned.
+
+    A commit exception hides findings for its one path in its one commit only. Each one that hid a finding
+    is added to `used`, so the caller can report an entry that matched nothing.
+    """
     findings: list[tuple[str, str, str]] = []
     seen: set[tuple[str, str, str]] = set()
 
@@ -379,10 +420,15 @@ def scan(repo: str, allowlist: Allowlist, commits: list[tuple[str, list[str]]]) 
             for path, blob in commit_blobs(repo, commit, parents):
                 if path in allowlist.paths:
                     continue
-                if bytecode_path(path):
-                    record("bytecode", commit[:12], path)
+                excepted = (commit, path) in allowlist.commits
                 if blob not in cache:
                     cache[blob] = classify_content(reader.read(blob), allowlist.accounts)
+                if excepted:
+                    if used is not None and (cache[blob] or bytecode_path(path)):
+                        used.add((commit, path))
+                    continue
+                if bytecode_path(path):
+                    record("bytecode", commit[:12], path)
                 for label in cache[blob]:
                     record(label, commit[:12], path)
     finally:
@@ -415,7 +461,7 @@ def parse_arguments(argv: list[str]) -> argparse.Namespace:
         help="scan commits in BASE..HEAD; an empty or all-zero BASE, or one that is not available locally, scans the head commit's own changes only",
     )
     parser.add_argument("--head", default="HEAD", help="head revision of the range (default: HEAD)")
-    parser.add_argument("--allowlist", help=f"reviewed exact-path allowlist (default: {ALLOWLIST_NAME} in the repository, if present)")
+    parser.add_argument("--allowlist", help=f"reviewed allowlist of exact paths, commit-and-path exceptions and accounts (default: {ALLOWLIST_NAME} in the repository, if present)")
     parser.add_argument(
         "--allowlist-base",
         metavar="REV",
@@ -443,9 +489,13 @@ def main(argv: list[str] | None = None) -> int:
         if arguments.history or arguments.base is not None:
             commits, description = select_commits(arguments.repo, arguments.history, arguments.base, arguments.head)
         warned: list[str] = []
+        stale: list[CommitException] = []
         self_exempt: set[tuple[str, str, str]] = set()
         if arguments.allowlist_base is None:
-            findings, files, blobs = scan(arguments.repo, allowlist, commits)
+            used: set[CommitException] = set()
+            findings, files, blobs = scan(arguments.repo, allowlist, commits, used)
+            if arguments.history:
+                stale = sorted(allowlist.commits - used)
         else:
             # Pull request: the base commit's reviewed allowlist decides, never the one the range edits.
             reviewed, source, base_sha = load_base_allowlist(arguments.repo, arguments.allowlist_base)
@@ -470,6 +520,11 @@ def main(argv: list[str] | None = None) -> int:
         print(error_line(f"publication hygiene could not run: {error}"), file=sys.stderr)
         return 2
 
+    for commit, path in stale:
+        print(
+            error_line(f"allowlist commit exception matched nothing in the full history: {commit} {printable(path)}; remove it"),
+            file=sys.stderr,
+        )
     if findings:
         counts: dict[str, int] = {}
         for label, where, path in findings:
@@ -479,10 +534,14 @@ def main(argv: list[str] | None = None) -> int:
         summary = ", ".join(f"{label}: {count}" for label, count in sorted(counts.items()))
         print(error_line(f"publication hygiene failed with {len(findings)} finding(s) ({summary})"), file=sys.stderr)
         print(
-            "Matched text is never printed. Remove the file and rewrite unpublished history, add a reviewed exact path to the "
-            f"allowlist, or, for a service account that is not a person, declare `{ACCOUNT_PREFIX} <name>` there.",
+            "Matched text is never printed. Remove the file and rewrite unpublished history; for a finding in published "
+            "history of a file still in use, add `<full commit hash> <path>` to the allowlist; add a reviewed exact path only "
+            f"for a file that is never scanned; for a service account that is not a person, declare `{ACCOUNT_PREFIX} <name>` there.",
             file=sys.stderr,
         )
+        return 1
+    if stale:
+        print(error_line(f"publication hygiene failed with {len(stale)} stale commit exception(s)"), file=sys.stderr)
         return 1
 
     for line in warned:
@@ -490,7 +549,7 @@ def main(argv: list[str] | None = None) -> int:
     print(
         f"Publication hygiene clean: {files} tracked file(s) in the worktree and {len(commits)} commit(s) "
         f"({blobs} distinct blob(s)) scanned; scope: {description}; allowlist entries: {len(allowlist.paths)}; "
-        f"declared accounts: {len(allowlist.accounts)}."
+        f"declared accounts: {len(allowlist.accounts)}; commit exceptions: {len(allowlist.commits)}."
     )
     return 0
 

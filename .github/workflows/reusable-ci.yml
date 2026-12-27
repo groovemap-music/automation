@@ -610,6 +610,26 @@ jobs:
             > "${hygiene_source}/publication-hygiene.py"
           python3 -I -B "${hygiene_source}/publication-hygiene.py" ${hygiene_range[@]+"${hygiene_range[@]}"}
 
+      - name: Check caller permissions against the pinned workflows
+        shell: bash
+        env:
+          PERMISSIONS_SOURCE_REPOSITORY: ${{ job.workflow_repository }}
+          PERMISSIONS_SOURCE_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          # Run the script from the same commit as this workflow. An empty revision would fetch a mutable ref.
+          if [[ ! "${PERMISSIONS_SOURCE_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "ERROR the caller permission check could not run: the workflow revision is not a full commit SHA" >&2
+            exit 2
+          fi
+          permissions_source="$(mktemp -d "${RUNNER_TEMP}/caller-permissions.XXXXXX")"
+          git init --quiet --bare "${permissions_source}"
+          git --git-dir="${permissions_source}" fetch --quiet --depth=1 --no-tags \
+            "https://github.com/${PERMISSIONS_SOURCE_REPOSITORY}.git" "${PERMISSIONS_SOURCE_SHA}"
+          git --git-dir="${permissions_source}" show "${PERMISSIONS_SOURCE_SHA}:scripts/caller-permissions.py" \
+            > "${permissions_source}/caller-permissions.py"
+          python3 -I -B "${permissions_source}/caller-permissions.py"
+
       - name: Build package or application artifact
         shell: bash
         # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data

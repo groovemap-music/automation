@@ -293,6 +293,54 @@ changing the pin:
    choose. That takes the choice of code out of the pull request. It is a change to organization
    settings, for the operator to make, and nothing in this repository makes it.
 
+### Caller permissions
+
+A reusable workflow can hold no more than its caller grants. When a job of the called workflow asks
+for a permission the calling job lacks, GitHub refuses to start the run: it ends in
+`startup_failure`, with no job and no log. It judges every job of the called workflow, including
+jobs an `if:` would skip, so a caller that never publishes an image still has to grant
+`packages: write` for `reusable-release.yml`. The release workflow runs only on a tag, so nothing in
+the caller's pull-request CI showed the gap until the tag was pushed: `operations-toolkit` v0.1.0
+produced no artifacts for that reason.
+
+The `Check caller permissions against the pinned workflows` step runs in `validate` for every
+caller, with no input and no condition, so the gap fails an ordinary pull request. It runs
+`scripts/caller-permissions.py`, fetched like the publication-hygiene script from this public
+repository at `job.workflow_sha`, with `python3 -I`. For each job in the caller's
+`.github/workflows/*.yml` that calls `groovemap-music/automation/.github/workflows/<file>@<sha>`, it:
+
+1. fetches `<file>` at the commit **that job pins**, so `ci.yml` and `release.yml` may pin different
+   commits and each is compared with its own;
+2. takes, per scope, the highest level that any job of the called workflow requests, from the job's
+   own `permissions` or else the workflow's;
+3. compares it with what the calling job grants: the job's own `permissions` replace the
+   workflow-level block, a scope that block does not list is `none`, and `none < read < write`
+   (`write` covers `read`; `read-all` and `write-all` cover every scope; `{}` grants nothing).
+
+A calling job with no `permissions` anywhere is refused, because it would get the repository's
+default token settings, which this check cannot see. A shortfall fails with the file and line of the
+`uses:`, the called workflow, the calling job, the missing permission, what the job grants, and the
+called job that asks. An example:
+
+```text
+ERROR .github/workflows/release.yml:14: job 'release' calls reusable-release.yml@8e00573c94ea: missing packages: write. The calling job 'release' grants attestations: write, contents: read, id-token: write; the shared workflow's job 'release' needs packages: write, and packages is none here
+```
+
+The workflow files are read with a small parser for the YAML subset they use. A flow mapping other
+than a one-line `permissions` value, a quoted key, an anchor or alias, a tab indent, or a permission
+level GitHub does not accept fails the check with the file and line, and is never passed over. When
+the pinned workflow cannot be fetched (a network failure, or a pin that no commit of this repository
+has), the step fails with a message that says so, and does not report a permission problem.
+
+Decision: the image jobs stay in `reusable-release.yml`. A repository that publishes no image
+therefore still grants `packages: write`, and `attestations: write` and `id-token: write`, which the
+check now reports instead of leaving to a tag. Splitting them into an image-only workflow would give
+non-image callers a smaller grant, but it moves the `publish` ordering, the shared artifact names and
+`image-index` across two workflows, adds a second `uses:` job and pin to every image caller, and is a
+breaking interface change for them. Those costs are larger than the grant it removes, because
+`packages: write` is exercised only by jobs that run no caller code and the check removes the surprise.
+Revisit it if the grant list grows or a non-image caller's reviewers object to it.
+
 ## Pull-request CI
 
 `.github/workflows/reusable-ci.yml` exposes one `validate` job, the optional per-browser-project

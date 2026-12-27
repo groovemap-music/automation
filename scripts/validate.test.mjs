@@ -3901,3 +3901,28 @@ test("reusable CI exposes timeout-minutes (number, default 45) and no caller-com
   assert.match(validate.raw, /steps:\n      - name: Validate timeout-minutes\n/);
   assert.match(validate.raw, /timeout-minutes must be a whole number from 1 to 120/);
 });
+
+test("requires the caller-permission step for every caller, run from the workflow's own commit", () => {
+  const step = "Check caller permissions against the pinned workflows";
+  const conditional = REUSABLE_CI.replace(`- name: ${step}\n        shell: bash`, `- name: ${step}\n        if: inputs.language == 'python'\n        shell: bash`);
+  const removed = REUSABLE_CI.replace(`- name: ${step}`, "- name: Renamed step");
+  const mutableSource = REUSABLE_CI.replace("PERMISSIONS_SOURCE_SHA: ${{ job.workflow_sha }}", "PERMISSIONS_SOURCE_SHA: main");
+  for (const [source, expected] of [
+    [conditional, "without a condition"],
+    [removed, "is missing the required step"],
+    [mutableSource, "job.workflow_sha"],
+  ]) {
+    assert.notEqual(source, REUSABLE_CI);
+    assert.ok(workflowContractIssues(".github/workflows/reusable-ci.yml", source).some((issue) => issue.includes(expected)), expected);
+  }
+  assert.deepEqual(
+    workflowContractIssues(".github/workflows/reusable-ci.yml", REUSABLE_CI).filter((issue) => issue.includes(step)),
+    [],
+  );
+});
+
+test("the interface guide documents the caller-permission check and the image-split decision", () => {
+  assert.match(INTERFACES, /### Caller permissions\n/);
+  assert.match(INTERFACES, /startup_failure/);
+  assert.match(INTERFACES, /Decision: the image jobs stay in `reusable-release\.yml`/);
+});

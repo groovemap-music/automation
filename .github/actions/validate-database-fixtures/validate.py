@@ -2,9 +2,11 @@
 """Reject unspecced mocks inside Neo4j and PostgreSQL pytest fixtures.
 
 This is a heuristic source scan, not a proof. It follows module-level aliases of the
-unittest.mock constructors and same-file helper functions that a database fixture calls, and it
-flags unspecced patch() of a database target. It cannot see cross-file helpers, dynamic
-construction, or fixtures whose source never names a database."""
+unittest.mock constructors, the pytest-mock `mocker` fixtures, and same-file helper functions that a
+database fixture calls, and it flags unspecced patch() of a database target. A fixture is a database
+boundary when its source names a database or its own name is a bare connection word such as
+`session` or `pool`. It cannot see cross-file helpers, dynamic construction, or other fixtures
+whose source never names a database."""
 
 from __future__ import annotations
 
@@ -27,6 +29,18 @@ MOCK_CONSTRUCTORS = {
 AUTOSPEC_CONSTRUCTORS = {"create_autospec"}
 DATABASE_MARKERS = re.compile(
     r"neo4j|psycopg|postgres|cypher|database|(?<![a-z0-9])db(?![a-z0-9])", re.IGNORECASE
+)
+# pytest-mock's fixtures expose the unittest.mock constructors and patch() as attributes.
+PYTEST_MOCK_FIXTURES = {"mocker", "class_mocker", "module_mocker", "package_mocker", "session_mocker"}
+# A fixture called only `session`, `pool` and so on stands for the database connection in a GrooveMap
+# service even when its body never names the driver. Mock-style prefixes and suffixes are ignored, so
+# `mock_pool` counts but `http_session` or `amqp_connection` does not. A fixture whose source names
+# another transport, such as a RabbitMQ `mock_connection`, is not taken for a database by its name.
+DATABASE_FIXTURE_NAMES = {"conn", "connection", "cursor", "driver", "pool", "session", "transaction", "tx"}
+_FIXTURE_NAME_AFFIXES = ("mock", "fake", "stub", "dummy", "async")
+OTHER_TRANSPORT_MARKERS = re.compile(
+    r"rabbit|amqp|pika|kafka|redis|celery|mqtt|nats|grpc|smtp|websocket|socket|https?|requests|httpx|aiohttp",
+    re.IGNORECASE,
 )
 EXEMPTION = re.compile(r"#\s*groovemap-db-fixture:\s*allow-unspecced\(([^)\r\n]+)\)")
 SKIPPED_DIRECTORIES = {
@@ -82,6 +96,41 @@ def is_fixture(function: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
 def fixture_source(lines: list[str], function: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
     end = function.end_lineno or function.lineno
     return "\n".join(lines[function.lineno - 1 : end])
+
+
+def names_database_connection(name: str) -> bool:
+    """Whether a fixture's own name is a bare database connection word, mock affixes aside."""
+    words = [word for word in name.lower().split("_") if word]
+    while words and words[0] in _FIXTURE_NAME_AFFIXES:
+        words.pop(0)
+    while words and words[-1] in _FIXTURE_NAME_AFFIXES:
+        words.pop()
+    return len(words) == 1 and words[0] in DATABASE_FIXTURE_NAMES
+
+
+def is_database_fixture(lines: list[str], function: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    source = fixture_source(lines, function)
+    if DATABASE_MARKERS.search(source):
+        return True
+    return names_database_connection(function.name) and not OTHER_TRANSPORT_MARKERS.search(source)
+
+
+def mocker_parameters(scope: ast.AST) -> set[str]:
+    """Parameters in `scope` that hold a pytest-mock fixture, by fixture name or MockerFixture type."""
+    names: set[str] = set()
+    for node in ast.walk(scope):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            continue
+        arguments = node.args
+        for argument in [*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs]:
+            annotation = argument.annotation
+            if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
+                typed = annotation.value.split(".")[-1] == "MockerFixture"
+            else:
+                typed = annotation is not None and (dotted_name(annotation) or "").split(".")[-1] == "MockerFixture"
+            if argument.arg in PYTEST_MOCK_FIXTURES or typed:
+                names.add(argument.arg)
+    return names
 
 
 PATCH_NAMES = {"patch", "patch.object", "patch.multiple"}
@@ -156,7 +205,7 @@ def mock_constructor(
     return resolve_mock_name(name, imported_names, imported_modules) if name else None
 
 
-def is_unspecced_patch(call: ast.Call, source: str) -> bool:
+def is_unspecced_patch(call: ast.Call, source: str, constructor: str) -> bool:
     """A patch of a database driver with no autospec, spec, spec_set, or replacement."""
     segment = ast.get_source_segment(source, call) or ""
     if not DATABASE_MARKERS.search(segment):
@@ -166,7 +215,8 @@ def is_unspecced_patch(call: ast.Call, source: str) -> bool:
             isinstance(keyword.value, ast.Constant) and keyword.value.value in {None, False}
         ):
             return False
-    return len(call.args) < 2
+    # The replacement is patch()'s second positional argument and patch.object()'s third.
+    return len(call.args) < (3 if constructor == "patch.object" else 2)
 
 
 def has_interface_spec(call: ast.Call, constructor: str) -> bool:
@@ -224,15 +274,16 @@ def validate_file(path: Path) -> list[Finding]:
     findings: dict[tuple[int, int, str], Finding] = {}
 
     def scan(scope: ast.AST, fixture: str, via: str | None) -> None:
+        modules = imported_modules | mocker_parameters(scope)
         for call in ast.walk(scope):
             if not isinstance(call, ast.Call):
                 continue
-            constructor = mock_constructor(call, imported_names, imported_modules)
+            constructor = mock_constructor(call, imported_names, modules)
             if constructor in MOCK_CONSTRUCTORS:
                 if has_interface_spec(call, constructor):
                     continue
             elif constructor in PATCH_NAMES:
-                if not is_unspecced_patch(call, source):
+                if not is_unspecced_patch(call, source, constructor):
                     continue
             else:
                 continue
@@ -254,7 +305,7 @@ def validate_file(path: Path) -> list[Finding]:
     for function in ast.walk(tree):
         if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
-        if not is_fixture(function) or not DATABASE_MARKERS.search(fixture_source(lines, function)):
+        if not is_fixture(function) or not is_database_fixture(lines, function):
             continue
         scan(function, function.name, None)
         for helper in helper_closure(function, helpers):

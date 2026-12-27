@@ -1397,10 +1397,16 @@ newline-separated list of repository-relative Python files or directories. The c
 repository-local paths and lines and runs without importing the caller's application or database
 drivers. The guard is a heuristic source scan, not a proof: it follows module-level aliases such as
 `Fake = MagicMock`, same-file helper functions a database fixture calls, and fixtures whose source
-names `db` or `database` as well as Neo4j, psycopg, or PostgreSQL. It also rejects `patch(...)` of a
-database target that sets none of `autospec`, `spec`, `spec_set`, or `new`. It cannot see helpers in
-other files, dynamically built mocks, or fixtures that never name a database, so review those by
-hand. A boundary with no importable runtime interface may exempt one constructor call with a
+names `db` or `database` as well as Neo4j, psycopg, or PostgreSQL. It sees pytest-mock too: a
+`mocker` (or `class_mocker`, `module_mocker`, `package_mocker`, `session_mocker`, or any parameter
+typed `MockerFixture`) counts as `unittest.mock`, so `mocker.MagicMock()` and `mocker.patch(...)`
+are judged like `MagicMock()` and `patch(...)`. A fixture whose own name is a bare connection word
+(`session`, `driver`, `pool`, `connection`, `conn`, `cursor`, `transaction`, or `tx`, with or
+without a `mock_`, `fake_`, `stub_`, `dummy_`, or `async_` affix) counts as a database boundary
+unless its source names another transport such as RabbitMQ, Redis, or HTTP. It also rejects
+`patch(...)` or `patch.object(...)` of a database target that sets none of `autospec`, `spec`,
+`spec_set`, or a replacement. It cannot see helpers in other files, dynamically built mocks, or
+other fixtures that never name a database, so review those by hand. A boundary with no importable runtime interface may exempt one constructor call with a
 nonempty reason on that call's source line:
 
 ```python

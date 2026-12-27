@@ -21,6 +21,17 @@ records the attested file-set digest, gets a condition. It also fails when `gith
 running `publish`'s handoff and checksum programs. A behaviour test runs the digest binding against
 a wrong, an empty and a changed file set. No caller action.
 
+#### The database-fixture guard sees pytest-mock and bare connection names
+
+`validate-database-fixtures` accepted `mocker.MagicMock()` in a `neo4j_driver` fixture,
+`mocker.patch('psycopg.connect')`, an unspecced fixture named `session`, and
+`patch.object(neo4j.GraphDatabase, 'driver')`. A `mocker` fixture now resolves like `unittest.mock`.
+A fixture named only `session`, `driver`, `pool`, `connection`, `conn`, `cursor`, `transaction` or
+`tx` (mock-style affixes aside) is a database boundary unless its source names another transport,
+such as RabbitMQ. `patch.object` needs a third argument to count as a replacement. Callers may see
+new findings; no GrooveMap repository's `tests` directory gains one. Fix them with
+`mocker.create_autospec(...)` or `mocker.patch(..., autospec=True)`.
+
 ## v0.3.0 (2026-12-26)
 
 ### Release notes

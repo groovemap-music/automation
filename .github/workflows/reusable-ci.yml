@@ -206,7 +206,7 @@ jobs:
           fetch-depth: 0
 
       - name: Set up pinned repository tools
-        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
         with:
           install: true
           cache: true
@@ -481,7 +481,7 @@ jobs:
       - name: Mint private-library token
         id: app-token
         if: inputs.requires-private-library
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           permission-contents: read
           client-id: ${{ inputs.private-library-client-id }}
@@ -956,7 +956,7 @@ jobs:
 
       - name: Upload coverage to Codecov
         if: always() && inputs.upload-codecov && steps.interface.outcome == 'success' && steps.signed-codecov.outcome == 'success'
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: ${{ steps.interface.outputs.codecov-files }}
@@ -1092,7 +1092,7 @@ jobs:
           fetch-depth: 0
 
       - name: Set up pinned repository tools
-        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
         with:
           install: true
           cache: true
@@ -1100,7 +1100,7 @@ jobs:
       - name: Mint private-library token
         id: app-token
         if: inputs.requires-private-library
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           permission-contents: read
           client-id: ${{ inputs.private-library-client-id }}
@@ -1357,7 +1357,7 @@ jobs:
           fetch-depth: 0
 
       - name: Set up pinned repository tools
-        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
         with:
           install: true
           cache: true
@@ -1365,7 +1365,7 @@ jobs:
       - name: Mint private-library token
         id: app-token
         if: inputs.requires-private-library
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           permission-contents: read
           client-id: ${{ inputs.private-library-client-id }}
@@ -1586,7 +1586,7 @@ jobs:
 
       - name: Upload browser coverage to Codecov
         if: success() && steps.signed-codecov.outcome == 'success'
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: ${{ matrix.upload.lcov }}

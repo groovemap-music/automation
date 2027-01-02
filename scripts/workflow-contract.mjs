@@ -569,6 +569,11 @@ export function renderCiContract(content, scenario) {
   if (call.inputs["e2e-matrix"] && !call.inputs["browser-coverage-mapping"]) {
     issues.push("browser-coverage-mapping is required when e2e-matrix is enabled");
   }
+  if (!Object.hasOwn(RELEASE_PLATFORM_SETS, call.inputs.platforms)) {
+    issues.push("platforms must be linux/amd64 or linux/amd64,linux/arm64");
+  } else if (call.inputs.platforms !== DEFAULT_RELEASE_PLATFORMS && !call.inputs["image-command"]?.trim()) {
+    issues.push("image-command is required when platforms includes linux/arm64");
+  }
 
   const jobs = definition.jobs
     .filter((job) => conditionApplies(job.condition, call.inputs, actor))

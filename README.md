@@ -92,6 +92,10 @@ tag is pushed only after both platforms build. Runner choice, verification, buil
 expectations, and Python and Rust guidance are in the
 [multi-platform images](docs/interfaces.md#multi-platform-images) section of the interface guide.
 
+Set the same `platforms` value in the reusable CI call, so that an image that does not build on arm64
+fails the pull request instead of the tag: see
+[native arm64 image build](docs/interfaces.md#native-arm64-image-build).
+
 ## Rust compiler cache
 
 Callers that build Rust get the `sccache` compiler cache backed by the GitHub Actions cache, so a

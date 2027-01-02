@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+### Release notes
+
+#### Reusable CI can build the image on native arm64
+
+CI ran `image-command` on amd64 only, while the release also builds linux/arm64, so an image that did
+not compile on arm64 passed CI and left a tag without an image. `reusable-ci.yml` gains `platforms`
+and `arm64-runner`, named as in `reusable-release.yml`. With `platforms: linux/amd64,linux/arm64` a
+parallel `image-arm64` job runs `setup-command` and the same `image-command` on a native
+`ubuntu-24.04-arm` runner, publishes nothing, and `Required result` fails unless it succeeds.
+
+The default, `linux/amd64`, runs no new job, and no check is renamed. To turn it on, a caller that
+publishes linux/arm64 moves its pin to this release and adds one line next to `image-command`:
+
+```yaml
+      image-command: just image
+      platforms: linux/amd64,linux/arm64
+```
+
+`image-command` must work right after `setup-command`, because the job does not run
+`package-command` or `install-command`. See
+[Native arm64 image build](docs/interfaces.md#native-arm64-image-build).
+
 ## v0.4.0 (2026-12-27)
 
 ### Release notes

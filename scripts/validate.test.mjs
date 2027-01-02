@@ -848,6 +848,8 @@ function runRequiredResult(environment) {
     VALIDATION_RESULT: "success",
     BROWSER_E2E_RESULT: "skipped",
     BROWSER_CODECOV_RESULT: "skipped",
+    IMAGE_ARM64_RESULT: "skipped",
+    PLATFORMS: "linux/amd64",
     BROWSER_COVERAGE_MAPPING: "",
     UPLOAD_CODECOV: "false",
     E2E_MATRIX: "false",
@@ -915,7 +917,7 @@ test("e2e-matrix runs each browser project in its own job and keeps every other 
     "Restore workspace-relative coverage evidence",
   ]);
   assert.equal(matrix.jobs.find((job) => job.id === "browser-codecov").needs, "[validate, browser-e2e]");
-  assert.equal(matrix.jobs.find((job) => job.id === "result").needs, "[validate, browser-e2e, browser-codecov]");
+  assert.equal(matrix.jobs.find((job) => job.id === "result").needs, "[validate, browser-e2e, browser-codecov, image-arm64]");
 
   const mapping = JSON.parse(scenario.inputs["browser-coverage-mapping"]);
   assert.deepEqual(
@@ -955,6 +957,7 @@ test("e2e-matrix fails closed without a browser mapping in the model and the int
     SECRET_SCAN_COMMAND: "just secret-scan",
     PACKAGE_COMMAND: "just build",
     INSTALL_COMMAND: "just install-check",
+    PLATFORMS: "linux/amd64",
     COVERAGE_FILES: "coverage.xml",
     BROWSER_COVERAGE_MAPPING: scenario.inputs["browser-coverage-mapping"],
     E2E_SETUP_COMMAND: "",
@@ -997,6 +1000,115 @@ test("Required result fails when any browser project job fails and expects no pr
   };
   assert.equal(runRequiredResult({ ...uploaded, BROWSER_CODECOV_RESULT: "success" }), 0);
   assert.notEqual(runRequiredResult({ ...uploaded, BROWSER_CODECOV_RESULT: "failure" }), 0);
+});
+
+test("platforms adds a native arm64 image job beside validate only for a caller that asks for it", () => {
+  for (const name of readdirSync(FIXTURE_ROOT).filter((file) => file.endsWith("-ci.json"))) {
+    const rendered = renderCiContract(REUSABLE_CI, fixture(name));
+    assert.equal(rendered.inputs.platforms, "linux/amd64", name);
+    assert.ok(!rendered.jobs.some((job) => job.id === "image-arm64"), name);
+  }
+  const scenario = fixture("container-ci-arm64.json");
+  const rendered = renderCiContract(REUSABLE_CI, scenario);
+  assert.deepEqual(rendered.issues, []);
+  const job = (id, from = rendered) => from.jobs.find((candidate) => candidate.id === id);
+  assert.equal(job("image-arm64").needs, "");
+  assert.deepEqual(job("image-arm64").steps, [
+    "Verify native arm64 runner",
+    "Check out repository",
+    "Set up pinned repository tools",
+    "Install locked dependencies",
+    "Build and inspect local container",
+  ]);
+  assert.equal(job("result").needs, "[validate, browser-e2e, browser-codecov, image-arm64]");
+  assert.deepEqual(job("validate"), job("validate", renderCiContract(REUSABLE_CI, fixture("container-ci.json"))));
+  assert.equal(job("validate").name, "Required validation");
+  assert.equal(job("result").name, "Required result");
+
+  const credentialed = renderCiContract(REUSABLE_CI, {
+    ...scenario,
+    inputs: { ...scenario.inputs, "requires-private-library": true, "private-library-revision": "0".repeat(40) },
+  });
+  assert.deepEqual(job("image-arm64", credentialed).steps.filter((step) => /private/i.test(step)), [
+    "Mint private-library token",
+    "Check out pinned private library",
+    "Authorize private Git dependencies",
+    "Remove private Git credentials",
+  ]);
+  assert.match(REUSABLE_CI, /^      arm64-runner:\n(?:        .*\n)*?        default: ubuntu-24\.04-arm\n/m);
+});
+
+test("reusable CI accepts only the two platforms values and needs an image-command for arm64", () => {
+  const scenario = fixture("container-ci-arm64.json");
+  const both = "linux/amd64,linux/arm64";
+  assert.equal(runInterface({ PLATFORMS: both, IMAGE_COMMAND: "just image" }).status, 0);
+  assert.equal(runInterface({ PLATFORMS: "linux/amd64", IMAGE_COMMAND: "" }).status, 0);
+  const cases = [
+    ...["", "linux/arm64", "linux/arm64,linux/amd64", "linux/amd64, linux/arm64", "linux/amd64,linux/riscv64"].map(
+      (platforms) => [platforms, "just image", "platforms must be linux/amd64 or linux/amd64,linux/arm64"],
+    ),
+    [both, "", "image-command is required when platforms includes linux/arm64"],
+    [both, " \n", "image-command is required when platforms includes linux/arm64"],
+  ];
+  for (const [platforms, command, message] of cases) {
+    const label = JSON.stringify([platforms, command]);
+    const rejected = runInterface({ PLATFORMS: platforms, IMAGE_COMMAND: command });
+    assert.notEqual(rejected.status, 0, label);
+    assert.ok(rejected.stdout.includes(`::error::${message}`), label);
+    const inputs = { ...scenario.inputs, platforms, "image-command": command };
+    assert.ok(renderCiContract(REUSABLE_CI, { ...scenario, inputs }).issues.includes(message), label);
+  }
+});
+
+test("Required result needs the arm64 image build exactly when the caller asked for it", () => {
+  const asked = { PLATFORMS: "linux/amd64,linux/arm64" };
+  assert.equal(runRequiredResult({ ...asked, IMAGE_ARM64_RESULT: "success" }), 0);
+  for (const result of ["failure", "cancelled", "skipped", ""]) {
+    assert.notEqual(runRequiredResult({ ...asked, IMAGE_ARM64_RESULT: result }), 0, result);
+  }
+  assert.notEqual(runRequiredResult({ ...asked, IMAGE_ARM64_RESULT: "success", VALIDATION_RESULT: "failure" }), 0);
+  assert.equal(runRequiredResult({ IMAGE_ARM64_RESULT: "skipped" }), 0);
+  for (const result of ["success", "failure", "cancelled"]) {
+    assert.notEqual(runRequiredResult({ IMAGE_ARM64_RESULT: result }), 0, result);
+  }
+});
+
+test("the arm64 image job refuses any runner but native Linux ARM64", () => {
+  const run = (os, arch) => runStepBash("image-arm64", "Verify native arm64 runner", {
+    RUNNER_OPERATING_SYSTEM: os,
+    RUNNER_ARCHITECTURE: arch,
+  });
+  assert.equal(run("Linux", "ARM64").status, 0);
+  for (const [os, arch] of [["Linux", "X64"], ["macOS", "ARM64"], ["Linux", ""]]) {
+    const rejected = run(os, arch);
+    assert.notEqual(rejected.status, 0, `${os} ${arch}`);
+    assert.match(rejected.stdout, /::error::linux\/arm64 must build on a native Linux ARM64 runner/);
+  }
+});
+
+test("rejects an arm64 image job that emulates, publishes, waits, or drifts from validate", () => {
+  const path = ".github/workflows/reusable-ci.yml";
+  const start = REUSABLE_CI.indexOf("  image-arm64:\n");
+  const end = REUSABLE_CI.indexOf("  browser-codecov:\n");
+  const inJob = (from, to) => REUSABLE_CI.slice(0, start) + REUSABLE_CI.slice(start, end).replace(from, to) + REUSABLE_CI.slice(end);
+  const runsOn = "    runs-on: ${{ inputs.arm64-runner }}\n";
+  for (const [source, expected] of [
+    [inJob(runsOn, "    runs-on: ${{ inputs.runner }}\n"), "inputs.arm64-runner"],
+    [inJob(runsOn, `    needs: validate\n${runsOn}`), "job image-arm64 must need exactly nothing"],
+    [inJob(runsOn, `    permissions:\n      packages: write\n${runsOn}`), "must keep the workflow's contents: read permissions"],
+    [inJob(" && inputs.image-command != ''", ""), "job image-arm64 must run with exactly"],
+    [inJob(/    timeout-minutes: .*\n/, "    timeout-minutes: 45\n"), "job image-arm64 must take its timeout"],
+    [inJob("- name: Verify native arm64 runner", "- name: Look at the runner"), "missing the required step: Verify native arm64 runner"],
+    [inJob("- name: Check out repository", "- name: Emulate\n        run: docker run tonistiigi/binfmt\n\n      - name: Check out repository"), "must not emulate"],
+    [inJob("persist-credentials: false", "persist-credentials: true"), "Check out repository must be identical to the validate step"],
+    [inJob("repositories: python-libraries", "repositories: python-libraries,infra"), "Mint private-library token must be identical"],
+    [inJob("run: ${{ inputs.image-command }}", "run: ${{ inputs.image-command }} --push"), "must run exactly ${{ inputs.image-command }}"],
+    [REUSABLE_CI.replace(", image-arm64]", "]"), "job result must need exactly"],
+    [REUSABLE_CI.replace('test "${IMAGE_ARM64_RESULT}" = success', "true"), "IMAGE_ARM64_RESULT"],
+  ]) {
+    assert.notEqual(source, REUSABLE_CI, expected);
+    assert.ok(workflowContractIssues(path, source).some((issue) => issue.includes(expected)), expected);
+  }
 });
 
 test("each browser project job retains only its own LCOV and failure paths and rejects unsafe entries", () => {
@@ -3164,6 +3276,8 @@ const VALID_INTERFACE = {
   SECRET_SCAN_COMMAND: "just secret-scan",
   PACKAGE_COMMAND: "just build",
   INSTALL_COMMAND: "just install-check",
+  IMAGE_COMMAND: "",
+  PLATFORMS: "linux/amd64",
   COVERAGE_FILES: "coverage.xml",
   BROWSER_COVERAGE_MAPPING: "",
   E2E_SETUP_COMMAND: "",
@@ -3581,7 +3695,7 @@ test("only the declared credential cleanup may swallow a failure, and only decla
 
 test("the private-library token is read-only, rewrites only python-libraries, and its cleanup cannot fail silently", () => {
   const rewrite = 'url."https://x-access-token:${APP_TOKEN}@github.com/groovemap-music/python-libraries".insteadOf "https://github.com/groovemap-music/python-libraries"';
-  for (const [name, source, count] of [["ci", REUSABLE_CI, 2], ["release", readFileSync(resolve(ROOT, ".github/workflows/reusable-release.yml"), "utf8"), 2]]) {
+  for (const [name, source, count] of [["ci", REUSABLE_CI, 3], ["release", readFileSync(resolve(ROOT, ".github/workflows/reusable-release.yml"), "utf8"), 2]]) {
     assert.equal(source.split("create-github-app-token@").length - 1, count, name);
     assert.equal(source.split("          permission-contents: read\n").length - 1, count, `${name} mints contents:read only`);
     assert.equal(source.split(rewrite).length - 1, count, `${name} rewrites only python-libraries`);
@@ -3899,8 +4013,8 @@ test("the interface guide's input and secret tables match each reusable workflow
   const wrongRequired = replaceOnce(INTERFACES, "| `upload-codecov` | boolean | no | `false` |", "| `upload-codecov` | boolean | yes | `false` |");
   assert.match(ci(wrongRequired).join("\n"), /upload-codecov must read boolean \| no \| `false`/);
 
-  const undeclared = replaceOnce(INTERFACES, "| `runner` | string | no | `ubuntu-24.04` | runner label for every job |\n",
-    "| `runner` | string | no | `ubuntu-24.04` | runner label for every job |\n| `retired-input` | string | no | empty | gone |\n");
+  const undeclared = replaceOnce(INTERFACES, "| `runner` | string | no | `ubuntu-24.04` | runner label for every job but `image-arm64` |\n",
+    "| `runner` | string | no | `ubuntu-24.04` | runner label for every job but `image-arm64` |\n| `retired-input` | string | no | empty | gone |\n");
   assert.deepEqual(ci(undeclared), ["inputs table for reusable-ci.yml: retired-input is not declared by the workflow"]);
 
   // A new workflow input fails until the table lists it.
@@ -4024,7 +4138,7 @@ test("reusable CI exposes timeout-minutes (number, default 45) and no caller-com
   const workflow = REUSABLE_CI;
   assert.match(workflow, /^      timeout-minutes:\n(?:        .*\n)*?        default: 45\n        type: number$/m);
   const definition = parseWorkflowDefinition(REUSABLE_CI);
-  for (const id of ["validate", "browser-e2e"]) {
+  for (const id of ["validate", "browser-e2e", "image-arm64"]) {
     const job = definition.jobs.find((candidate) => candidate.id === id);
     assert.match(job.raw, /^    timeout-minutes: \$\{\{ inputs\.timeout-minutes >= 1 && inputs\.timeout-minutes <= 120 && inputs\.timeout-minutes \|\| 45 \}\}$/m, id);
   }

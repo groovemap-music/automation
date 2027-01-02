@@ -130,6 +130,13 @@ skipped in matrix mode, and when they run without it. Mutation cases reject wiri
 both places, skips a project's post-processing or evidence, waits on `validate`, stops on the first
 failing project, or drops an explicit timeout.
 
+The opt-in arm64 image job is rendered from `container-ci-arm64.json`; every other CI fixture must
+render no such job. Runtime cases run the interface step for each accepted and refused `platforms`
+value, the runner check for native and foreign runners, and Required result for a successful, failed,
+cancelled and skipped build, both asked for and not. Mutation cases reject a job that emulates,
+waits on `validate`, widens its permissions, or sets itself up differently from `validate`. None of
+this starts an arm64 runner: that the image builds there is proved only by a run on GitHub.
+
 The database-fixture action has separate positive and negative examples under
 `fixtures/database-fixtures`. Its behavior test proves that autospecced and explicitly specced
 database doubles pass, an unrelated HTTP double is ignored, a line-scoped exemption requires a

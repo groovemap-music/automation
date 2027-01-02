@@ -1,8 +1,121 @@
 # Changelog
 
-## Unreleased
+## v0.5.0 (2027-01-02)
 
 ### Release notes
+
+#### From v0.1.0 to v0.5.0
+
+One ordered list for a repository that pins v0.1.0. It replaces the list under v0.4.0, and you need no
+older section to follow it. Steps 1 to 6 get the repository ready, step 7 moves the pin. Land step 1 in
+its own pull request first; steps 2 to 8 fit in one. All of steps 1 to 6 also work while the
+pin is still v0.1.0. Each step starts with who it is for; skip the ones that are not for you.
+
+**A caller on v0.4.0 only moves the pin (step 7).** Between v0.4.0 and v0.5.0 the release workflow, the
+composite actions and the shared scripts did not change, and `reusable-ci.yml` only gained two optional
+inputs. Add step 8 if you publish linux/arm64. A caller on v0.2.0 or v0.3.0 follows the whole list; a
+step that already holds needs no change.
+
+1. **If a tracked file names a home directory: declare the service account.**
+   - *Change:* find most candidates with `git grep -nE '/(home|Users)/'`. For a container user, such as
+     `ENV HOME=/home/<service>` in a `Dockerfile`, add the line `account: <service>` to
+     `.publication-hygiene-allowlist` in the repository root. Remove a person's home path. If a file must
+     keep one, list its exact path instead.
+   - *Why:* v0.1.0 missed a home path with nothing after the name. The scan now fails on it, on paths
+     after `-I`, `-L` or a word, on `docs/home/<page>`, and on JSON-escaped, percent-encoded and UTF-16
+     paths. It reads the allowlist from the base commit, so a pull request that adds the entry and also
+     changes the file it exempts fails.
+   - *Check:* the entry is on the default branch. After step 7, `Reject committed bytecode and local home
+     paths` passes and its summary line counts your account under `declared accounts`.
+2. **If you call `reusable-release.yml`: grant `contents: write`.**
+   - *Change:* give every job that calls it these permissions. They belong on the job; the workflow level
+     can go back to `contents: read`.
+
+     ```yaml
+     permissions:
+       attestations: write
+       contents: write
+       id-token: write
+       packages: write
+     ```
+
+   - *Why:* v0.1.0 needed only `contents: read`. The workflow now holds an optional `github-release` job
+     that asks for `contents: write`. GitHub counts that job even when it is switched off, and refuses the
+     whole tagged run with `startup_failure`, without a job or a log. That job runs none of your code, and
+     the jobs that do run it hold only `contents: read`.
+   - *Check:* after step 7, `Check caller permissions against the pinned workflows` passes in the pull
+     request. If not, it names the file, the line and the missing permission.
+3. **If you call `reusable-release.yml`: check your release files.**
+   - *Change:* run your `release-command` and correct the recipe or the inputs until all of this holds:
+     - every `artifact-path` line matches at least one file, and the checksum file lists each of those files;
+     - every line of the checksum file is a full SHA-256 and a file name;
+     - the SBOM is JSON with `bomFormat` set to `CycloneDX`, and the notice file is JSON;
+     - `artifact-path`, `checksums-path`, `notices-path` and `sbom-path` are relative to the workspace,
+       without `..`, a backslash or a leading `~`;
+     - no file named `groovemap-release-handoff.txt` exists in the repository root.
+   - *Why:* v0.1.0 checked only that the files were there and that the listed checksums matched. The
+     release now fails on each of these, and it runs only on a tag, so pull-request CI does not warn you.
+   - *Check:* with the default paths, `(cd dist && sha256sum --check --strict SHA256SUMS)` and
+     `jq -e '.bomFormat == "CycloneDX"' dist/sbom.json` both succeed, and so does
+     `jq empty dist/THIRD_PARTY_NOTICES.json`. Compare `SHA256SUMS` with your `artifact-path` by eye.
+4. **Every caller: check your declared coverage reports.**
+   - *Change:* run your `coverage-command` and look at each `coverage-files` entry, and at each `lcov` in
+     `browser-coverage-mapping` after the browser tests. Remove an entry that nothing writes, or make the
+     command write it.
+   - *Why:* v0.1.0 failed only when no report existed at all. Now every declared report must exist and not
+     be empty, `.xml` must parse, and `.info` or `.lcov` needs an `SF:` record closed by `end_of_record`.
+   - *Check:* after step 7, `Require declared coverage reports` passes. If not, it names the report.
+5. **If a workflow uses `groovemap-music/automation/.github/actions/setup-tools`: replace it.**
+   - *Change:* call `jdx/mise-action` at the revision `reusable-ci.yml` pins, with `install: true` and
+     `cache: true`.
+   - *Why:* the action was removed in v0.4.0, so a moved pin cannot resolve it.
+   - *Check:* `git grep -n 'actions/setup-tools' -- .github` prints nothing.
+6. **Only if one of these is true of you** (rare):
+   - A caller command runs authenticated Git, such as a push or a private submodule: give it its own
+     credentials. Checkouts no longer leave the job token in `.git/config`.
+   - A release `Dockerfile` pulls a private image: make that image public. The build no longer logs in to
+     GHCR.
+   - Something other than `pull_request`, `push`, `merge_group`, `workflow_dispatch` or `schedule` starts
+     the workflow that calls `reusable-ci.yml`: change the trigger. Any other event now fails at once,
+     because it could test the wrong commit.
+   - Your checks run the shared `validate-database-fixtures`: it now also sees aliases, helpers, `patch`,
+     pytest-mock and fixtures named only `session` or `pool`. Fix new findings with
+     `create_autospec(...)` or `autospec=True`.
+7. **Every caller: move the pin.**
+   - *Change:* read the release commit from the tag, on the line that ends in `^{}`:
+
+     ```bash
+     git ls-remote https://github.com/groovemap-music/automation.git 'refs/tags/v0.5.0' 'refs/tags/v0.5.0^{}'
+     ```
+
+     Put it in every `groovemap-music/automation/...@<sha> # v0.5.0` line, workflows and actions together.
+     Update your own tests, scripts and docs that name the old SHA, `# v0.1.0` or the old release
+     permissions. Then run `just setup`, which fetches the shared scripts at the new pin, and `just check`.
+   - *Why:* callers pin a commit, and your own pin check refuses a commit without a release tag, so a
+     commit from this repository's `main` does not pass. Dependabot moves only the pin lines; add the other
+     steps to its pull request.
+   - *Check:* `git grep -n 8e00573c94ea` prints nothing you meant to move, and your pin check and
+     `Required result` are green on the pull request.
+8. **If your release sets `platforms: linux/amd64,linux/arm64` and your CI has an `image-command`: build
+   arm64 in CI too.** Optional, but without it an arm64 failure shows only at the tag.
+   - *Change:* add `platforms: linux/amd64,linux/arm64` next to `image-command` in the CI call, together
+     with step 7 or after it. GitHub refuses the input on an older pin. A caller without an `image-command`
+     leaves it out, because the combination fails.
+   - *Why:* see [Reusable CI can build the image on native arm64](#reusable-ci-can-build-the-image-on-native-arm64).
+   - *Check:* the pull request shows `Native linux/arm64 image build`, green and not skipped.
+
+After the merge, tag your next release as `vMAJOR.MINOR.PATCH`, with an optional `-prerelease`, on a
+commit of the default branch; any other tag or commit is refused. That first tagged run is the only full
+test of steps 2 and 3, so watch it to the end.
+
+Good to do, not required: replace a copied `publication-hygiene.py` or `bump_keeping_release_notes.py`
+with the [`automation-script` recipe](docs/interfaces.md#shared-scripts-one-way-to-consume-them). A copied
+bump script from v0.1.0 can repeat the previous release in your changelog when a heading under
+`Unreleased` holds a version number.
+
+Five entries that v0.2.0 marks as breaking need no work here, because v0.1.0 already enforced them: the
+fleet uv version, Python 3.14, the 7-day `exclude-newer` window, the ban on committed bytecode, and the
+description label on a multi-platform image.
 
 #### Reusable CI can build the image on native arm64
 
@@ -20,9 +133,16 @@ publishes linux/arm64 moves its pin to this release and adds one line next to `i
       platforms: linux/amd64,linux/arm64
 ```
 
+In trial runs on GitHub, all nine images that were tried built and passed on `ubuntu-24.04-arm`. In the
+six runs that were timed, the job took 32 to 79 seconds, next to a validation job of similar length.
+
 `image-command` must work right after `setup-command`, because the job does not run
 `package-command` or `install-command`. See
 [Native arm64 image build](docs/interfaces.md#native-arm64-image-build).
+
+### Feat
+
+- **ci**: build the image on a native arm64 runner when a caller publishes linux/arm64
 
 ## v0.4.0 (2026-12-27)
 

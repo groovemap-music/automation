@@ -57,6 +57,7 @@ const REQUIRED_FILES = [
   "docs/signed-codecov-cli.md",
   "docs/validation.md",
   "fixtures/contracts/container-ci.json",
+  "fixtures/contracts/container-ci-arm64.json",
   "fixtures/contracts/container-release.json",
   "fixtures/contracts/container-release-arm64.json",
   "fixtures/contracts/browser-ci.json",
@@ -369,6 +370,10 @@ const INPUT_GATE_STEPS = {
       ["Install locked dependencies", "setup-command"],
       ["Run browser end-to-end tests", "e2e-command"],
     ],
+    "image-arm64": [
+      ["Install locked dependencies", "setup-command"],
+      ["Build and inspect local container", "image-command"],
+    ],
   },
   "reusable-release.yml": {
     build: [
@@ -395,6 +400,7 @@ const UNCONDITIONAL_STEPS = {
     ],
     "browser-e2e": ["Resolve browser project evidence", "Check out repository", "Set up pinned repository tools"],
     "browser-codecov": ["Restore workspace-relative coverage evidence", "Prepare publisher-verified Codecov CLI"],
+    "image-arm64": ["Verify native arm64 runner", "Check out repository", "Set up pinned repository tools"],
     result: ["Enforce complete validation result"],
   },
   "reusable-release.yml": {
@@ -465,7 +471,11 @@ const JOB_SHAPES = {
         + " && needs.validate.outputs.browser-mapping-valid == 'true'",
       needs: "[validate, browser-e2e]",
     },
-    result: { condition: "always()", needs: "[validate, browser-e2e, browser-codecov]" },
+    "image-arm64": {
+      condition: "inputs.platforms == 'linux/amd64,linux/arm64' && inputs.image-command != ''",
+      needs: "",
+    },
+    result: { condition: "always()", needs: "[validate, browser-e2e, browser-codecov, image-arm64]" },
   },
   "reusable-release.yml": {
     identity: { condition: "", needs: "" },
@@ -655,6 +665,47 @@ function coverageReportContractIssues(path, content) {
   return errors;
 }
 
+// The opt-in linux/arm64 image job repeats validate's setup on a native runner. Its shared steps stay
+// identical to validate's, so it never holds more credentials and never builds from other inputs.
+const ARM64_SHARED_STEPS = [
+  "Check out repository",
+  "Set up pinned repository tools",
+  "Mint private-library token",
+  "Check out pinned private library",
+  "Authorize private Git dependencies",
+  "Install the Rust compiler cache",
+  "Wrap cargo with the Rust compiler cache",
+  "Install locked dependencies",
+  CLEANUP_STEP,
+];
+
+function arm64ImageContractIssues(path, content) {
+  const errors = [];
+  const jobs = parseWorkflowDefinition(content).jobs;
+  const arm64 = jobs.find((job) => job.id === "image-arm64");
+  const validate = jobs.find((job) => job.id === "validate");
+  if (!arm64 || !validate) return errors;
+  requireMarkers(errors, `${path} image-arm64`, arm64.raw, [
+    "    runs-on: ${{ inputs.arm64-runner }}\n",
+    "RUNNER_ARCHITECTURE: ${{ runner.arch }}",
+    '"${RUNNER_ARCHITECTURE}" != "ARM64"',
+  ]);
+  if (arm64.steps[0]?.name !== "Verify native arm64 runner") {
+    errors.push(`${path}: image-arm64 must verify its native runner before any other step`);
+  }
+  for (const name of ARM64_SHARED_STEPS) {
+    const text = (job) => job.steps.find((step) => step.name === name)?.raw.trimEnd();
+    if (!text(arm64) || text(arm64) !== text(validate)) {
+      errors.push(`${path}: image-arm64 ${name} must be identical to the validate step`);
+    }
+  }
+  if (arm64.permissions !== null) errors.push(`${path}: image-arm64 must keep the workflow's contents: read permissions`);
+  if (/qemu|binfmt|docker\/login-action|docker push|--push\b/i.test(arm64.raw)) {
+    errors.push(`${path}: image-arm64 must not emulate, log in to a registry, or push`);
+  }
+  return errors;
+}
+
 function requireExactStepConditions(errors, path, block, steps) {
   for (const [name, condition] of steps) {
     if (!stepBlock(block, name).includes(`\n        if: ${condition}\n`)) {
@@ -669,7 +720,7 @@ function inlineProgram(block) {
 
 // The jobs that run caller commands take their limit from the timeout-minutes input, clamped to
 // 1..120 (45 otherwise); the first validate step rejects any other value. Other jobs stay fixed.
-const CALLER_TIMEOUT_JOBS = ["validate", "browser-e2e"];
+const CALLER_TIMEOUT_JOBS = ["validate", "browser-e2e", "image-arm64"];
 const CALLER_TIMEOUT_EXPRESSION = "${{ inputs.timeout-minutes >= 1 && inputs.timeout-minutes <= 120 && inputs.timeout-minutes || 45 }}";
 
 // The opt-in e2e-matrix mode moves the E2E lifecycle out of Required validation into one job per
@@ -849,10 +900,15 @@ export function workflowContractIssues(path, content) {
       "E2E_MATRIX: ${{ inputs.e2e-matrix }}",
       "browser-coverage-mapping is required when e2e-matrix is enabled",
       "needs: [validate, browser-e2e]",
-      "needs: [validate, browser-e2e, browser-codecov]",
+      "needs: [validate, browser-e2e, browser-codecov, image-arm64]",
       "test \"${VALIDATION_RESULT}\" = success",
       "test \"${BROWSER_E2E_RESULT}\" = success",
       "test \"${BROWSER_E2E_RESULT}\" = skipped",
+      "platforms must be linux/amd64 or linux/amd64,linux/arm64",
+      "image-command is required when platforms includes linux/arm64",
+      "IMAGE_ARM64_RESULT: ${{ needs.image-arm64.result }}",
+      "test \"${IMAGE_ARM64_RESULT}\" = success",
+      "test \"${IMAGE_ARM64_RESULT}\" = skipped",
       "^[0-9a-f]{40}$",
       "no reduced gate is available",
       "upload: ${{ fromJSON(inputs.browser-coverage-mapping) }}",
@@ -947,6 +1003,7 @@ export function workflowContractIssues(path, content) {
       "always() && inputs.e2e-post-command != '' && !inputs.e2e-matrix",
     );
     errors.push(...e2eMatrixContractIssues(path, content));
+    errors.push(...arm64ImageContractIssues(path, content));
     errors.push(...coverageReportContractIssues(path, content));
     requireStepCondition(
       errors,
@@ -1599,6 +1656,9 @@ function checkContractFixtures(errors) {
         const steps = ordinary.jobs.flatMap((job) => job.steps);
         if (!steps.includes("Build and inspect local container")) errors.push(`${display}: container image validation is missing`);
       }
+      if (ordinary.jobs.some((job) => job.id === "image-arm64") !== (fixture.capability === "container-multi-platform")) {
+        errors.push(`${display}: only a caller that asks for linux/arm64 may run the image-arm64 job`);
+      }
     } else if (fixture.kind === "release") {
       const rendered = renderReleaseContract(release, fixture);
       for (const issue of rendered.issues) errors.push(`${display}: ${issue}`);
@@ -1607,7 +1667,7 @@ function checkContractFixtures(errors) {
     }
   }
 
-  for (const capability of ["python", "rust", "node", "container", "browser", "browser-e2e-matrix", "tag-release", "tag-release-multi-platform"]) {
+  for (const capability of ["python", "rust", "node", "container", "container-multi-platform", "browser", "browser-e2e-matrix", "tag-release", "tag-release-multi-platform"]) {
     if (!capabilities.has(capability)) errors.push(`fixtures/contracts: missing representative ${capability} fixture`);
   }
 }

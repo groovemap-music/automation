@@ -14,8 +14,8 @@ on:
         type: string
       timeout-minutes:
         description: >-
-          Whole minutes allowed for Required validation and for each Browser E2E project job. An
-          integer from 1 to 120; anything else fails the first step of the run. Raise it only when
+          Whole minutes allowed for Required validation, for each Browser E2E project job and for the
+          native linux/arm64 image build. An integer from 1 to 120; anything else fails the first step of the run. Raise it only when
           a caller's measured run approaches the default.
         required: false
         default: 45
@@ -71,6 +71,19 @@ on:
         description: Local container build and metadata/runtime inspection command.
         required: false
         default: ""
+        type: string
+      platforms:
+        description: >-
+          Image platforms image-command must build and pass on: linux/amd64 runs it in Required
+          validation only; linux/amd64,linux/arm64 also runs it in a parallel job on a native arm64
+          runner. Use the value the release caller publishes. Needs image-command for arm64.
+        required: false
+        default: linux/amd64
+        type: string
+      arm64-runner:
+        description: Native linux/arm64 runner label used for the arm64 image build.
+        required: false
+        default: ubuntu-24.04-arm
         type: string
       integration-command:
         description: Optional service-backed contract or integration test command.
@@ -214,6 +227,8 @@ jobs:
           SECRET_SCAN_COMMAND: ${{ inputs.secret-scan-command }}
           PACKAGE_COMMAND: ${{ inputs.package-command }}
           INSTALL_COMMAND: ${{ inputs.install-command }}
+          IMAGE_COMMAND: ${{ inputs.image-command }}
+          PLATFORMS: ${{ inputs.platforms }}
           COVERAGE_FILES: ${{ inputs.coverage-files }}
           BROWSER_COVERAGE_MAPPING: ${{ inputs.browser-coverage-mapping }}
           E2E_SETUP_COMMAND: ${{ inputs.e2e-setup-command }}
@@ -259,6 +274,17 @@ jobs:
           case "${RUST_COMPILER_CACHE}" in
             auto|on|off) ;;
             *) echo "::error::rust-compiler-cache must be auto, on, or off"; exit 1 ;;
+          esac
+
+          case "${PLATFORMS}" in
+            linux/amd64) ;;
+            linux/amd64,linux/arm64)
+              if [[ -z "${IMAGE_COMMAND//[[:space:]]/}" ]]; then
+                echo "::error::image-command is required when platforms includes linux/arm64"
+                exit 1
+              fi
+              ;;
+            *) echo "::error::platforms must be linux/amd64 or linux/amd64,linux/arm64"; exit 1 ;;
           esac
 
           for value in \
@@ -1304,6 +1330,104 @@ jobs:
           APP_TOKEN: ${{ steps.app-token.outputs.token }}
         run: if git config --global --get-regexp insteadof >/dev/null; then git config --global --remove-section "url.https://x-access-token:${APP_TOKEN}@github.com/groovemap-music/python-libraries"; fi
 
+  # The release builds linux/arm64 on a native runner, so a caller that publishes it opts in here and
+  # learns on the pull request, not at the tag, that its image does not build or start there. Same
+  # setup, credentials and image-command as validate, in parallel with it; nothing is published.
+  image-arm64:
+    name: Native linux/arm64 image build
+    if: inputs.platforms == 'linux/amd64,linux/arm64' && inputs.image-command != ''
+    runs-on: ${{ inputs.arm64-runner }}
+    timeout-minutes: ${{ inputs.timeout-minutes >= 1 && inputs.timeout-minutes <= 120 && inputs.timeout-minutes || 45 }}
+    steps:
+      - name: Verify native arm64 runner
+        shell: bash
+        env:
+          RUNNER_ARCHITECTURE: ${{ runner.arch }}
+          RUNNER_OPERATING_SYSTEM: ${{ runner.os }}
+        run: |
+          if [[ "${RUNNER_OPERATING_SYSTEM}" != "Linux" || "${RUNNER_ARCHITECTURE}" != "ARM64" ]]; then
+            echo "::error::linux/arm64 must build on a native Linux ARM64 runner, not ${RUNNER_OPERATING_SYSTEM} ${RUNNER_ARCHITECTURE}; set arm64-runner to a native arm64 label"
+            exit 1
+          fi
+
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Set up pinned repository tools
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          install: true
+          cache: true
+
+      - name: Mint private-library token
+        id: app-token
+        if: inputs.requires-private-library
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          permission-contents: read
+          client-id: ${{ inputs.private-library-client-id }}
+          private-key: ${{ secrets.PRIVATE_LIBRARY_PRIVATE_KEY }}
+          owner: groovemap-music
+          repositories: python-libraries
+
+      - name: Check out pinned private library
+        if: inputs.requires-private-library
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          repository: groovemap-music/python-libraries
+          ref: ${{ inputs.private-library-revision }}
+          token: ${{ steps.app-token.outputs.token }}
+          path: python-libraries
+
+      - name: Authorize private Git dependencies
+        if: inputs.requires-private-library
+        shell: bash
+        env:
+          APP_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          git config --global url."https://x-access-token:${APP_TOKEN}@github.com/groovemap-music/python-libraries".insteadOf "https://github.com/groovemap-music/python-libraries"
+          echo "GROOVEMAP_RUNTIME_REPO=${GITHUB_WORKSPACE}/python-libraries" >> "${GITHUB_ENV}"
+          echo "GROOVEMAP_LIBRARIES_REPO=${GITHUB_WORKSPACE}/python-libraries" >> "${GITHUB_ENV}"
+
+      - name: Install the Rust compiler cache
+        if: (inputs.language == 'rust' && inputs.rust-compiler-cache != 'off') || (inputs.language == 'mixed' && inputs.rust-compiler-cache == 'on')
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+
+      - name: Wrap cargo with the Rust compiler cache
+        if: (inputs.language == 'rust' && inputs.rust-compiler-cache != 'off') || (inputs.language == 'mixed' && inputs.rust-compiler-cache == 'on')
+        shell: bash
+        env:
+          SCCACHE_GHA_VERSION: ${{ inputs.sccache-gha-version }}
+        run: |
+          {
+            echo "RUSTC_WRAPPER=sccache"
+            echo "SCCACHE_GHA_ENABLED=true"
+          } >> "${GITHUB_ENV}"
+          if [[ -n "${SCCACHE_GHA_VERSION}" ]]; then
+            echo "SCCACHE_GHA_VERSION=${SCCACHE_GHA_VERSION}" >> "${GITHUB_ENV}"
+          fi
+
+      - name: Install locked dependencies
+        shell: bash
+        # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data
+        run: ${{ inputs.setup-command }}
+
+      - name: Build and inspect local container
+        shell: bash
+        # zizmor: ignore[template-injection] caller-owned command; callers pass code, not event data
+        run: ${{ inputs.image-command }}
+
+      - name: Remove private Git credentials
+        if: always() && inputs.requires-private-library
+        shell: bash
+        env:
+          APP_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: if git config --global --get-regexp insteadof >/dev/null; then git config --global --remove-section "url.https://x-access-token:${APP_TOKEN}@github.com/groovemap-music/python-libraries"; fi
+
   browser-codecov:
     name: Browser coverage (${{ matrix.upload.project }})
     if: always() && inputs.upload-codecov && inputs.browser-coverage-mapping != '' && needs.validate.outputs.browser-mapping-valid == 'true'
@@ -1503,7 +1627,7 @@ jobs:
   result:
     name: Required result
     if: always()
-    needs: [validate, browser-e2e, browser-codecov]
+    needs: [validate, browser-e2e, browser-codecov, image-arm64]
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 5
     steps:
@@ -1516,6 +1640,8 @@ jobs:
           BROWSER_COVERAGE_MAPPING: ${{ inputs.browser-coverage-mapping }}
           UPLOAD_CODECOV: ${{ inputs.upload-codecov }}
           E2E_MATRIX: ${{ inputs.e2e-matrix }}
+          IMAGE_ARM64_RESULT: ${{ needs.image-arm64.result }}
+          PLATFORMS: ${{ inputs.platforms }}
         run: |
           test "${VALIDATION_RESULT}" = success
           if [[ "${E2E_MATRIX}" == "true" ]]; then
@@ -1527,4 +1653,9 @@ jobs:
             test "${BROWSER_CODECOV_RESULT}" = success
           else
             test "${BROWSER_CODECOV_RESULT}" = skipped
+          fi
+          if [[ "${PLATFORMS}" == "linux/amd64,linux/arm64" ]]; then
+            test "${IMAGE_ARM64_RESULT}" = success
+          else
+            test "${IMAGE_ARM64_RESULT}" = skipped
           fi

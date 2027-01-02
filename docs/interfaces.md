@@ -220,11 +220,13 @@ inputs disagree.
 | `package-command` | string | yes | — | build the distributable package or application |
 | `install-command` | string | yes | — | install and smoke-test the built artifact |
 | `coverage-files` | string | yes | — | newline-separated explicit report paths; each must exist after `coverage-command` |
-| `runner` | string | no | `ubuntu-24.04` | runner label for every job |
-| `timeout-minutes` | number | no | `45` | whole minutes, 1 to 120, for `validate` and each browser project job; see [Per-project browser E2E](#per-project-browser-e2e) |
+| `runner` | string | no | `ubuntu-24.04` | runner label for every job but `image-arm64` |
+| `timeout-minutes` | number | no | `45` | whole minutes, 1 to 120, for `validate`, each browser project job and the arm64 image job; see [Per-project browser E2E](#per-project-browser-e2e) |
 | `rust-compiler-cache` | string | no | `auto` | `auto`, `on`, or `off`; see [Pull-request CI](#pull-request-ci) |
 | `sccache-gha-version` | string | no | empty | `SCCACHE_GHA_VERSION` cache namespace |
 | `image-command` | string | no | empty | build and inspect a local container image |
+| `platforms` | string | no | `linux/amd64` | `linux/amd64` or `linux/amd64,linux/arm64`; see [Native arm64 image build](#native-arm64-image-build) |
+| `arm64-runner` | string | no | `ubuntu-24.04-arm` | native arm64 runner label for the arm64 image build |
 | `integration-command` | string | no | empty | service-backed integration tests |
 | `e2e-setup-command` | string | no | empty | install browser dependencies |
 | `e2e-instrument-command` | string | no | empty | instrument JavaScript for browser coverage |
@@ -458,7 +460,7 @@ Revisit it if the grant list grows or a non-image caller's reviewers object to i
 ## Pull-request CI
 
 `.github/workflows/reusable-ci.yml` exposes one `validate` job, the optional per-browser-project
-jobs described below, and one aggregate `result` job. The
+jobs and the optional native arm64 image job described below, and one aggregate `result` job. The
 graph never branches on the actor or event type, so a Dependabot pull request runs the same format,
 lint, type, test, coverage, contract, dependency-audit, license, secret-scan, publication-hygiene,
 package, install, integration, and container commands as an ordinary pull request. Optional integration and image
@@ -611,7 +613,8 @@ With `e2e-matrix: true`:
   `validate` resolved.
 
 Every job keeps an explicit `timeout-minutes`: the `timeout-minutes` input (default 45) for
-`validate` and for each project job, 10 for each `browser-codecov` job, and 5 for `result`.
+`validate`, for each project job and for the [arm64 image job](#native-arm64-image-build), 10 for each
+`browser-codecov` job, and 5 for `result`.
 
 `Required result` requires `validate` to succeed in both modes. With `e2e-matrix: true` it also
 requires the `browser-e2e` result to be `success`. GitHub reports a matrix job as failed when any
@@ -626,6 +629,68 @@ all-browser LCOV, which no job produces any more. Each project's coverage reache
 its own flag. A caller opts in by adding `e2e-matrix: true` to the inputs of its CI call and
 updating its E2E commands to read `E2E_PROJECT`. Callers that omit the input keep the same jobs and
 steps: the project jobs are skipped, and Required result requires them to be skipped.
+
+### Native arm64 image build
+
+`validate` runs `image-command` on `runner`, which is amd64. A caller whose release sets
+`platforms: linux/amd64,linux/arm64` therefore needs the same value in its CI call. Without it, an
+image that does not build on arm64 passes every pull request and fails only at the tag, which then
+has no image. Add one line next to `image-command`:
+
+```yaml
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions: {contents: read}
+jobs:
+  required:
+    uses: groovemap-music/automation/.github/workflows/reusable-ci.yml@<40-character-sha> # vX.Y.Z
+    with:
+      language: python
+      setup-command: just setup
+      check-command: just check
+      coverage-command: just coverage
+      audit-command: just audit
+      license-command: just license-check
+      secret-scan-command: just secret-scan
+      package-command: just build
+      install-command: just install-check
+      image-command: just image
+      platforms: linux/amd64,linux/arm64
+      coverage-files: coverage.xml
+```
+
+`platforms` takes the same two values as the release input. The default, `linux/amd64`, adds no job
+work. Any other value fails the interface step of `validate`, and so does the arm64 value without an
+`image-command`. The pin must be a release that has the input; GitHub refuses a call that passes an
+input the pinned workflow does not declare.
+
+With the arm64 value, the `image-arm64` job, shown as `Native linux/arm64 image build`:
+
+- runs on `arm64-runner`, in parallel with `validate`. Its first step fails unless the runner is
+  native Linux ARM64, so nothing builds under emulation;
+- repeats `validate`'s checkout, pinned tools, private library, Rust compiler cache and
+  `setup-command`, then runs the same `image-command`, including whatever smoke test that command
+  holds. Validation requires the shared steps to stay identical to `validate`'s;
+- has the same `contents: read` permission and `timeout-minutes` limit as `validate`, logs in to no
+  registry, and publishes and retains nothing.
+
+`Required result` then requires the job to succeed: a failed, cancelled or skipped build fails it.
+Without the arm64 value it requires the job to be skipped. Its name, and so the required check, does
+not change.
+
+What the caller must provide:
+
+- An `image-command` that stands alone after `setup-command`. The job does not run
+  `package-command` or `install-command`, so a recipe that reads their output must build it itself.
+- Linux arm64 builds of every tool in `.mise.toml` and of every locked dependency that
+  `setup-command` installs, and base images pinned by multi-platform index digest. The release has
+  the same needs; see [Python](#python-service-repositories) and [Rust](#rust-service-repositories).
+
+Each run costs one more runner for the time of `setup-command` plus `image-command`. It adds to the
+wall-clock time only when that is longer than `validate`.
 
 ### Publication hygiene
 

@@ -12,7 +12,7 @@ for branch protection to require. GitHub reports it as `<caller job id> / Requir
 for the examples below, `required / Required result` for a caller whose job is called `required`. Require
 that exact name, because a required check that nothing reports blocks every pull request. Each caller passes only the required inputs and runs the recipes of the
 [Justfile capability contract](justfile-contract.md), so the repository must define them. The SHA is
-the commit that `v0.4.0`, the newest release, points to; validation fails when it falls behind the newest tag. Dependabot moves the SHA and the comment together (see
+the commit that `v0.5.0`, the newest release, points to; validation fails when it falls behind the newest tag. Dependabot moves the SHA and the comment together (see
 [Versions and caller pins](#versions-and-caller-pins)). Validation checks each caller against the
 current workflow.
 
@@ -28,7 +28,7 @@ on:
 permissions: {contents: read}
 jobs:
   ci:
-    uses: groovemap-music/automation/.github/workflows/reusable-ci.yml@6bd94e1e66276b66504ad5b76854a80577f669a9 # v0.4.0
+    uses: groovemap-music/automation/.github/workflows/reusable-ci.yml@c463d67870c977c4a35717f29c891af6244a6c83 # v0.5.0
     with:
       language: python
       setup-command: just setup
@@ -54,7 +54,7 @@ on:
 permissions: {contents: read}
 jobs:
   ci:
-    uses: groovemap-music/automation/.github/workflows/reusable-ci.yml@6bd94e1e66276b66504ad5b76854a80577f669a9 # v0.4.0
+    uses: groovemap-music/automation/.github/workflows/reusable-ci.yml@c463d67870c977c4a35717f29c891af6244a6c83 # v0.5.0
     with:
       language: rust
       setup-command: just setup
@@ -80,7 +80,7 @@ on:
 permissions: {contents: read}
 jobs:
   ci:
-    uses: groovemap-music/automation/.github/workflows/reusable-ci.yml@6bd94e1e66276b66504ad5b76854a80577f669a9 # v0.4.0
+    uses: groovemap-music/automation/.github/workflows/reusable-ci.yml@c463d67870c977c4a35717f29c891af6244a6c83 # v0.5.0
     with:
       language: node
       setup-command: just setup
